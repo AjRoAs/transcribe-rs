@@ -368,7 +368,7 @@ fn make_qkx2_quants(
             }
         }
     }
-    *the_min = if min > 0.0 { 0.0 } else { min };
+    *the_min = if min > 0.0 { 0.0 } else { -min };
     scale
 }
 
@@ -436,7 +436,7 @@ fn quantize_q4_k(x: &[f32]) -> Vec<u8> {
         }
         for j in 0..4 {
             for li in 0..32 {
-                qs[j * 32 + li] = l[j * 32 + li] | (l[j * 32 + li + 32] << 4);
+                qs[j * 32 + li] = l[j * 64 + li] | (l[j * 64 + li + 32] << 4);
             }
         }
         out.extend_from_slice(&qs);
@@ -517,13 +517,13 @@ fn quantize_q5_k(x: &[f32]) -> Vec<u8> {
         let mut m2: u8 = 2;
         for n in 0..4 {
             for j in 0..32 {
-                let l1 = l[n * 32 + j];
+                let l1 = l[n * 64 + j];
                 let mut l1v = l1;
                 if l1v > 15 {
                     l1v -= 16;
                     qh[j] |= m1;
                 }
-                let l2 = l[n * 32 + j + 32];
+                let l2 = l[n * 64 + j + 32];
                 let mut l2v = l2;
                 if l2v > 15 {
                     l2v -= 16;
@@ -616,83 +616,55 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 
 // ---- GGUF writer ------------------------------------------------------------
 
-fn write_meta_value(out: &mut Vec<u8>, v: &MetaValue) {
+fn meta_type_id(v: &MetaValue) -> u32 {
     match v {
-        MetaValue::U8(x) => {
-            out.push(0);
-            out.push(*x);
-        }
-        MetaValue::I8(x) => {
-            out.push(1);
-            out.push(*x as u8);
-        }
-        MetaValue::U16(x) => {
-            out.push(2);
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        MetaValue::I16(x) => {
-            out.push(3);
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        MetaValue::U32(x) => {
-            out.push(4);
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        MetaValue::I32(x) => {
-            out.push(5);
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        MetaValue::F32(x) => {
-            out.push(6);
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        MetaValue::Bool(x) => {
-            out.push(7);
-            out.push(*x as u8);
-        }
+        MetaValue::U8(_) => 0,
+        MetaValue::I8(_) => 1,
+        MetaValue::U16(_) => 2,
+        MetaValue::I16(_) => 3,
+        MetaValue::U32(_) => 4,
+        MetaValue::I32(_) => 5,
+        MetaValue::F32(_) => 6,
+        MetaValue::Bool(_) => 7,
+        MetaValue::String(_) => 8,
+        MetaValue::Array(_) => 9,
+        MetaValue::U64(_) => 10,
+        MetaValue::I64(_) => 11,
+        MetaValue::F64(_) => 12,
+    }
+}
+
+fn write_meta_payload(out: &mut Vec<u8>, v: &MetaValue) {
+    match v {
+        MetaValue::U8(x) => out.push(*x),
+        MetaValue::I8(x) => out.push(*x as u8),
+        MetaValue::U16(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::I16(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::U32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::I32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::F32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::Bool(x) => out.push(*x as u8),
         MetaValue::String(x) => {
-            out.push(8);
             out.extend_from_slice(&(x.len() as u64).to_le_bytes());
             out.extend_from_slice(x.as_bytes());
         }
         MetaValue::Array(items) => {
-            out.push(9);
-            // Element type from first item (GGUF arrays are typed).
-            let et = match items.first() {
-                Some(MetaValue::String(_)) => 8u32,
-                Some(MetaValue::U8(_)) => 0,
-                Some(MetaValue::I8(_)) => 1,
-                Some(MetaValue::U16(_)) => 2,
-                Some(MetaValue::I16(_)) => 3,
-                Some(MetaValue::U32(_)) => 4,
-                Some(MetaValue::I32(_)) => 5,
-                Some(MetaValue::F32(_)) => 6,
-                Some(MetaValue::Bool(_)) => 7,
-                Some(MetaValue::U64(_)) => 10,
-                Some(MetaValue::I64(_)) => 11,
-                Some(MetaValue::F64(_)) => 12,
-                Some(MetaValue::Array(_)) => 9,
-                None => 0,
-            };
+            let et = items.first().map(meta_type_id).unwrap_or(0);
             out.extend_from_slice(&et.to_le_bytes());
             out.extend_from_slice(&(items.len() as u64).to_le_bytes());
             for it in items {
-                write_meta_value(out, it);
+                write_meta_payload(out, it);
             }
         }
-        MetaValue::F64(x) => {
-            out.push(12);
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        MetaValue::U64(x) => {
-            out.push(10);
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        MetaValue::I64(x) => {
-            out.push(11);
-            out.extend_from_slice(&x.to_le_bytes());
-        }
+        MetaValue::U64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::I64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::F64(x) => out.extend_from_slice(&x.to_le_bytes()),
     }
+}
+
+fn write_meta_value(out: &mut Vec<u8>, v: &MetaValue) {
+    out.extend_from_slice(&meta_type_id(v).to_le_bytes());
+    write_meta_payload(out, v);
 }
 
 fn main() {
@@ -737,7 +709,7 @@ fn main() {
         let is_2d = info.dims.len() == 2;
         let quantize = is_2d
             && !matches!(target, Target::F16)
-            && (info.dims[1] % block_for(target)) == 0;
+            && (info.dims[0] % block_for(target)) == 0;
         let (ttype, bytes) = if quantize {
             let qbytes = match target {
                 Target::Q4_0 => quantize_q4_0(&f32data),
@@ -778,10 +750,14 @@ fn main() {
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
         for d in dims {
-            out.extend_from_slice(&(*d as u32).to_le_bytes());
+            out.extend_from_slice(&(*d as u64).to_le_bytes());
         }
         out.extend_from_slice(&ttype.id().to_le_bytes());
-        out.extend_from_slice(offset.to_le_bytes().as_ref()[..8].to_vec().as_slice());
+        out.extend_from_slice(&offset.to_le_bytes());
+    }
+    // Pad header+infos to 32-byte boundary (GGML_DEFAULT_ALIGNMENT).
+    while out.len() % 32 != 0 {
+        out.push(0);
     }
     while data.len() % 32 != 0 {
         data.push(0);
@@ -798,6 +774,68 @@ fn block_for(t: Target) -> usize {
         Target::Q4_0 | Target::Q4_1 | Target::Q5_0 | Target::Q5_1 | Target::Q8_0 => 32,
         Target::Q4K | Target::Q5K | Target::Q6K => 256,
         Target::F16 => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_gguf_single_tensor(name: &str, dims: &[usize], dtype: GgmlType, raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes()); // n_tensors
+        out.extend_from_slice(&0u64.to_le_bytes()); // n_kv
+        out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            out.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        out.extend_from_slice(&dtype.id().to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes()); // offset
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(raw);
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn roundtrip_check(label: &str, dtype: GgmlType, bytes: &[u8], orig: &[f32], max_rmse: f32) {
+        let gguf_bytes = make_gguf_single_tensor("w", &[orig.len()], dtype, bytes);
+        let tmp = std::env::temp_dir().join(format!("transcribe_quant_test_{label}.gguf"));
+        std::fs::write(&tmp, &gguf_bytes).unwrap();
+        let gf = GgufFile::open(&tmp).unwrap();
+        let dec = gf.load_f32("w").unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(dec.len(), orig.len(), "{label}: len mismatch");
+        let mse: f32 = orig
+            .iter()
+            .zip(dec.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / orig.len() as f32;
+        let rmse = mse.sqrt();
+        assert!(rmse < max_rmse, "{label}: rmse {rmse} >= {max_rmse}");
+    }
+
+    #[test]
+    fn quantize_dequantize_all_types_roundtrip() {
+        let x: Vec<f32> = (0..512)
+            .map(|i| ((i as f32 * 0.17).sin() * 1.5) + ((i as f32 * 0.03).cos() * 0.5))
+            .collect();
+        roundtrip_check("q4_0", GgmlType::Q4_0, &quantize_q4_0(&x), &x, 0.25);
+        roundtrip_check("q4_1", GgmlType::Q4_1, &quantize_q4_1(&x), &x, 0.20);
+        roundtrip_check("q5_0", GgmlType::Q5_0, &quantize_q5_0(&x), &x, 0.12);
+        roundtrip_check("q5_1", GgmlType::Q5_1, &quantize_q5_1(&x), &x, 0.10);
+        roundtrip_check("q8_0", GgmlType::Q8_0, &quantize_q8_0(&x), &x, 0.02);
+        roundtrip_check("q4_k", GgmlType::Q4K, &quantize_q4_k(&x), &x, 0.20);
+        roundtrip_check("q5_k", GgmlType::Q5K, &quantize_q5_k(&x), &x, 0.12);
+        roundtrip_check("q6_k", GgmlType::Q6K, &quantize_q6_k(&x), &x, 0.06);
     }
 }
 

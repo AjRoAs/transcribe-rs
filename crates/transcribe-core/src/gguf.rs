@@ -565,8 +565,10 @@ fn dequant_q4_0(bytes: &[u8], out: &mut Vec<f32>) {
         let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
         for j in 0..16 {
             let x0 = (b[2 + j] & 0x0F) as i32 - 8;
-            let x1 = (b[2 + j] >> 4) as i32 - 8;
             out.push(x0 as f32 * d);
+        }
+        for j in 0..16 {
+            let x1 = (b[2 + j] >> 4) as i32 - 8;
             out.push(x1 as f32 * d);
         }
     }
@@ -578,8 +580,10 @@ fn dequant_q4_1(bytes: &[u8], out: &mut Vec<f32>) {
         let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
         for j in 0..16 {
             let x0 = (b[4 + j] & 0x0F) as i32;
-            let x1 = (b[4 + j] >> 4) as i32;
             out.push(x0 as f32 * d + m);
+        }
+        for j in 0..16 {
+            let x1 = (b[4 + j] >> 4) as i32;
             out.push(x1 as f32 * d + m);
         }
     }
@@ -593,10 +597,12 @@ fn dequant_q5_0(bytes: &[u8], out: &mut Vec<f32>) {
         let qh = u32::from_le_bytes(qh);
         for j in 0..16 {
             let xh0 = ((qh >> j) << 4) & 0x10;
-            let xh1 = (qh >> (j + 12)) & 0x10;
             let x0 = ((b[6 + j] & 0x0F) | xh0 as u8) as i32 - 16;
-            let x1 = ((b[6 + j] >> 4) | xh1 as u8) as i32 - 16;
             out.push(x0 as f32 * d);
+        }
+        for j in 0..16 {
+            let xh1 = (qh >> (j + 12)) & 0x10;
+            let x1 = ((b[6 + j] >> 4) | xh1 as u8) as i32 - 16;
             out.push(x1 as f32 * d);
         }
     }
@@ -611,10 +617,12 @@ fn dequant_q5_1(bytes: &[u8], out: &mut Vec<f32>) {
         let qh = u32::from_le_bytes(qh);
         for j in 0..16 {
             let xh0 = ((qh >> j) << 4) & 0x10;
-            let xh1 = (qh >> (j + 12)) & 0x10;
             let x0 = ((b[8 + j] & 0x0F) | xh0 as u8) as i32;
-            let x1 = ((b[8 + j] >> 4) | xh1 as u8) as i32;
             out.push(x0 as f32 * d + m);
+        }
+        for j in 0..16 {
+            let xh1 = (qh >> (j + 12)) & 0x10;
+            let x1 = ((b[8 + j] >> 4) | xh1 as u8) as i32;
             out.push(x1 as f32 * d + m);
         }
     }
@@ -767,11 +775,11 @@ fn dequant_q5_k(bytes: &[u8], out: &mut Vec<f32>) {
             let d2 = d * sc as f32;
             let m2 = dmin * m as f32;
             for l in 0..32 {
-                let q = (ql[j * 32 + l] & 0xF) + if qh[j * 32 + l] & u1 != 0 { 16 } else { 0 };
+                let q = (ql[j * 32 + l] & 0xF) + if qh[l] & u1 != 0 { 16 } else { 0 };
                 out.push(d1 * q as f32 - m1);
             }
             for l in 0..32 {
-                let q = (ql[j * 32 + l] >> 4) + if qh[j * 32 + l] & u2 != 0 { 16 } else { 0 };
+                let q = (ql[j * 32 + l] >> 4) + if qh[l] & u2 != 0 { 16 } else { 0 };
                 out.push(d2 * q as f32 - m2);
             }
             u1 <<= 2;

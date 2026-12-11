@@ -53,6 +53,26 @@ struct Cli {
     #[arg(long, global = true)]
     max_tokens: Option<usize>,
 
+    /// Sampling temperature (0.0 = greedy).
+    #[arg(long, global = true, default_value_t = 0.0)]
+    temperature: f32,
+
+    /// Beam width (1 = greedy).
+    #[arg(long, global = true, default_value_t = 1)]
+    beam_width: usize,
+
+    /// Repetition penalty (1.0 = disabled).
+    #[arg(long, global = true, default_value_t = 1.0)]
+    repetition_penalty: f32,
+
+    /// Repeat inference N times for steady-state timing.
+    #[arg(long, global = true, default_value_t = 1)]
+    repeat: usize,
+
+    /// Write output text/segments to file.
+    #[arg(short, long, global = true)]
+    output: Option<PathBuf>,
+
     /// Threshold override for `vad` or `turn` subcommands.
     #[arg(long, global = true)]
     threshold: Option<f64>,
@@ -163,8 +183,13 @@ fn main() {
             TimestampKind::Auto
         },
         max_tokens: cli.max_tokens,
+        temperature: cli.temperature,
+        beam_width: cli.beam_width,
+        repetition_penalty: cli.repetition_penalty,
         ..Default::default()
     };
+    let repeat = cli.repeat.max(1);
+    let mut out_lines = String::new();
 
     let mut n_fail = 0;
     for path in &wav_paths {
@@ -179,27 +204,35 @@ fn main() {
         let duration_s = audio.samples.len() as f64 / 16000.0;
         let t0 = Instant::now();
         match cmd {
-            Command::Asr => match session.run(&audio.samples, &params) {
-                Ok(tr) => {
-                    println!("{}", tr.text);
-                    if !tr.segments.is_empty() {
-                        for seg in &tr.segments {
-                            eprintln!(
-                                "  [{:07.2} → {:07.2}] {}",
-                                seg.start, seg.end, seg.text
-                            );
+            Command::Asr => {
+                let mut last_res = None;
+                for _ in 0..repeat {
+                    last_res = Some(session.run(&audio.samples, &params));
+                }
+                match last_res.unwrap() {
+                    Ok(tr) => {
+                        println!("{}", tr.text);
+                        out_lines.push_str(&tr.text);
+                        out_lines.push('\n');
+                        if !tr.segments.is_empty() {
+                            for seg in &tr.segments {
+                                eprintln!(
+                                    "  [{:07.2} → {:07.2}] {}",
+                                    seg.start, seg.end, seg.text
+                                );
+                            }
                         }
+                        eprintln!(
+                            "  {:.2}s decode, {:.1} tok/s",
+                            tr.decode_secs, tr.tokens_per_second
+                        );
                     }
-                    eprintln!(
-                        "  {:.2}s decode, {:.1} tok/s",
-                        tr.decode_secs, tr.tokens_per_second
-                    );
+                    Err(e) => {
+                        eprintln!("  {} : {e}", path.display());
+                        n_fail += 1;
+                    }
                 }
-                Err(e) => {
-                    eprintln!("  {} : {e}", path.display());
-                    n_fail += 1;
-                }
-            },
+            }
             Command::Vad => {
                 let mut vp = VadParams::default();
                 if let Some(th) = cli.threshold {
@@ -289,6 +322,12 @@ fn main() {
             Command::Devices => unreachable!(),
         }
         let _ = &mut params;
+    }
+    if let Some(ref out_path) = cli.output {
+        if let Err(e) = std::fs::write(out_path, &out_lines) {
+            eprintln!("error escribiendo {}: {e}", out_path.display());
+            std::process::exit(1);
+        }
     }
     if n_fail > 0 {
         std::process::exit(1);
