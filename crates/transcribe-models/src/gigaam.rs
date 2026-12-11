@@ -408,31 +408,6 @@ fn load_t1<B: Backend>(gguf: &GgufFile, name: &str, len: usize, device: &B::Devi
     Ok(Tensor::from_data(TensorData::new(v, [len]), device))
 }
 
-/// Load a 2-D weight tensor and return it transposed to [cols, rows] flat
-/// row-major. GGUF stores these matrices as [in, out]; the host RNN-T decoder
-/// indexes them as [out, in] rows (matvec_add / lstm_step), so they must be
-/// transposed here or every dot product reads misaligned rows.
-fn load_f32_t(gguf: &GgufFile, name: &str) -> Result<Vec<f32>, SessionError> {
-    let v = gguf.load_f32(name)?;
-    let ti = gguf.tensors.iter().find(|t| t.name == name);
-    match ti {
-        Some(ti) if ti.dims.len() == 2 => {
-            let (r, c) = (ti.dims[0], ti.dims[1]);
-            if r * c == v.len() {
-                let mut out = vec![0.0f32; r * c];
-                for i in 0..r {
-                    for j in 0..c {
-                        out[j * r + i] = v[i * c + j];
-                    }
-                }
-                return Ok(out);
-            }
-            Ok(v)
-        }
-        _ => Ok(v),
-    }
-}
-
 fn load_lin<B: Backend>(
     gguf: &GgufFile,
     name: &str,
@@ -1106,20 +1081,20 @@ impl<B: Backend> Gigaam<B> {
             let mut lstm_wh = Vec::with_capacity(hp.pred_n_layers);
             let mut lstm_b = Vec::with_capacity(hp.pred_n_layers);
             for i in 0..hp.pred_n_layers {
-                lstm_wx.push(load_f32_t(gguf, &format!("pred.lstm.{i}.Wx"))?);
-                lstm_wh.push(load_f32_t(gguf, &format!("pred.lstm.{i}.Wh"))?);
+                lstm_wx.push(gguf.load_f32(&format!("pred.lstm.{i}.Wx"))?);
+                lstm_wh.push(gguf.load_f32(&format!("pred.lstm.{i}.Wh"))?);
                 lstm_b.push(gguf.load_f32(&format!("pred.lstm.{i}.bias"))?);
             }
             Decoder::Rnnt(RnntDecoder {
-                pred_embed: load_f32_t(gguf, "pred.embed.weight")?,
+                pred_embed: gguf.load_f32("pred.embed.weight")?,
                 lstm_wx,
                 lstm_wh,
                 lstm_b,
-                joint_enc_w: load_f32_t(gguf, "joint.enc.weight")?,
+                joint_enc_w: gguf.load_f32("joint.enc.weight")?,
                 joint_enc_b: gguf.load_f32("joint.enc.bias")?,
-                joint_pred_w: load_f32_t(gguf, "joint.pred.weight")?,
+                joint_pred_w: gguf.load_f32("joint.pred.weight")?,
                 joint_pred_b: gguf.load_f32("joint.pred.bias")?,
-                joint_out_w: load_f32_t(gguf, "joint.out.weight")?,
+                joint_out_w: gguf.load_f32("joint.out.weight")?,
                 joint_out_b: gguf.load_f32("joint.out.bias")?,
             })
         } else {
