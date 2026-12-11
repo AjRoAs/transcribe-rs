@@ -58,3 +58,30 @@ pub fn pick_backend(prefer_gpu: bool) -> BackendKind {
     }
     BackendKind::Cpu
 }
+/// Initialize the default wgpu device once, before any tensor touches it.
+///
+/// cubecl's default `SubSlices` allocator carves tensors out of pages sized
+/// from `max_storage_buffer_binding_size` (GiB-scale on desktop Vulkan): one
+/// large weight pins a whole page, so a 3 GiB model reserved ~16 GiB of GPU
+/// memory (shared with system RAM on integrated GPUs). `ExclusivePages` gives
+/// each tensor a buffer of its own size instead (~3.6 GiB for that model).
+///
+/// `TRANSCRIBE_GPU_MEMORY=subslices` restores the cubecl default for A/B runs.
+pub fn init_gpu() {
+    use burn::backend::wgpu::graphics::AutoGraphicsApi;
+    use burn::backend::wgpu::{init_setup, MemoryConfiguration, RuntimeOptions, WgpuDevice};
+    use std::sync::Once;
+
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let memory_config = match std::env::var("TRANSCRIBE_GPU_MEMORY").as_deref() {
+            Ok("subslices") => MemoryConfiguration::SubSlices,
+            _ => MemoryConfiguration::ExclusivePages,
+        };
+        let options = RuntimeOptions {
+            memory_config,
+            ..RuntimeOptions::default()
+        };
+        init_setup::<AutoGraphicsApi>(&WgpuDevice::default(), options);
+    });
+}

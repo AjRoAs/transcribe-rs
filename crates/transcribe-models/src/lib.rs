@@ -61,9 +61,9 @@ pub(crate) fn conv1d<B: Backend>(
         [1, options.dilation[0]],
         options.groups,
     ) {
-        // CPU: a 1-D convolution is a 2-D one over a single row.
+        // Host path: a 1-D convolution is a 2-D one over a single row.
         let opt2 = ConvOptions::new([1, options.stride[0]], [0, options.padding[0]], [1, 1], 1);
-        let y = fast_ops::conv2d_cpu(x.unsqueeze_dim::<4>(2), weight.unsqueeze_dim::<4>(2), bias, &opt2);
+        let y = fast_ops::conv2d_host(x.unsqueeze_dim::<4>(2), weight.unsqueeze_dim::<4>(2), bias, &opt2);
         let [n, o, _, t_out] = y.dims();
         return y.reshape([n, o, t_out]);
     }
@@ -89,7 +89,7 @@ pub(crate) fn conv2d<B: Backend>(
         / options.stride[1]
         + 1;
     if fast_ops::conv_fast_path::<B>(n * oh * ow, wd, options.dilation, options.groups) {
-        return fast_ops::conv2d_cpu(x, weight, bias, &options);
+        return fast_ops::conv2d_host(x, weight, bias, &options);
     }
     let y = burn::tensor::module::conv2d(x, weight, bias, options);
     let dims = y.dims();
@@ -149,7 +149,10 @@ pub fn load_model(path: &Path, backend: BackendKind) -> Result<Box<dyn Session>,
     })?;
     match backend {
         BackendKind::Cpu => load_arch::<Cpu>(&gguf, arch),
-        BackendKind::Gpu => load_arch::<Gpu>(&gguf, arch),
+        BackendKind::Gpu => {
+            transcribe_core::backend::init_gpu();
+            load_arch::<Gpu>(&gguf, arch)
+        }
     }
 }
 

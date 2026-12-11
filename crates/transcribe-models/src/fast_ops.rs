@@ -89,8 +89,16 @@ pub(crate) fn silu<const D: usize, B: Backend>(x: Tensor<B, D>) -> Tensor<B, D> 
     map_par(x, |a| a / (1.0 + (-a).exp()))
 }
 
-/// Whether [`conv2d_cpu`] handles this convolution (CPU backend, dense
-/// `groups == 1`, unit dilation, and enough work to amortize the im2col tiles).
+/// Multiply-adds above which a dense convolution leaves the GPU. cubecl runs
+/// a convolution as one direct-loop dispatch; at this size a single dispatch
+/// ran long enough on RADV for the driver to reset the device (Qwen3-ASR's
+/// 480->480 3x3 stem is ~18e9). The host GEMM path has no such limit.
+const GPU_HOST_CONV_MADS: usize = 1 << 31;
+
+/// Whether [`conv2d_host`] should handle this convolution: dense
+/// (`groups == 1`, unit dilation) and either on the CPU backend with enough
+/// work to amortize the im2col tiles, or on a GPU backend with too much work
+/// for one dispatch.
 pub(crate) fn conv_fast_path<B: Backend>(
     out_positions: usize,
     weight_dims: [usize; 4],
@@ -98,41 +106,74 @@ pub(crate) fn conv_fast_path<B: Backend>(
     groups: usize,
 ) -> bool {
     let [o, c, kh, kw] = weight_dims;
-    is_cpu_backend::<B>()
-        && groups == 1
-        && dilation == [1, 1]
+    if groups != 1 || dilation != [1, 1] {
+        return false;
+    }
+    let work = out_positions * o * c * kh * kw;
+    if is_cpu_backend::<B>() {
         // Narrow patches (e.g. a 3x3 stem over one channel) stay faster in burn's direct loop.
-        && c * kh * kw >= 32
-        && out_positions * o * c * kh * kw >= (1 << 20)
+        c * kh * kw >= 32 && work >= (1 << 20)
+    } else {
+        work >= GPU_HOST_CONV_MADS
+    }
 }
 
-/// Dense 2-D convolution as tiled im2col + cache-blocked GEMM.
+/// Dense 2-D convolution on the host: tiled im2col + cache-blocked GEMM.
 /// `x: [N, C, H, W]`, `weight: [O, C, KH, KW]` -> `[N, O, OH, OW]`.
-pub(crate) fn conv2d_cpu<B: Backend>(
+/// On a GPU backend the operands are read back and the result uploaded.
+pub(crate) fn conv2d_host<B: Backend>(
     x: Tensor<B, 4>,
     weight: Tensor<B, 4>,
     bias: Option<Tensor<B, 1>>,
     options: &ConvOptions<2>,
 ) -> Tensor<B, 4> {
-    let [n, c, h, w] = x.dims();
-    let [o, _, kh, kw] = weight.dims();
-    let [sh, sw] = options.stride;
-    let [ph, pw] = options.padding;
-    let oh = (h + 2 * ph - kh) / sh + 1;
-    let ow = (w + 2 * pw - kw) / sw + 1;
+    let xd = x.dims();
+    let wd = weight.dims();
+    let [n, _, h, w] = xd;
+    let [o, _, kh, kw] = wd;
+    let oh = (h + 2 * options.padding[0] - kh) / options.stride[0] + 1;
+    let ow = (w + 2 * options.padding[1] - kw) / options.stride[1] + 1;
     let device = x.device();
+    let core = |xv: &[f32], wv: &[f32], bv: Option<&[f32]>| {
+        conv2d_core(xv, xd, wv, wd, bv, options.stride, options.padding, [oh, ow])
+    };
+    let out = if is_cpu_backend::<B>() {
+        with_host_slice(&x, |xv| {
+            with_host_slice(&weight, |wv| match &bias {
+                Some(b) => with_host_slice(b, |bv| core(xv, wv, Some(bv))),
+                None => core(xv, wv, None),
+            })
+        })
+    } else {
+        let read = |d: TensorData| d.into_vec::<f32>().expect("conv2d_host: f32 tensor data");
+        let xv = read(x.into_data());
+        let wv = read(weight.into_data());
+        let bv = bias.map(|b| read(b.into_data()));
+        core(&xv, &wv, bv.as_deref())
+    };
+    Tensor::from_data(TensorData::new(out, [n, o, oh, ow]), &device)
+}
 
-    let wv = with_host_slice(&weight, <[f32]>::to_vec);
-    let bv = bias.map(|b| with_host_slice(&b, <[f32]>::to_vec));
+#[allow(clippy::too_many_arguments)]
+fn conv2d_core(
+    xv: &[f32],
+    [n, c, h, w]: [usize; 4],
+    wv: &[f32],
+    [o, _, kh, kw]: [usize; 4],
+    bv: Option<&[f32]>,
+    [sh, sw]: [usize; 2],
+    [ph, pw]: [usize; 2],
+    [oh, ow]: [usize; 2],
+) -> Vec<f32> {
     let k = c * kh * kw;
     let m = n * oh * ow;
     let use_avx2 = has_avx2_fma();
-    let wref = WRef::F32(&wv);
+    let wref = WRef::F32(wv);
 
     // rows[m, o]: one im2col tile per task, built and consumed in cache.
     let mb = gemm_block_rows(m);
     let mut rows = vec![0.0f32; m * o];
-    with_host_slice(&x, |xv| rows.par_chunks_mut(mb * o).enumerate().for_each_init(
+    rows.par_chunks_mut(mb * o).enumerate().for_each_init(
         || (vec![0.0f32; mb * k], vec![0.0f32; k]),
         |(cols, scratch), (bi, out_blk)| {
             let m0 = bi * mb;
@@ -168,13 +209,13 @@ pub(crate) fn conv2d_cpu<B: Backend>(
                 k,
                 &wref,
                 o,
-                bv.as_deref(),
+                bv,
                 out_blk,
                 scratch,
                 use_avx2,
             );
         },
-    ));
+    );
 
     // [N, OH*OW, O] -> [N, O, OH*OW]
     let plane = oh * ow;
@@ -186,7 +227,7 @@ pub(crate) fn conv2d_cpu<B: Backend>(
             *d = src[p * o + oc];
         }
     });
-    Tensor::from_data(TensorData::new(out, [n, o, oh, ow]), &device)
+    out
 }
 
 #[cfg(test)]
@@ -229,7 +270,7 @@ mod tests {
         let b = t([7], 4);
         let opt = ConvOptions::new([2, 1], [1, 2], [1, 1], 1);
         let want = burn::tensor::module::conv2d(x.clone(), w.clone(), Some(b.clone()), opt.clone());
-        let d = max_diff(conv2d_cpu(x, w, Some(b), &opt), want);
+        let d = max_diff(conv2d_host(x, w, Some(b), &opt), want);
         assert!(d < 1e-3, "conv2d max diff {d}");
 
         // conv1d through the public wrapper, large enough to take the fast path.
