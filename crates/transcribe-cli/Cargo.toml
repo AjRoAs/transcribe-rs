@@ -1,0 +1,15 @@
+[package]
+name = "transcribe-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "transcribe CLI: ASR, VAD, diarization, language ID, turn detection."
+
+[[bin]]
+name = "transcribe"
+path = "src/main.rs"
+
+[dependencies]
+transcribe-core = { path = "../transcribe-core" }
+transcribe-models = { path = "../transcribe-models" }
+clap = { workspace = true }

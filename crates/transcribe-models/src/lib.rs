@@ -1,0 +1,94 @@
+//! transcribe-models: the 25 STT model families + the load registry.
+//!
+//! Each family module ports one `src/arch/<family>/` from transcribe.cpp.
+//! `load_model` reads `general.architecture` from the GGUF and dispatches
+//! to the family constructor for the chosen backend.
+
+pub mod canary;
+pub mod canary_qwen;
+pub mod cohere;
+pub mod cohere_v2;
+pub mod ecapa_tdnn;
+pub mod funasr_nano;
+pub mod gigaam;
+pub mod granite;
+pub mod granite5_ctc;
+pub mod granite_nar;
+pub mod medasr;
+pub mod moonshine;
+pub mod moonshine_streaming;
+pub mod moss;
+pub mod nemotron3_diar;
+pub mod parakeet;
+pub mod qwen3_asr;
+pub mod sava;
+pub mod sensevoice;
+pub mod silero_vad;
+pub mod smart_turn;
+pub mod sortformer;
+pub mod voxtral;
+pub mod voxtral_realtime;
+pub mod whisper;
+
+use std::path::Path;
+
+use burn::tensor::backend::Backend;
+use transcribe_core::backend::{BackendKind, Cpu, Gpu};
+use transcribe_core::gguf::{GgufError, GgufFile};
+use transcribe_core::session::{Session, SessionError};
+
+pub use transcribe_core::{
+    audio, backend, fbank, gguf, session, tokenizer, Feature, RunParams, Segment, Session as _,
+    StreamSession, Task, TimestampKind, Transcript, Word,
+};
+
+/// Load a model from a GGUF file onto the given backend.
+pub fn load_model(path: &Path, backend: BackendKind) -> Result<Box<dyn Session>, SessionError> {
+    let gguf = GgufFile::open(path)?;
+    let arch = gguf.require_str("general.architecture").map_err(|e| match e {
+        GgufError::MissingKey(_) => {
+            SessionError::UnknownArch("<missing general.architecture>".into())
+        }
+        other => SessionError::Gguf(other),
+    })?;
+    match backend {
+        BackendKind::Cpu => load_arch::<Cpu>(&gguf, arch),
+        BackendKind::Gpu => load_arch::<Gpu>(&gguf, arch),
+    }
+}
+
+fn load_arch<B: Backend>(gguf: &GgufFile, arch: &str) -> Result<Box<dyn Session>, SessionError> {
+    let device = B::Device::default();
+    match arch {
+        "whisper" => Ok(Box::new(whisper::Whisper::<B>::load(gguf, &device)?)),
+        "parakeet" => Ok(Box::new(parakeet::Parakeet::<B>::load(gguf, &device)?)),
+        "moonshine" => Ok(Box::new(moonshine::Moonshine::<B>::load(gguf, &device)?)),
+        "moonshine_streaming" => {
+            Ok(Box::new(moonshine_streaming::MoonshineStreaming::<B>::load(gguf, &device)?))
+        }
+        "voxtral" => Ok(Box::new(voxtral::Voxtral::<B>::load(gguf, &device)?)),
+        "voxtral_realtime" => {
+            Ok(Box::new(voxtral_realtime::VoxtralRealtime::<B>::load(gguf, &device)?))
+        }
+        "canary" => Ok(Box::new(canary::Canary::<B>::load(gguf, &device)?)),
+        "canary_qwen" => Ok(Box::new(canary_qwen::CanaryQwen::<B>::load(gguf, &device)?)),
+        "qwen3_asr" => Ok(Box::new(qwen3_asr::Qwen3Asr::<B>::load(gguf, &device)?)),
+        "cohere" => Ok(Box::new(cohere::Cohere::<B>::load(gguf, &device)?)),
+        "cohere_v2" => Ok(Box::new(cohere_v2::CohereV2::<B>::load(gguf, &device)?)),
+        "granite" => Ok(Box::new(granite::Granite::<B>::load(gguf, &device)?)),
+        "granite_nar" => Ok(Box::new(granite_nar::GraniteNar::<B>::load(gguf, &device)?)),
+        "granite5_ctc" | "granite_speech5_ctc" => Ok(Box::new(granite5_ctc::Granite5Ctc::<B>::load(gguf, &device)?)),
+        "sensevoice" => Ok(Box::new(sensevoice::SenseVoice::<B>::load(gguf, &device)?)),
+        "funasr_nano" => Ok(Box::new(funasr_nano::FunasrNano::<B>::load(gguf, &device)?)),
+        "gigaam" => Ok(Box::new(gigaam::Gigaam::<B>::load(gguf, &device)?)),
+        "medasr" => Ok(Box::new(medasr::MedAsr::<B>::load(gguf, &device)?)),
+        "sava" => Ok(Box::new(sava::Sava::<B>::load(gguf, &device)?)),
+        "sortformer" => Ok(Box::new(sortformer::Sortformer::<B>::load(gguf, &device)?)),
+        "moss" => Ok(Box::new(moss::Moss::<B>::load(gguf, &device)?)),
+        "nemotron3_diar" => Ok(Box::new(nemotron3_diar::Nemotron3Diar::<B>::load(gguf, &device)?)),
+        "ecapa_tdnn" => Ok(Box::new(ecapa_tdnn::EcapaTdnn::<B>::load(gguf, &device)?)),
+        "silero_vad" => Ok(Box::new(silero_vad::SileroVad::<B>::load(gguf, &device)?)),
+        "smart_turn" => Ok(Box::new(smart_turn::SmartTurn::<B>::load(gguf, &device)?)),
+        other => Err(SessionError::UnknownArch(other.to_string())),
+    }
+}

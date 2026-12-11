@@ -1,0 +1,10 @@
+[package]
+name = "transcribe-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Model families for the pure-Rust transcribe port (port of transcribe.cpp's src/arch/*)."
+
+[dependencies]
+transcribe-core = { path = "../transcribe-core" }
+burn = { workspace = true }

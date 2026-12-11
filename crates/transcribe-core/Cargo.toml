@@ -1,0 +1,18 @@
+[package]
+name = "transcribe-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core runtime for the pure-Rust transcribe port: GGUF reader, backends, audio, frontends, tokenizers, sessions."
+
+[dependencies]
+burn = { workspace = true }
+memmap2 = { workspace = true }
+half = { workspace = true }
+symphonia = { workspace = true }
+thiserror = { workspace = true }
+fancy-regex = "0.14"
+wgpu = "25"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"

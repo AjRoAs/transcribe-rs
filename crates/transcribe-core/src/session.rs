@@ -1,0 +1,241 @@
+//! Public session API: run params, results, traits, and the model registry.
+//!
+//! Mirrors transcribe.cpp's public C API (`transcribe.h`): load a GGUF
+//! model, run it over 16 kHz mono audio, get a transcript back. Rust
+//! flavor: families are generic over the burn backend; `load_model`
+//! dispatches Cpu/Gpu at the boundary and erases the backend behind
+//! `Box<dyn Session>`.
+
+use std::time::Instant;
+
+use crate::gguf::GgufError;
+
+/// Decode task (whisper-style task tokens; other families ignore).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Task {
+    #[default]
+    Transcribe,
+    Translate,
+    Instruct,
+}
+
+/// Timestamp granularity requested by the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimestampKind {
+    None,
+    /// Richest granularity the model supports.
+    #[default]
+    Auto,
+    Segment,
+    Word,
+    Token,
+}
+
+/// Per-run decoding options (mirrors `transcribe_run_params`).
+#[derive(Debug, Clone)]
+pub struct RunParams {
+    pub task: Task,
+    /// Whisper language hint (e.g. "es"); None = auto-detect.
+    pub language: Option<String>,
+    /// Initial decoder prompt (whisper/parakeet prompting).
+    pub prompt: Option<String>,
+    pub timestamps: TimestampKind,
+    pub max_tokens: Option<usize>,
+    pub temperature: f32,
+    /// Greedy unless > 1 (beam width).
+    pub beam_width: usize,
+    pub repetition_penalty: f32,
+    /// Suppress blanks/non-speech tokens (CTC families).
+    pub suppress_blank: bool,
+    /// Log-mel padding: pad audio to this many seconds (whisper: 30).
+    pub pad_to_seconds: Option<f32>,
+    /// Extra: phrase boosting hints (families that support it).
+    pub phrases: Vec<String>,
+}
+
+impl Default for RunParams {
+    fn default() -> Self {
+        RunParams {
+            task: Task::default(),
+            language: None,
+            prompt: None,
+            timestamps: TimestampKind::Auto,
+            max_tokens: None,
+            temperature: 0.0,
+            beam_width: 1,
+            repetition_penalty: 1.0,
+            suppress_blank: true,
+            pad_to_seconds: None,
+            phrases: Vec::new(),
+        }
+    }
+}
+
+/// One decoded word with timing.
+#[derive(Debug, Clone)]
+pub struct Word {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+/// One VAD speech segment (sample indices at 16 kHz).
+#[derive(Debug, Clone)]
+pub struct VadSegment {
+    pub start_sample: i64,
+    pub end_sample: i64,
+}
+
+/// VAD parameters (mirrors `transcribe_vad_params`; negative neg_threshold
+/// resolves to max(threshold - 0.15, 0.01)).
+#[derive(Debug, Clone)]
+pub struct VadParams {
+    pub threshold: f64,
+    pub neg_threshold: f64,
+    pub min_speech_ms: i64,
+    pub min_silence_ms: i64,
+    pub speech_pad_ms: i64,
+    /// 0 = no limit.
+    pub max_speech_ms: i64,
+}
+
+impl Default for VadParams {
+    fn default() -> Self {
+        VadParams {
+            threshold: 0.5,
+            neg_threshold: -1.0,
+            min_speech_ms: 250,
+            min_silence_ms: 100,
+            speech_pad_ms: 30,
+            max_speech_ms: 0,
+        }
+    }
+}
+
+/// One ranked language candidate (mirrors `transcribe_langid_candidate`).
+#[derive(Debug, Clone)]
+pub struct LangidCandidate {
+    pub index: i32,
+    pub code: String,
+    pub name: String,
+    /// Softmax probability over the allowed set.
+    pub p: f32,
+    pub logit: f32,
+}
+
+/// One transcript segment with timing and optional speaker.
+#[derive(Debug, Clone)]
+pub struct Segment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub words: Vec<Word>,
+    pub speaker: Option<String>,
+}
+
+/// Full transcription result (mirrors the C++ result accessors).
+#[derive(Debug, Clone)]
+pub struct Transcript {
+    /// Clean full text (segments joined).
+    pub text: String,
+    pub segments: Vec<Segment>,
+    /// Detected/requested language (whisper langid, etc.).
+    pub language: Option<String>,
+    /// Decode throughput: tokens per second.
+    pub tokens_per_second: f64,
+    /// Wall-clock decode time.
+    pub decode_secs: f64,
+}
+
+impl Transcript {
+    pub fn new(text: String) -> Transcript {
+        Transcript {
+            text,
+            segments: Vec::new(),
+            language: None,
+            tokens_per_second: 0.0,
+            decode_secs: 0.0,
+        }
+    }
+}
+
+/// Errors from the session layer.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("gguf: {0}")]
+    Gguf(#[from] GgufError),
+    #[error("unknown architecture: {0}")]
+    UnknownArch(String),
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Object-safe session trait: run transcription over 16 kHz mono audio.
+pub trait Session: Send {
+    /// Family name (the `general.architecture` value).
+    fn arch(&self) -> &'static str;
+    /// Transcribe one utterance.
+    fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError>;
+    /// Feature probes (PNC/ITN/diarization/support flags).
+    fn supports(&self, feature: Feature) -> bool {
+        matches!(feature, Feature::Timestamps | Feature::Prompting)
+    }
+    /// VAD role: speech segments (sample indices at 16 kHz). Families
+    /// without the VAD role return Unsupported.
+    fn vad(&mut self, _audio: &[f32], _params: &VadParams) -> Result<Vec<VadSegment>, SessionError> {
+        Err(SessionError::Unsupported(format!("{}: rol VAD", self.arch())))
+    }
+    /// LANGID role: ranked language candidates. `allowed` restricts the
+    /// decision to those codes (empty = every label).
+    fn langid(&mut self, _audio: &[f32], _allowed: &[String]) -> Result<Vec<LangidCandidate>, SessionError> {
+        Err(SessionError::Unsupported(format!("{}: rol LANGID", self.arch())))
+    }
+    /// TURN role: probability that the speaker finished the turn.
+    /// `threshold` negative = the model's recommended cut-off.
+    fn turn(&mut self, _audio: &[f32], _threshold: f64) -> Result<f64, SessionError> {
+        Err(SessionError::Unsupported(format!("{}: rol TURN", self.arch())))
+    }
+    /// DIARIZE role: speaker turns over the recording.
+    fn diarize(&mut self, _audio: &[f32]) -> Result<Vec<Segment>, SessionError> {
+        Err(SessionError::Unsupported(format!("{}: rol DIARIZE", self.arch())))
+    }
+}
+
+/// Model capability probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    Pnc,
+    Itn,
+    Diarization,
+    Timestamps,
+    Prompting,
+    Streaming,
+}
+
+/// Streaming session trait (moonshine_streaming, voxtral_realtime,
+/// parakeet chunked). Feed audio incrementally; get partial transcripts.
+pub trait StreamSession: Send {
+    /// Feed a chunk of 16 kHz mono audio. Returns Some(text) when the
+    /// model commits a stable prefix.
+    fn feed(&mut self, audio: &[f32]) -> Result<Option<String>, SessionError>;
+    /// Flush remaining state into the final transcript.
+    fn flush(&mut self) -> Result<Transcript, SessionError>;
+}
+
+// ---- registry lives in transcribe-models (families depend on core) -----
+
+/// Time a closure and stamp tokens_per_second / decode_secs onto a result.
+pub fn stamp_result<F>(f: F, n_tokens: usize) -> Result<Transcript, SessionError>
+where
+    F: FnOnce() -> Result<Transcript, SessionError>,
+{
+    let t0 = Instant::now();
+    let mut tr = f()?;
+    tr.decode_secs = t0.elapsed().as_secs_f64();
+    if tr.decode_secs > 0.0 {
+        tr.tokens_per_second = n_tokens as f64 / tr.decode_secs;
+    }
+    Ok(tr)
+}

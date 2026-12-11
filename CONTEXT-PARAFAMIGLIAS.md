@@ -1,0 +1,97 @@
+# transcribe-rs — contexto para portar una familia
+
+Port de `transcribe.cpp` (C++ → Rust puro, burn 0.18). El workspace vive en
+`~/proyectos/transcribe-rs`; el C++ original en `/tmp/transcribe.cpp`.
+
+## Tu tarea
+Portar UNA o MÁS familias: reemplazar el stub de su módulo en
+`crates/transcribe-models/src/<familia>.rs` por la implementación completa,
+leyendo el C++ correspondiente en `/tmp/transcribe.cpp/src/arch/<familia>/`.
+Reglas:
+- **Sin stubs, sin código muerto**: nada de `todo!()`, `unimplemented!()`,
+  "port pendiente", ni funciones que nadie llama. Cada rama del C++ se porta.
+- Mantén el contrato del stub: struct `<Nombre><B: Backend>`,
+  `<Nombre>::load(gguf: &GgufFile, device: &B::Device) -> Result<Self, SessionError>`,
+  `impl Session` (`arch()` + `run()`), y sobreescribe `supports()` según el
+  catálogo. Familias streaming (`moonshine_streaming`, `voxtral_realtime`,
+  parakeet multitalker) además implementan `impl StreamSession`
+  (`feed`/`flush`).
+- Portar bottom-up leyendo el C++ pieza por pieza: pesos/tensor names
+  (`weights.cpp`/`weights.h`), encoder, decoder, run loop. Copia constantes y
+  casos borde literalmente.
+- Los nombres de tensores GGUF y las claves de metadata (`<arch>.n_layers`,
+  `<arch>.d_model`, ...) salen del C++ — no los inventes.
+- **Trabaja en tu propia copia**: `cp -r ~/proyectos/transcribe-rs <tu-scratch>/ws` y
+  compila ahí (`source ~/.cargo/env && cargo check --workspace`). Al final
+  deja los módulos terminados en tu copia y reporting las rutas.
+- Añade tests unitarios donde el C++ tiene asserts o invariantes fáciles
+  (sizes, dequant, decoding greedy pequeño). `cargo test --workspace` antes
+  de terminar.
+- Verificación e2e recomendada si hay modelo pequeño: descargar GGUF de HF
+  y transcribir `/tmp/transcribe.cpp/samples/fleurs-en.wav` (o el idioma
+  aplicable: fleurs-es.wav, fleurs-de.wav, ...). Patrón:
+  `curl -L -o /tmp/m.gguf https://huggingface.co/<published_repo>/resolve/main/<file>`
+  (los `published_repo` y archivos están en `/tmp/transcribe.cpp/catalog/<modelo>.json`).
+  Luego `cargo run -p transcribe-cli -- -m /tmp/m.gguf --cpu <wav>`.
+  Si el modelo es grande (1B+), usa `--cpu` y acepta lentitud; con `--gpu`
+  (Radeon 880M, Vulkan) prueba que al menos carga y da un paso.
+
+## API del core (ya portada, NO la modifiques salvo necesidad)
+- `crates/transcribe-core/src/gguf.rs`: `GgufFile::open`, `get_str/get_u32/
+  get_u64/get_i32/get_f32/get_bool/get_string_array/get_uint_array`,
+  `require_str`, `tensor(name) -> Option<&TensorInfo>`, `tensor_bytes`,
+  `load_f32(name) -> Result<Vec<f32>>` (dequantiza F32/F16/BF16/Q4_0/Q4_1/
+  Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K), `load_matrix(name) ->
+  Result<(Vec<f32>, rows, cols)>`.
+- `src/session.rs`: `RunParams` (task/language/prompt/timestamps/max_tokens/
+  temperature/beam_width/repetition_penalty/suppress_blank/pad_to_seconds/
+  phrases), `Task`, `TimestampKind`, `Transcript{text,segments,language,
+  tokens_per_second,decode_secs}`, `Segment{start,end,text,words,speaker}`,
+  `Word{start,end,text}`, `SessionError{Gguf,UnknownArch,Unsupported,Other}`,
+  trait `Session{arch,run,supports}`, trait `StreamSession{feed,flush}`,
+  `Feature{Pnc,Itn,Diarization,Timestamps,Prompting,Streaming}`,
+  `stamp_result(f, n_tokens)`.
+- `src/backend.rs`: `Cpu = NdArray<f32>`, `Gpu = Wgpu<f32,i32>`,
+  `BackendKind`, `list_devices`, `pick_backend`.
+- `src/fbank.rs`: frontends mel (NeMo/Whisper/Voxtral/SpeechBrain) y fbank
+  Kaldi ya portados — usa lo que exista ahí, no re-implementes.
+- `src/tokenizer.rs`: BPE byte-level, SentencePiece, charwise; pretokenizers
+  con regex (qwen2, GPT-2...). Reutilízalos.
+- `src/audio.rs`: `Audio::load_16k_mono` (symphonia: wav/mp3/ogg/flac/aac/m4a).
+
+## Pitfalls conocidos (burn 0.18 / wgpu / port)
+- `Backend` es `burn::tensor::backend::Backend` (no `burn::backend::Backend`).
+- `Wgpu` es alias `Fusion<..>` sin `default_device()`; usa `Default::default()`.
+  `Tensor::matmul` consume self (clona). Lee datos con `.to_data()`.
+- `wgpu` no se reexporta: si enumeras adapters usa el crate `wgpu = "25"`.
+- Constructores genéricos en el registry necesitan `Family::<B>::load(..)`.
+- Regex con lookahead (`\s+(?!\S)`) necesita `fancy-regex`; `regex` la rechaza.
+- FFT con threads: cada thread su chunk de salida (`iter_mut().zip(ranges)`
+  dentro de `thread::scope`), merge después.
+- Porta TODAS las ramas de cada función C++ (hay caminos fp32 y fp64; portar
+  una compila pero panica con la config de la otra familia).
+- Rederiva los sizes del C++ (`n_mels + 2` mel edges; buffer FFT complej
+  interleaved = 2*n). Tests unitarios pequeños los cazan.
+- symphonia: sin `track_by_id`; clona `track.codec_params` antes del loop de
+  packets; `SignalSpec` usa `rate`/`channels`.
+- Piping de cargo por grep/tail esconde el exit status: lee las líneas
+  `test result:`.
+- Release builds de burn+wgpu pueden pasar 600s: usa `cargo check`/debug y
+  background si hace falta.
+- KV cache: los decoders autoregresivos llevan cache por capas; en burn 0.18
+  con NdArray/Wgpu usa `Tensor` apilado `[layers, ...]` o cache por paso —
+  mira cómo lo hace el C++ (`decoder.cpp`) y elige lo más simple que funcione
+  en ambos backends. Rendimiento > corrección aquí.
+
+## Registry
+`crates/transcribe-models/src/lib.rs` despacha por `general.architecture`.
+Tu familia ya tiene su entrada; no la toques salvo que cambies el nombre del
+struct.
+
+## Entrega (formato de tu resumen final)
+1. Qué familias portaste y rutas de los archivos.
+2. `cargo check`/`cargo test --workspace`: resultado real (líneas `test result:`).
+3. E2E: modelo usado, comando, salida (primeros caracteres del texto) o por
+   qué se saltó.
+4. Decisiones y desviaciones respecto al C++ (y por qué).
+5. Pendientes que necesite el integrador (helpers de core, CLI, docs).

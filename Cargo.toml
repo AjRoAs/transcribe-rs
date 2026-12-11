@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/transcribe-core",
+    "crates/transcribe-models",
+    "crates/transcribe-cli",
+    "crates/transcribe-tools",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+burn = { version = "0.18", features = ["ndarray", "wgpu"] }
+memmap2 = "0.9"
+half = "2"
+symphonia = { version = "0.5", features = ["wav", "mp3", "ogg", "flac", "aac", "isomp4"] }
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

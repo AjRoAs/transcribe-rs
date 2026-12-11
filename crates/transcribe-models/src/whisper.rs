@@ -1,0 +1,1877 @@
+//! Whisper ASR family (port of `transcribe.cpp/src/arch/whisper/`).
+//!
+//! Encoder-decoder Transformer with 2-layer Conv1d mel stem, learned positional
+//! embeddings, tied LM head, 99-language auto-detection, segment timestamps,
+//! temperature fallback, no-speech skip, initial prompt, and `chunked-unbounded`
+//! long-form seek loop.
+
+use std::time::Instant;
+
+use burn::tensor::activation::{gelu, softmax};
+use burn::tensor::backend::Backend;
+use burn::tensor::module::conv1d;
+use burn::tensor::ops::ConvOptions;
+use burn::tensor::{Int, Tensor, TensorData};
+
+use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
+use transcribe_core::gguf::{GgufError, GgufFile, MetaValue};
+use transcribe_core::session::{
+    Feature, RunParams, Segment, Session, SessionError, Task, TimestampKind, Transcript,
+};
+use transcribe_core::tokenizer::Tokenizer;
+
+const K_LN_EPS: f32 = 1e-5;
+const K_MAX_NEW_TOKENS: usize = 256;
+const K_DEFAULT_MAX_PREV_CONTEXT: usize = 223;
+const K_DEFAULT_TEMP_INC: f32 = 0.2;
+const K_DEFAULT_COMPRESSION_THOLD: f32 = 2.4;
+const K_DEFAULT_LOGPROB_THOLD: f32 = -1.0;
+const K_DEFAULT_NO_SPEECH_THOLD: f32 = 0.6;
+const K_DEFAULT_MAX_INITIAL_TS: f32 = 1.0;
+
+// ---- HParams ----------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct WhisperHParams {
+    // Encoder
+    enc_n_layers: usize,
+    enc_d_model: usize,
+    enc_n_heads: usize,
+    enc_ffn_dim: usize,
+    enc_num_mel_bins: usize,
+    enc_max_source_positions: usize,
+
+    // Decoder
+    dec_n_layers: usize,
+    dec_d_model: usize,
+    dec_n_heads: usize,
+    dec_ffn_dim: usize,
+    dec_max_target_positions: usize,
+    dec_vocab_size: usize,
+
+    // Generation contract
+    decoder_start_token_id: i32,
+    no_timestamps_token_id: i32,
+    transcribe_token_id: i32,
+    translate_token_id: i32,
+    prev_sot_token_id: i32,
+    suppress_tokens: Vec<i32>,
+    begin_suppress_tokens: Vec<i32>,
+
+    // Frontend
+    fe_num_mels: usize,
+    fe_sample_rate: usize,
+    fe_n_fft: usize,
+    fe_win_length: usize,
+    fe_hop_length: usize,
+    fe_pre_emphasis: f32,
+    fe_f_min: f32,
+    fe_f_max: f32,
+    fe_n_samples: usize,
+    fe_nb_max_frames: usize,
+
+    // Capabilities
+    cap_lang_detect: bool,
+    cap_translate: bool,
+    cap_timestamps: bool,
+}
+
+fn req_u32(gguf: &GgufFile, key: &str) -> Result<usize, SessionError> {
+    gguf.get_u32(key)
+        .map(|v| v as usize)
+        .ok_or_else(|| SessionError::Gguf(GgufError::MissingKey(key.to_string())))
+}
+
+fn req_str<'a>(gguf: &'a GgufFile, key: &str) -> Result<&'a str, SessionError> {
+    gguf.get_str(key)
+        .ok_or_else(|| SessionError::Gguf(GgufError::MissingKey(key.to_string())))
+}
+
+fn opt_i32_kv(gguf: &GgufFile, key: &str) -> i32 {
+    gguf.get_u32(key)
+        .map(|v| v as i32)
+        .or_else(|| gguf.get_i32(key))
+        .unwrap_or(-1)
+}
+
+fn opt_i32_array(gguf: &GgufFile, key: &str) -> Vec<i32> {
+    match gguf.kv.get(key) {
+        Some(MetaValue::Array(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                MetaValue::I32(x) => Some(*x),
+                MetaValue::U32(x) => Some(*x as i32),
+                MetaValue::I64(x) => Some(*x as i32),
+                MetaValue::U64(x) => Some(*x as i32),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+impl WhisperHParams {
+    fn from_gguf(gguf: &GgufFile) -> Result<Self, SessionError> {
+        let enc_n_layers = req_u32(gguf, "stt.whisper.encoder.n_layers")?;
+        let enc_d_model = req_u32(gguf, "stt.whisper.encoder.d_model")?;
+        let enc_n_heads = req_u32(gguf, "stt.whisper.encoder.n_heads")?;
+        let enc_ffn_dim = req_u32(gguf, "stt.whisper.encoder.ffn_dim")?;
+        let enc_num_mel_bins = req_u32(gguf, "stt.whisper.encoder.num_mel_bins")?;
+        let enc_max_source_positions = req_u32(gguf, "stt.whisper.encoder.max_source_positions")?;
+        let enc_act = req_str(gguf, "stt.whisper.encoder.activation")?;
+
+        let dec_n_layers = req_u32(gguf, "stt.whisper.decoder.n_layers")?;
+        let dec_d_model = req_u32(gguf, "stt.whisper.decoder.d_model")?;
+        let dec_n_heads = req_u32(gguf, "stt.whisper.decoder.n_heads")?;
+        let dec_ffn_dim = req_u32(gguf, "stt.whisper.decoder.ffn_dim")?;
+        let dec_max_target_positions = req_u32(gguf, "stt.whisper.decoder.max_target_positions")?;
+        let dec_vocab_size = req_u32(gguf, "stt.whisper.decoder.vocab_size")?;
+        let dec_act = req_str(gguf, "stt.whisper.decoder.activation")?;
+        let dec_tie = gguf
+            .get_bool("stt.whisper.decoder.tie_word_embeddings")
+            .unwrap_or(true);
+        let dec_scale = gguf
+            .get_bool("stt.whisper.decoder.scale_embedding")
+            .unwrap_or(false);
+
+        let decoder_start_token_id = req_u32(gguf, "stt.whisper.decoder_start_token_id")? as i32;
+        let no_timestamps_token_id = req_u32(gguf, "stt.whisper.no_timestamps_token_id")? as i32;
+        let transcribe_token_id = opt_i32_kv(gguf, "stt.whisper.transcribe_token_id");
+        let translate_token_id = opt_i32_kv(gguf, "stt.whisper.translate_token_id");
+        let prev_sot_token_id = opt_i32_kv(gguf, "stt.whisper.prev_sot_token_id");
+        let suppress_tokens = opt_i32_array(gguf, "stt.whisper.suppress_tokens");
+        let begin_suppress_tokens = opt_i32_array(gguf, "stt.whisper.begin_suppress_tokens");
+
+        let fe_type = req_str(gguf, "stt.frontend.type")?;
+        let fe_num_mels = req_u32(gguf, "stt.frontend.num_mels")?;
+        let fe_sample_rate = req_u32(gguf, "stt.frontend.sample_rate")?;
+        let fe_n_fft = req_u32(gguf, "stt.frontend.n_fft")?;
+        let fe_win_length = req_u32(gguf, "stt.frontend.win_length")?;
+        let fe_hop_length = req_u32(gguf, "stt.frontend.hop_length")?;
+        let fe_window = req_str(gguf, "stt.frontend.window")?;
+        let fe_normalize = req_str(gguf, "stt.frontend.normalize")?;
+        let fe_dither = gguf.get_f32("stt.frontend.dither").unwrap_or(0.0);
+        let fe_pre_emphasis = gguf.get_f32("stt.frontend.pre_emphasis").unwrap_or(0.0);
+        let fe_f_min = gguf.get_f32("stt.frontend.f_min").unwrap_or(0.0);
+        let fe_f_max = gguf.get_f32("stt.frontend.f_max").unwrap_or(8000.0);
+        let fe_pad_mode = gguf.get_str("stt.frontend.pad_mode").unwrap_or("reflect");
+        let fe_center = gguf.get_bool("stt.frontend.center").unwrap_or(true);
+        let fe_mel_norm = gguf.get_str("stt.frontend.mel_norm").unwrap_or("slaney");
+        let fe_n_samples = gguf.get_u32("stt.frontend.n_samples").unwrap_or(480_000) as usize;
+        let fe_nb_max_frames = gguf.get_u32("stt.frontend.nb_max_frames").unwrap_or(3000) as usize;
+
+        // Capabilities: multilingual defaults overridden by GGUF KV.
+        let cap_lang_detect = gguf.get_bool("stt.capability.lang_detect").unwrap_or(true);
+        let cap_translate = gguf.get_bool("stt.capability.translate").unwrap_or(true);
+        let cap_timestamps = gguf.get_bool("stt.capability.timestamps").unwrap_or(true);
+
+        // Cross-field validation (mirrors weights.cpp).
+        if enc_n_layers == 0
+            || enc_d_model == 0
+            || enc_n_heads == 0
+            || enc_ffn_dim == 0
+            || enc_num_mel_bins == 0
+            || enc_max_source_positions == 0
+            || enc_d_model % enc_n_heads != 0
+        {
+            return Err(SessionError::Other("whisper: invalid encoder hparams".into()));
+        }
+        if dec_n_layers == 0
+            || dec_d_model == 0
+            || dec_n_heads == 0
+            || dec_ffn_dim == 0
+            || dec_max_target_positions == 0
+            || dec_vocab_size == 0
+            || dec_d_model % dec_n_heads != 0
+        {
+            return Err(SessionError::Other("whisper: invalid decoder hparams".into()));
+        }
+        if enc_d_model != dec_d_model {
+            return Err(SessionError::Other(
+                "whisper: encoder d_model != decoder d_model".into(),
+            ));
+        }
+        if enc_act != "gelu" || dec_act != "gelu" {
+            return Err(SessionError::Other(
+                "whisper: only gelu activation is supported".into(),
+            ));
+        }
+        if !dec_tie || dec_scale {
+            return Err(SessionError::Other(
+                "whisper: unsupported tie_word_embeddings/scale_embedding".into(),
+            ));
+        }
+        if fe_num_mels != enc_num_mel_bins
+            || fe_type != "mel"
+            || fe_win_length != fe_n_fft
+            || (fe_window != "hann" && fe_window != "hann_periodic")
+            || fe_normalize != "whisper_logmel"
+            || fe_mel_norm != "slaney"
+            || fe_pad_mode != "reflect"
+            || !fe_center
+            || fe_dither != 0.0
+        {
+            return Err(SessionError::Other("whisper: unsupported frontend config".into()));
+        }
+
+        Ok(WhisperHParams {
+            enc_n_layers,
+            enc_d_model,
+            enc_n_heads,
+            enc_ffn_dim,
+            enc_num_mel_bins,
+            enc_max_source_positions,
+            dec_n_layers,
+            dec_d_model,
+            dec_n_heads,
+            dec_ffn_dim,
+            dec_max_target_positions,
+            dec_vocab_size,
+            decoder_start_token_id,
+            no_timestamps_token_id,
+            transcribe_token_id,
+            translate_token_id,
+            prev_sot_token_id,
+            suppress_tokens,
+            begin_suppress_tokens,
+            fe_num_mels,
+            fe_sample_rate,
+            fe_n_fft,
+            fe_win_length,
+            fe_hop_length,
+            fe_pre_emphasis,
+            fe_f_min,
+            fe_f_max,
+            fe_n_samples,
+            fe_nb_max_frames,
+            cap_lang_detect,
+            cap_translate,
+            cap_timestamps,
+        })
+    }
+}
+
+// ---- Weights ----------------------------------------------------------------
+
+struct Linear<B: Backend> {
+    /// Stored transposed as [in_dim, out_dim] for `x.matmul(w_t)`.
+    w_t: Tensor<B, 2>,
+    b: Option<Tensor<B, 1>>,
+}
+
+impl<B: Backend> Linear<B> {
+    fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+        let y = x.matmul(self.w_t.clone());
+        match &self.b {
+            Some(b) => y + b.clone().unsqueeze::<2>(),
+            None => y,
+        }
+    }
+}
+
+struct LayerNormW<B: Backend> {
+    w: Tensor<B, 1>,
+    b: Tensor<B, 1>,
+}
+
+impl<B: Backend> LayerNormW<B> {
+    fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+        let (var, mean) = x.clone().var_mean_bias(1);
+        let norm = (x - mean) / (var + K_LN_EPS).sqrt();
+        norm * self.w.clone().unsqueeze::<2>() + self.b.clone().unsqueeze::<2>()
+    }
+}
+
+struct EncBlock<B: Backend> {
+    norm_attn: LayerNormW<B>,
+    attn_q: Linear<B>,
+    attn_k: Linear<B>,
+    attn_v: Linear<B>,
+    attn_out: Linear<B>,
+    norm_ffn: LayerNormW<B>,
+    ffn_fc1: Linear<B>,
+    ffn_fc2: Linear<B>,
+}
+
+struct DecBlock<B: Backend> {
+    norm_self: LayerNormW<B>,
+    self_q: Linear<B>,
+    self_k: Linear<B>,
+    self_v: Linear<B>,
+    self_out: Linear<B>,
+    norm_cross: LayerNormW<B>,
+    cross_q: Linear<B>,
+    cross_k: Linear<B>,
+    cross_v: Linear<B>,
+    cross_out: Linear<B>,
+    norm_ffn: LayerNormW<B>,
+    ffn_fc1: Linear<B>,
+    ffn_fc2: Linear<B>,
+}
+
+struct WhisperWeights<B: Backend> {
+    // Encoder stem
+    conv0_w: Tensor<B, 3>, // [d_model, n_mels, 3]
+    conv0_b: Tensor<B, 1>, // [d_model]
+    conv1_w: Tensor<B, 3>, // [d_model, d_model, 3]
+    conv1_b: Tensor<B, 1>, // [d_model]
+    // Encoder top + blocks
+    enc_pos_emb: Tensor<B, 2>, // [max_source_positions, d_model]
+    enc_blocks: Vec<EncBlock<B>>,
+    enc_final_norm: LayerNormW<B>,
+    // Decoder top + blocks
+    dec_token_embd: Tensor<B, 2>,   // [vocab_size, d_model]
+    dec_token_embd_t: Tensor<B, 2>, // [d_model, vocab_size] (tied lm_head)
+    dec_pos_emb: Tensor<B, 2>,      // [max_target_positions, d_model]
+    dec_blocks: Vec<DecBlock<B>>,
+    dec_final_norm: LayerNormW<B>,
+}
+
+fn load_1d<B: Backend>(
+    gguf: &GgufFile,
+    name: &str,
+    len: usize,
+    device: &B::Device,
+) -> Result<Tensor<B, 1>, SessionError> {
+    let data = gguf.load_f32(name)?;
+    if data.len() != len {
+        return Err(SessionError::Other(format!(
+            "whisper: tensor {name} len {} != expected {len}",
+            data.len()
+        )));
+    }
+    Ok(Tensor::from_data(TensorData::new(data, [len]), device))
+}
+
+fn load_2d<B: Backend>(
+    gguf: &GgufFile,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    device: &B::Device,
+) -> Result<Tensor<B, 2>, SessionError> {
+    let data = gguf.load_f32(name)?;
+    if data.len() != rows * cols {
+        return Err(SessionError::Other(format!(
+            "whisper: tensor {name} len {} != expected {}x{}",
+            data.len(),
+            rows,
+            cols
+        )));
+    }
+    Ok(Tensor::from_data(TensorData::new(data, [rows, cols]), device))
+}
+
+fn load_3d<B: Backend>(
+    gguf: &GgufFile,
+    name: &str,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+    device: &B::Device,
+) -> Result<Tensor<B, 3>, SessionError> {
+    let data = gguf.load_f32(name)?;
+    if data.len() != d0 * d1 * d2 {
+        return Err(SessionError::Other(format!(
+            "whisper: tensor {name} len {} != expected {}x{}x{}",
+            data.len(),
+            d0,
+            d1,
+            d2
+        )));
+    }
+    Ok(Tensor::from_data(TensorData::new(data, [d0, d1, d2]), device))
+}
+
+fn load_linear<B: Backend>(
+    gguf: &GgufFile,
+    w_name: &str,
+    b_name: Option<&str>,
+    in_dim: usize,
+    out_dim: usize,
+    device: &B::Device,
+) -> Result<Linear<B>, SessionError> {
+    // GGUF stores [out_dim, in_dim] row-major (ggml ne=[in_dim, out_dim]).
+    let w = load_2d::<B>(gguf, w_name, out_dim, in_dim, device)?;
+    let b = match b_name {
+        Some(bn) => Some(load_1d::<B>(gguf, bn, out_dim, device)?),
+        None => None,
+    };
+    Ok(Linear { w_t: w.transpose(), b })
+}
+
+fn load_ln<B: Backend>(
+    gguf: &GgufFile,
+    w_name: &str,
+    b_name: &str,
+    dim: usize,
+    device: &B::Device,
+) -> Result<LayerNormW<B>, SessionError> {
+    Ok(LayerNormW {
+        w: load_1d::<B>(gguf, w_name, dim, device)?,
+        b: load_1d::<B>(gguf, b_name, dim, device)?,
+    })
+}
+
+impl<B: Backend> WhisperWeights<B> {
+    fn load(gguf: &GgufFile, hp: &WhisperHParams, device: &B::Device) -> Result<Self, SessionError> {
+        let d = hp.enc_d_model;
+        let n_mel = hp.enc_num_mel_bins;
+        let enc_ff = hp.enc_ffn_dim;
+        let src_pos = hp.enc_max_source_positions;
+        let dec_ff = hp.dec_ffn_dim;
+        let tgt_pos = hp.dec_max_target_positions;
+        let vocab = hp.dec_vocab_size;
+
+        let conv0_w = load_3d::<B>(gguf, "enc.conv.0.weight", d, n_mel, 3, device)?;
+        let conv0_b = load_1d::<B>(gguf, "enc.conv.0.bias", d, device)?;
+        let conv1_w = load_3d::<B>(gguf, "enc.conv.1.weight", d, d, 3, device)?;
+        let conv1_b = load_1d::<B>(gguf, "enc.conv.1.bias", d, device)?;
+
+        let enc_pos_emb = load_2d::<B>(gguf, "enc.pos_emb.weight", src_pos, d, device)?;
+        let enc_final_norm = load_ln::<B>(gguf, "enc.final_norm.weight", "enc.final_norm.bias", d, device)?;
+
+        let mut enc_blocks = Vec::with_capacity(hp.enc_n_layers);
+        for i in 0..hp.enc_n_layers {
+            enc_blocks.push(EncBlock {
+                norm_attn: load_ln::<B>(
+                    gguf,
+                    &format!("enc.blocks.{i}.norm_attn.weight"),
+                    &format!("enc.blocks.{i}.norm_attn.bias"),
+                    d,
+                    device,
+                )?,
+                attn_q: load_linear::<B>(
+                    gguf,
+                    &format!("enc.blocks.{i}.attn.q.weight"),
+                    Some(&format!("enc.blocks.{i}.attn.q.bias")),
+                    d,
+                    d,
+                    device,
+                )?,
+                attn_k: load_linear::<B>(
+                    gguf,
+                    &format!("enc.blocks.{i}.attn.k.weight"),
+                    None,
+                    d,
+                    d,
+                    device,
+                )?,
+                attn_v: load_linear::<B>(
+                    gguf,
+                    &format!("enc.blocks.{i}.attn.v.weight"),
+                    Some(&format!("enc.blocks.{i}.attn.v.bias")),
+                    d,
+                    d,
+                    device,
+                )?,
+                attn_out: load_linear::<B>(
+                    gguf,
+                    &format!("enc.blocks.{i}.attn.out.weight"),
+                    Some(&format!("enc.blocks.{i}.attn.out.bias")),
+                    d,
+                    d,
+                    device,
+                )?,
+                norm_ffn: load_ln::<B>(
+                    gguf,
+                    &format!("enc.blocks.{i}.norm_ffn.weight"),
+                    &format!("enc.blocks.{i}.norm_ffn.bias"),
+                    d,
+                    device,
+                )?,
+                ffn_fc1: load_linear::<B>(
+                    gguf,
+                    &format!("enc.blocks.{i}.ffn.fc1.weight"),
+                    Some(&format!("enc.blocks.{i}.ffn.fc1.bias")),
+                    d,
+                    enc_ff,
+                    device,
+                )?,
+                ffn_fc2: load_linear::<B>(
+                    gguf,
+                    &format!("enc.blocks.{i}.ffn.fc2.weight"),
+                    Some(&format!("enc.blocks.{i}.ffn.fc2.bias")),
+                    enc_ff,
+                    d,
+                    device,
+                )?,
+            });
+        }
+
+        let dec_token_embd = load_2d::<B>(gguf, "dec.token_embd.weight", vocab, d, device)?;
+        let dec_token_embd_t = dec_token_embd.clone().transpose();
+        let dec_pos_emb = load_2d::<B>(gguf, "dec.pos_emb.weight", tgt_pos, d, device)?;
+        let dec_final_norm = load_ln::<B>(gguf, "dec.final_norm.weight", "dec.final_norm.bias", d, device)?;
+
+        let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
+        for i in 0..hp.dec_n_layers {
+            dec_blocks.push(DecBlock {
+                norm_self: load_ln::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.norm_self.weight"),
+                    &format!("dec.blocks.{i}.norm_self.bias"),
+                    d,
+                    device,
+                )?,
+                self_q: load_linear::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.self_attn.q.weight"),
+                    Some(&format!("dec.blocks.{i}.self_attn.q.bias")),
+                    d,
+                    d,
+                    device,
+                )?,
+                self_k: load_linear::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.self_attn.k.weight"),
+                    None,
+                    d,
+                    d,
+                    device,
+                )?,
+                self_v: load_linear::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.self_attn.v.weight"),
+                    Some(&format!("dec.blocks.{i}.self_attn.v.bias")),
+                    d,
+                    d,
+                    device,
+                )?,
+                self_out: load_linear::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.self_attn.out.weight"),
+                    Some(&format!("dec.blocks.{i}.self_attn.out.bias")),
+                    d,
+                    d,
+                    device,
+                )?,
+                norm_cross: load_ln::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.norm_cross.weight"),
+                    &format!("dec.blocks.{i}.norm_cross.bias"),
+                    d,
+                    device,
+                )?,
+                cross_q: load_linear::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.cross_attn.q.weight"),
+                    Some(&format!("dec.blocks.{i}.cross_attn.q.bias")),
+                    d,
+                    d,
+                    device,
+                )?,
+                cross_k: load_linear::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.cross_attn.k.weight"),
+                    None,
+                    d,
+                    d,
+                    device,
+                )?,
+                cross_v: load_linear::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.cross_attn.v.weight"),
+                    Some(&format!("dec.blocks.{i}.cross_attn.v.bias")),
+                    d,
+                    d,
+                    device,
+                )?,
+                cross_out: load_linear::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.cross_attn.out.weight"),
+                    Some(&format!("dec.blocks.{i}.cross_attn.out.bias")),
+                    d,
+                    d,
+                    device,
+                )?,
+                norm_ffn: load_ln::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.norm_ffn.weight"),
+                    &format!("dec.blocks.{i}.norm_ffn.bias"),
+                    d,
+                    device,
+                )?,
+                ffn_fc1: load_linear::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.ffn.fc1.weight"),
+                    Some(&format!("dec.blocks.{i}.ffn.fc1.bias")),
+                    d,
+                    dec_ff,
+                    device,
+                )?,
+                ffn_fc2: load_linear::<B>(
+                    gguf,
+                    &format!("dec.blocks.{i}.ffn.fc2.weight"),
+                    Some(&format!("dec.blocks.{i}.ffn.fc2.bias")),
+                    dec_ff,
+                    d,
+                    device,
+                )?,
+            });
+        }
+
+        Ok(WhisperWeights {
+            conv0_w,
+            conv0_b,
+            conv1_w,
+            conv1_b,
+            enc_pos_emb,
+            enc_blocks,
+            enc_final_norm,
+            dec_token_embd,
+            dec_token_embd_t,
+            dec_pos_emb,
+            dec_blocks,
+            dec_final_norm,
+        })
+    }
+}
+
+// ---- Encoder / Decoder forward ----------------------------------------------
+
+fn mha_attend<B: Backend>(
+    q: Tensor<B, 3>, // [n_heads, T_q, head_dim]
+    k: Tensor<B, 3>, // [n_heads, T_k, head_dim]
+    v: Tensor<B, 3>, // [n_heads, T_k, head_dim]
+    mask: Option<Tensor<B, 3>>, // [1, T_q, T_k] additive
+    head_dim: usize,
+) -> Tensor<B, 2> {
+    let [n_heads, t_q, _] = q.dims();
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut scores = q.matmul(k.swap_dims(1, 2)) * scale;
+    if let Some(m) = mask {
+        scores = scores + m;
+    }
+    let attn = softmax(scores, 2);
+    let out = attn.matmul(v); // [n_heads, T_q, head_dim]
+    out.swap_dims(0, 1).reshape([t_q, n_heads * head_dim])
+}
+
+fn split_heads<B: Backend>(x: Tensor<B, 2>, n_heads: usize, head_dim: usize) -> Tensor<B, 3> {
+    let [t, _] = x.dims();
+    x.reshape([t, n_heads, head_dim]).swap_dims(0, 1)
+}
+
+fn encode_mel<B: Backend>(
+    w: &WhisperWeights<B>,
+    hp: &WhisperHParams,
+    mel: Tensor<B, 3>, // [1, n_mels, T]
+) -> Tensor<B, 2> {
+    let x = conv1d(
+        mel,
+        w.conv0_w.clone(),
+        Some(w.conv0_b.clone()),
+        ConvOptions::new([1], [1], [1], 1),
+    );
+    let x = gelu(x);
+    let x = conv1d(
+        x,
+        w.conv1_w.clone(),
+        Some(w.conv1_b.clone()),
+        ConvOptions::new([2], [1], [1], 1),
+    );
+    let x = gelu(x);
+    // [1, d_model, T_enc] -> [T_enc, d_model]
+    let [_, d_model, t_enc] = x.dims();
+    let x = x.reshape([d_model, t_enc]).swap_dims(0, 1);
+
+    let pos = if t_enc == hp.enc_max_source_positions {
+        w.enc_pos_emb.clone()
+    } else {
+        w.enc_pos_emb.clone().slice([0..t_enc, 0..d_model])
+    };
+    let mut x = x + pos;
+
+    let n_heads = hp.enc_n_heads;
+    let head_dim = d_model / n_heads;
+    for b in &w.enc_blocks {
+        let h = b.norm_attn.forward(x.clone());
+        let q = split_heads(b.attn_q.forward(h.clone()), n_heads, head_dim);
+        let k = split_heads(b.attn_k.forward(h.clone()), n_heads, head_dim);
+        let v = split_heads(b.attn_v.forward(h), n_heads, head_dim);
+        let attn = b.attn_out.forward(mha_attend(q, k, v, None, head_dim));
+        x = x + attn;
+
+        let h = b.norm_ffn.forward(x.clone());
+        let ffn = b.ffn_fc2.forward(gelu(b.ffn_fc1.forward(h)));
+        x = x + ffn;
+    }
+    w.enc_final_norm.forward(x)
+}
+
+struct CrossKv<B: Backend> {
+    layers: Vec<(Tensor<B, 3>, Tensor<B, 3>)>, // (k, v) each [n_heads, T_enc, head_dim]
+}
+
+struct SelfKv<B: Backend> {
+    layers: Vec<Option<(Tensor<B, 3>, Tensor<B, 3>)>>,
+    n_past: usize,
+}
+
+impl<B: Backend> SelfKv<B> {
+    fn new(n_layers: usize) -> Self {
+        Self {
+            layers: (0..n_layers).map(|_| None).collect(),
+            n_past: 0,
+        }
+    }
+}
+
+fn compute_cross_kv<B: Backend>(
+    w: &WhisperWeights<B>,
+    hp: &WhisperHParams,
+    enc_out: &Tensor<B, 2>,
+) -> CrossKv<B> {
+    let n_heads = hp.dec_n_heads;
+    let head_dim = hp.dec_d_model / n_heads;
+    let layers = w
+        .dec_blocks
+        .iter()
+        .map(|b| {
+            let k = split_heads(b.cross_k.forward(enc_out.clone()), n_heads, head_dim);
+            let v = split_heads(b.cross_v.forward(enc_out.clone()), n_heads, head_dim);
+            (k, v)
+        })
+        .collect();
+    CrossKv { layers }
+}
+
+fn causal_mask<B: Backend>(t_q: usize, device: &B::Device) -> Tensor<B, 3> {
+    let mut data = vec![0.0f32; t_q * t_q];
+    for q in 0..t_q {
+        for k in (q + 1)..t_q {
+            data[q * t_q + k] = -1e9;
+        }
+    }
+    Tensor::from_data(TensorData::new(data, [1, t_q, t_q]), device)
+}
+
+/// Run decoder for `token_ids` starting at position `self_kv.n_past`.
+/// Returns raw logits `[token_ids.len(), vocab_size]`.
+fn decode_step<B: Backend>(
+    w: &WhisperWeights<B>,
+    hp: &WhisperHParams,
+    cross_kv: &CrossKv<B>,
+    self_kv: &mut SelfKv<B>,
+    token_ids: &[i32],
+    device: &B::Device,
+) -> Tensor<B, 2> {
+    let n_tokens = token_ids.len();
+    let n_past = self_kv.n_past;
+    let d_model = hp.dec_d_model;
+    let n_heads = hp.dec_n_heads;
+    let head_dim = d_model / n_heads;
+
+    let idx_data: Vec<i32> = token_ids.to_vec();
+    let idx = Tensor::<B, 1, Int>::from_data(TensorData::new(idx_data, [n_tokens]), device);
+    let tok_emb = w.dec_token_embd.clone().select(0, idx);
+    let pos_emb = w
+        .dec_pos_emb
+        .clone()
+        .slice([n_past..(n_past + n_tokens), 0..d_model]);
+    let mut x = tok_emb + pos_emb;
+
+    let mask = if n_tokens > 1 {
+        Some(causal_mask::<B>(n_tokens, device))
+    } else {
+        None
+    };
+
+    for (li, b) in w.dec_blocks.iter().enumerate() {
+        // Self-attention
+        let h = b.norm_self.forward(x.clone());
+        let q = split_heads(b.self_q.forward(h.clone()), n_heads, head_dim);
+        let k_new = split_heads(b.self_k.forward(h.clone()), n_heads, head_dim);
+        let v_new = split_heads(b.self_v.forward(h), n_heads, head_dim);
+        let (k_all, v_all) = match self_kv.layers[li].take() {
+            Some((k_prev, v_prev)) => (
+                Tensor::cat(vec![k_prev, k_new], 1),
+                Tensor::cat(vec![v_prev, v_new], 1),
+            ),
+            None => (k_new, v_new),
+        };
+        let self_out = b.self_out.forward(mha_attend(
+            q,
+            k_all.clone(),
+            v_all.clone(),
+            mask.clone(),
+            head_dim,
+        ));
+        self_kv.layers[li] = Some((k_all, v_all));
+        x = x + self_out;
+
+        // Cross-attention
+        let h = b.norm_cross.forward(x.clone());
+        let q = split_heads(b.cross_q.forward(h), n_heads, head_dim);
+        let (ref ck, ref cv) = cross_kv.layers[li];
+        let cross_out = b.cross_out.forward(mha_attend(
+            q,
+            ck.clone(),
+            cv.clone(),
+            None,
+            head_dim,
+        ));
+        x = x + cross_out;
+
+        // FFN
+        let h = b.norm_ffn.forward(x.clone());
+        let ffn = b.ffn_fc2.forward(gelu(b.ffn_fc1.forward(h)));
+        x = x + ffn;
+    }
+
+    self_kv.n_past += n_tokens;
+    let x = w.dec_final_norm.forward(x);
+    x.matmul(w.dec_token_embd_t.clone())
+}
+
+// ---- Decoding rules & metrics (exact port of model.cpp) ---------------------
+
+/// Exact port of `apply_whisper_timestamp_rules` in `model.cpp`.
+fn apply_whisper_timestamp_rules(
+    logits: &mut [f32],
+    generated_ids: &[i32],
+    want_segment_timestamps: bool,
+    no_timestamps_token_id: i32,
+    timestamp_begin: i32,
+    vocab_size: usize,
+    eos_id: i32,
+    max_initial_timestamp_index: i32,
+) {
+    if !want_segment_timestamps {
+        return;
+    }
+    let token_is_ts = |id: i32| id >= timestamp_begin && (id as usize) < vocab_size;
+
+    if no_timestamps_token_id >= 0 && (no_timestamps_token_id as usize) < vocab_size {
+        logits[no_timestamps_token_id as usize] = f32::NEG_INFINITY;
+    }
+
+    let last_ts = generated_ids.last().copied().map(token_is_ts).unwrap_or(false);
+    let penult_ts = generated_ids.len() < 2
+        || token_is_ts(generated_ids[generated_ids.len() - 2]);
+
+    if last_ts {
+        if penult_ts {
+            for v in &mut logits[timestamp_begin as usize..vocab_size] {
+                *v = f32::NEG_INFINITY;
+            }
+        } else {
+            let mask_hi = (eos_id.max(0) as usize).min(vocab_size);
+            for v in &mut logits[..mask_hi] {
+                *v = f32::NEG_INFINITY;
+            }
+        }
+    }
+
+    if let Some(last_ts_id) = generated_ids.iter().rev().copied().find(|&id| token_is_ts(id)) {
+        let ts_low = if last_ts && !penult_ts {
+            last_ts_id
+        } else {
+            last_ts_id + 1
+        };
+        let clamp_hi = (ts_low.max(0) as usize).min(vocab_size);
+        if (timestamp_begin as usize) < clamp_hi {
+            for v in &mut logits[timestamp_begin as usize..clamp_hi] {
+                *v = f32::NEG_INFINITY;
+            }
+        }
+    }
+
+    if generated_ids.is_empty() {
+        let ts_beg = (timestamp_begin.max(0) as usize).min(vocab_size);
+        for v in &mut logits[..ts_beg] {
+            *v = f32::NEG_INFINITY;
+        }
+        if max_initial_timestamp_index >= 0 {
+            let last_allowed = (timestamp_begin + max_initial_timestamp_index) as usize;
+            if last_allowed + 1 < vocab_size {
+                for v in &mut logits[(last_allowed + 1)..vocab_size] {
+                    *v = f32::NEG_INFINITY;
+                }
+            }
+        }
+    }
+
+    let ts_beg = (timestamp_begin.max(0) as usize).min(vocab_size);
+    let mut max_ts = f32::NEG_INFINITY;
+    for &v in &logits[ts_beg..vocab_size] {
+        if v > max_ts {
+            max_ts = v;
+        }
+    }
+    let mut ts_logsumexp = f32::NEG_INFINITY;
+    if max_ts.is_finite() {
+        let mut sum = 0.0f64;
+        for &v in &logits[ts_beg..vocab_size] {
+            if v.is_finite() {
+                sum += ((v - max_ts) as f64).exp();
+            }
+        }
+        if sum > 0.0 {
+            ts_logsumexp = max_ts + (sum.ln() as f32);
+        }
+    }
+    let mut max_text = f32::NEG_INFINITY;
+    for &v in &logits[..ts_beg] {
+        if v > max_text {
+            max_text = v;
+        }
+    }
+    if ts_logsumexp > max_text {
+        for v in &mut logits[..ts_beg] {
+            *v = f32::NEG_INFINITY;
+        }
+    }
+}
+
+struct WhisperSegmentResult {
+    segments: Vec<Segment>,
+    prev_chunk_segments: Vec<Vec<i32>>,
+    segment_offset_frames: usize,
+}
+
+/// Exact port of `whisper_retrieve_segment` in `model.cpp` (HF `_retrieve_segment`).
+fn whisper_retrieve_segment(
+    generated_ids: &[i32],
+    tok: &Tokenizer,
+    time_offset_ms: i64,
+    seek_num_frames: usize,
+    want_segment_timestamps: bool,
+    timestamp_begin: i32,
+    vocab_size: usize,
+) -> WhisperSegmentResult {
+    let mut out = WhisperSegmentResult {
+        segments: Vec::new(),
+        prev_chunk_segments: Vec::new(),
+        segment_offset_frames: seek_num_frames,
+    };
+    let token_is_ts = |id: i32| id >= timestamp_begin && (id as usize) < vocab_size;
+
+    let decode_range = |begin: usize, end: usize| -> String {
+        if begin >= end {
+            return String::new();
+        }
+        let ids: Vec<i32> = generated_ids[begin..end]
+            .iter()
+            .copied()
+            .filter(|&id| id >= 0 && id < 50257 && !token_is_ts(id))
+            .collect();
+        if ids.is_empty() {
+            return String::new();
+        }
+        tok.decode(&ids).trim().to_string()
+    };
+
+    let gn = generated_ids.len();
+    let mut slices = Vec::new();
+    for i in 0..gn.saturating_sub(1) {
+        if token_is_ts(generated_ids[i]) && token_is_ts(generated_ids[i + 1]) {
+            slices.push(i + 1);
+        }
+    }
+    let single_timestamp_ending =
+        gn >= 2 && !token_is_ts(generated_ids[gn - 2]) && token_is_ts(generated_ids[gn - 1]);
+
+    if !slices.is_empty() {
+        if single_timestamp_ending {
+            slices.push(gn);
+        } else if let Some(last) = slices.last_mut() {
+            *last += 1;
+        }
+
+        let mut last_slice = 0usize;
+        for (k, &current_slice) in slices.iter().enumerate() {
+            let is_last = k + 1 == slices.len();
+            if current_slice <= last_slice {
+                last_slice = current_slice;
+                continue;
+            }
+            let first_tok = generated_ids[last_slice];
+            if !token_is_ts(first_tok) {
+                last_slice = current_slice;
+                continue;
+            }
+            let end_token_idx = if !is_last || single_timestamp_ending {
+                current_slice.saturating_sub(1)
+            } else {
+                current_slice.saturating_sub(2)
+            };
+            if end_token_idx < last_slice || end_token_idx >= gn {
+                last_slice = current_slice;
+                continue;
+            }
+            let last_tok = generated_ids[end_token_idx];
+            if !token_is_ts(last_tok) {
+                last_slice = current_slice;
+                continue;
+            }
+            let start_ts_pos = (first_tok - timestamp_begin) as i64;
+            let end_ts_pos = (last_tok - timestamp_begin) as i64;
+
+            if want_segment_timestamps {
+                let t0_ms = time_offset_ms + start_ts_pos * 20;
+                let t1_ms = (time_offset_ms + end_ts_pos * 20).max(t0_ms);
+                let text = decode_range(last_slice, current_slice);
+                if !text.is_empty() {
+                    out.segments.push(Segment {
+                        start: t0_ms as f64 / 1000.0,
+                        end: t1_ms as f64 / 1000.0,
+                        text,
+                        words: Vec::new(),
+                        speaker: None,
+                    });
+                }
+            }
+            out.prev_chunk_segments
+                .push(generated_ids[last_slice..current_slice].to_vec());
+            last_slice = current_slice;
+        }
+
+        if single_timestamp_ending {
+            out.segment_offset_frames = seek_num_frames;
+        } else if last_slice >= 2
+            && last_slice - 2 < gn
+            && token_is_ts(generated_ids[last_slice - 2])
+        {
+            let last_ts_pos = (generated_ids[last_slice - 2] - timestamp_begin) as usize;
+            out.segment_offset_frames = last_ts_pos * 2;
+        }
+    } else {
+        let mut last_ts_pos = (seek_num_frames / 2) as i64;
+        for &id in generated_ids.iter().rev() {
+            if token_is_ts(id) && id != timestamp_begin {
+                last_ts_pos = (id - timestamp_begin) as i64;
+                break;
+            }
+        }
+        if want_segment_timestamps && gn > 0 {
+            let t0_ms = time_offset_ms;
+            let t1_ms = time_offset_ms + last_ts_pos * 20;
+            let text = decode_range(0, gn);
+            if !text.is_empty() {
+                out.segments.push(Segment {
+                    start: t0_ms as f64 / 1000.0,
+                    end: t1_ms as f64 / 1000.0,
+                    text,
+                    words: Vec::new(),
+                    speaker: None,
+                });
+            }
+        }
+        if gn > 0 {
+            out.prev_chunk_segments.push(generated_ids.to_vec());
+        }
+        out.segment_offset_frames = seek_num_frames;
+    }
+
+    out
+}
+
+/// Simple xorshift64 PRNG for temperature > 0 sampling.
+struct SimpleRng(u64);
+
+impl SimpleRng {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+    }
+    fn next_f64(&mut self) -> f64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        (x >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+fn sample_argmax_and_logprob(logits: &[f32]) -> (i32, f32) {
+    let mut best_id = 0usize;
+    let mut best_l = logits[0];
+    let mut max_l = if best_l.is_finite() { best_l } else { f32::NEG_INFINITY };
+    for (i, &l) in logits.iter().enumerate().skip(1) {
+        if l > best_l {
+            best_l = l;
+            best_id = i;
+        }
+        if l.is_finite() && l > max_l {
+            max_l = l;
+        }
+    }
+    let lp = if !max_l.is_finite() {
+        f32::NEG_INFINITY
+    } else {
+        let mut sum_exp = 0.0f64;
+        for &l in logits {
+            if l.is_finite() {
+                sum_exp += ((l - max_l) as f64).exp();
+            }
+        }
+        if sum_exp <= 0.0 {
+            f32::NEG_INFINITY
+        } else {
+            best_l - (max_l + sum_exp.ln() as f32)
+        }
+    };
+    (best_id as i32, lp)
+}
+
+fn sample_with_temperature(logits: &[f32], temperature: f32, rng: &mut SimpleRng) -> (i32, f32) {
+    if temperature <= 0.0 {
+        return sample_argmax_and_logprob(logits);
+    }
+    let mut max_l = f32::NEG_INFINITY;
+    for &l in logits {
+        if l.is_finite() && l > max_l {
+            max_l = l;
+        }
+    }
+    if !max_l.is_finite() {
+        return (0, f32::NEG_INFINITY);
+    }
+    let mut probs = vec![0.0f64; logits.len()];
+    let mut sum = 0.0f64;
+    for (i, &l) in logits.iter().enumerate() {
+        if l.is_finite() {
+            let p = (((l - max_l) / temperature) as f64).exp();
+            probs[i] = p;
+            sum += p;
+        }
+    }
+    let chosen = if sum <= 0.0 {
+        sample_argmax_and_logprob(logits).0 as usize
+    } else {
+        let r = rng.next_f64() * sum;
+        let mut acc = 0.0f64;
+        let mut idx = logits.len() - 1;
+        for (i, &p) in probs.iter().enumerate() {
+            acc += p;
+            if r < acc {
+                idx = i;
+                break;
+            }
+        }
+        idx
+    };
+    // HF logprob_of_token_hf: log_softmax(logits * T)[chosen]
+    let mut max_s = f32::NEG_INFINITY;
+    for &l in logits {
+        if l.is_finite() {
+            let s = l * temperature;
+            if s > max_s {
+                max_s = s;
+            }
+        }
+    }
+    let lp = if !max_s.is_finite() || !logits[chosen].is_finite() {
+        f32::NEG_INFINITY
+    } else {
+        let mut sum_s = 0.0f64;
+        for &l in logits {
+            if l.is_finite() {
+                sum_s += ((l * temperature - max_s) as f64).exp();
+            }
+        }
+        logits[chosen] * temperature - (max_s + sum_s.ln() as f32)
+    };
+    (chosen as i32, lp)
+}
+
+/// Pure-Rust LZ77 compression ratio estimator over token-id little-endian bytes
+/// (approximates HF's zlib compression ratio without external zlib deps).
+fn compute_compression_ratio(tokens: &[i32], vocab_size: usize) -> f32 {
+    if tokens.is_empty() {
+        return 0.0;
+    }
+    let bytes_per_token = if vocab_size > 1 {
+        ((vocab_size as f64).log2() / 8.0).floor() as usize + 1
+    } else {
+        1
+    };
+    let mut raw = Vec::with_capacity(tokens.len() * bytes_per_token);
+    for &t in tokens {
+        let v = t as u32;
+        for b in 0..bytes_per_token {
+            raw.push(((v >> (8 * b)) & 0xFF) as u8);
+        }
+    }
+    let n = raw.len();
+    let mut i = 0usize;
+    let mut compressed_bytes = 10usize;
+    while i < n {
+        let win_start = i.saturating_sub(256);
+        let mut best_len = 0usize;
+        for j in win_start..i {
+            let mut l = 0usize;
+            while i + l < n && l < 64 && raw[j + l] == raw[i + l] {
+                l += 1;
+            }
+            if l > best_len {
+                best_len = l;
+            }
+        }
+        if best_len >= 3 {
+            compressed_bytes += 2;
+            i += best_len;
+        } else {
+            compressed_bytes += 1;
+            i += 1;
+        }
+    }
+    n as f32 / compressed_bytes.max(1) as f32
+}
+
+fn softmax_prob_at(logits: &[f32], id: usize) -> f32 {
+    if id >= logits.len() {
+        return 0.0;
+    }
+    let mut max_l = f32::NEG_INFINITY;
+    for &l in logits {
+        if l.is_finite() && l > max_l {
+            max_l = l;
+        }
+    }
+    if !max_l.is_finite() || !logits[id].is_finite() {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    for &l in logits {
+        if l.is_finite() {
+            sum += ((l - max_l) as f64).exp();
+        }
+    }
+    if sum <= 0.0 {
+        0.0
+    } else {
+        (((logits[id] - max_l) as f64).exp() / sum) as f32
+    }
+}
+
+// ---- Public Whisper Session -------------------------------------------------
+
+pub struct Whisper<B: Backend> {
+    hp: WhisperHParams,
+    weights: WhisperWeights<B>,
+    mel: MelFrontend,
+    tok: Tokenizer,
+    lang_codes: Vec<String>,
+    lang_token_ids: Vec<i32>,
+    device: B::Device,
+}
+
+impl<B: Backend> Whisper<B> {
+    pub fn load(gguf: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
+        let hp = WhisperHParams::from_gguf(gguf)?;
+        let tok = Tokenizer::from_gguf(gguf)?;
+
+        // Language table from `general.languages`.
+        let mut lang_codes = Vec::new();
+        let mut lang_token_ids = Vec::new();
+        if let Some(langs) = gguf.get_string_array("general.languages") {
+            for code in langs {
+                if code.is_empty() {
+                    continue;
+                }
+                lang_codes.push(code.to_string());
+                if hp.cap_lang_detect {
+                    let piece = format!("<|{code}|>");
+                    let id = tok.find(&piece).ok_or_else(|| {
+                        SessionError::Other(format!(
+                            "whisper: language '{code}' missing token '{piece}'"
+                        ))
+                    })?;
+                    lang_token_ids.push(id);
+                }
+            }
+        }
+
+        // Mel frontend using baked GGUF filterbank if present.
+        let fb = gguf.load_f32("frontend.mel_filterbank").unwrap_or_default();
+        let mel_cfg = MelConfig {
+            sample_rate: hp.fe_sample_rate,
+            num_mels: hp.fe_num_mels,
+            n_fft: hp.fe_n_fft,
+            win_length: hp.fe_win_length,
+            hop_length: hp.fe_hop_length,
+            pre_emphasis: hp.fe_pre_emphasis,
+            f_min: hp.fe_f_min,
+            f_max: hp.fe_f_max,
+            pad_mode: PadMode::Reflect,
+            window_type: WindowType::HannPeriodic,
+            normalize: NormalizeMode::PerUtterance,
+            filterbank: fb,
+            ..MelConfig::default()
+        };
+        let mel = MelFrontend::new(mel_cfg);
+        let weights = WhisperWeights::load(gguf, &hp, device)?;
+
+        Ok(Whisper {
+            hp,
+            weights,
+            mel,
+            tok,
+            lang_codes,
+            lang_token_ids,
+            device: device.clone(),
+        })
+    }
+
+    fn encode_prompt_text(&self, text: &str, eos_id: i32) -> Result<Vec<i32>, SessionError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prefixed = format!(" {trimmed}");
+        // Reject literal `<|...|>` special tokens in user prompt (HF parity).
+        let bytes = prefixed.as_bytes();
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'<' && bytes[i + 1] == b'|' {
+                if let Some(rel_end) = prefixed[i + 2..].find("|>") {
+                    let close = i + 2 + rel_end + 2;
+                    let piece = &prefixed[i..close];
+                    if let Some(id) = self.tok.find(piece) {
+                        if id >= eos_id {
+                            return Err(SessionError::Other(format!(
+                                "whisper: prompt contains disallowed special token '{piece}'"
+                            )));
+                        }
+                    }
+                    i = close;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        let ids = self.tok.encode(&prefixed)?;
+        if ids.iter().any(|&id| id >= eos_id) {
+            return Err(SessionError::Other(
+                "whisper: prompt encoded a disallowed special token".into(),
+            ));
+        }
+        Ok(ids)
+    }
+}
+
+impl<B: Backend> Session for Whisper<B> {
+    fn arch(&self) -> &'static str {
+        "whisper"
+    }
+
+    fn supports(&self, feature: Feature) -> bool {
+        match feature {
+            Feature::Timestamps => self.hp.cap_timestamps,
+            Feature::Prompting => true,
+            Feature::Pnc | Feature::Itn | Feature::Diarization | Feature::Streaming => false,
+        }
+    }
+
+    fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
+        if audio.is_empty() {
+            return Ok(Transcript::new(String::new()));
+        }
+        if params.timestamps == TimestampKind::Word || params.timestamps == TimestampKind::Token {
+            return Err(SessionError::Unsupported(
+                "whisper: only segment timestamps are supported".into(),
+            ));
+        }
+
+        let t0 = Instant::now();
+        let mut total_generated_tokens = 0usize;
+
+        let n_mels = self.hp.enc_num_mel_bins;
+        let n_mel_frames_per_chunk = self.hp.fe_nb_max_frames.max(3000);
+        let n_samples_per_chunk = params
+            .pad_to_seconds
+            .map(|s| (s * self.hp.fe_sample_rate as f32).round() as usize)
+            .unwrap_or(self.hp.fe_n_samples)
+            .max(1);
+        let is_short_form = audio.len() <= n_samples_per_chunk;
+
+        let mel_res = if is_short_form {
+            let mut pcm = vec![0.0f32; n_samples_per_chunk];
+            pcm[..audio.len()].copy_from_slice(audio);
+            self.mel.compute(&pcm, None)
+        } else {
+            self.mel.compute(audio, None)
+        };
+        let total_mel_frames = mel_res.n_frames;
+        if total_mel_frames == 0 || mel_res.n_mels != n_mels {
+            return Err(SessionError::Other("whisper: empty or invalid mel spectrogram".into()));
+        }
+
+        let n_ctx_decoder = self.hp.dec_max_target_positions;
+        let vocab_size = self.hp.dec_vocab_size;
+        let eos_id = if self.tok.eos_id >= 0 {
+            self.tok.eos_id
+        } else {
+            50257
+        };
+        let timestamp_begin = self.hp.no_timestamps_token_id + 1;
+        let max_new_tokens = params.max_tokens.unwrap_or(K_MAX_NEW_TOKENS);
+        let want_segment_timestamps = matches!(
+            params.timestamps,
+            TimestampKind::Auto | TimestampKind::Segment
+        );
+        let is_multilingual = self.hp.cap_lang_detect;
+
+        let task_token = if is_multilingual {
+            match params.task {
+                Task::Translate => {
+                    if !self.hp.cap_translate || self.hp.translate_token_id < 0 {
+                        return Err(SessionError::Unsupported(
+                            "whisper: translate not supported by this model".into(),
+                        ));
+                    }
+                    self.hp.translate_token_id
+                }
+                Task::Transcribe | Task::Instruct => {
+                    if self.hp.transcribe_token_id < 0 {
+                        return Err(SessionError::Other(
+                            "whisper: missing transcribe_token_id".into(),
+                        ));
+                    }
+                    self.hp.transcribe_token_id
+                }
+            }
+        } else {
+            if params.task == Task::Translate {
+                return Err(SessionError::Unsupported(
+                    "whisper: non-multilingual model does not support translate".into(),
+                ));
+            }
+            -1
+        };
+
+        let mut lang_token: i32 = -1;
+        let mut detected_language: Option<String> = None;
+        if let Some(ref lang) = params.language {
+            if !lang.is_empty() {
+                if !is_multilingual {
+                    if lang != "en" {
+                        return Err(SessionError::Unsupported(format!(
+                            "whisper: non-multilingual model only supports 'en', got '{lang}'"
+                        )));
+                    }
+                } else {
+                    let pos = self.lang_codes.iter().position(|c| c == lang).ok_or_else(|| {
+                        SessionError::Unsupported(format!(
+                            "whisper: language '{lang}' not supported by model"
+                        ))
+                    })?;
+                    lang_token = self.lang_token_ids[pos];
+                }
+            }
+        }
+
+        // Prompt / phrases via <|startofprev|>.
+        let prev_sot_id = if self.hp.prev_sot_token_id >= 0 {
+            self.hp.prev_sot_token_id
+        } else {
+            self.tok.find("<|startofprev|>").unwrap_or(-1)
+        };
+        let combined_prompt = match (&params.prompt, params.phrases.is_empty()) {
+            (Some(p), true) => Some(p.clone()),
+            (None, false) => Some(params.phrases.join(", ")),
+            (Some(p), false) => Some(format!("{p}, {}", params.phrases.join(", "))),
+            (None, true) => None,
+        };
+        let mut prompt_text_ids = match combined_prompt {
+            Some(ref p) => self.encode_prompt_text(p, eos_id)?,
+            None => Vec::new(),
+        };
+        if prompt_text_ids.len() > K_DEFAULT_MAX_PREV_CONTEXT {
+            let start = prompt_text_ids.len() - K_DEFAULT_MAX_PREV_CONTEXT;
+            prompt_text_ids = prompt_text_ids[start..].to_vec();
+        }
+
+        let mut rng = SimpleRng::new(0x5748_4953_5045_5201);
+        let mut all_text_ids: Vec<i32> = Vec::new();
+        let mut all_segments: Vec<Segment> = Vec::new();
+        let mut prev_history_segments: Vec<Vec<i32>> = Vec::new();
+        if !prompt_text_ids.is_empty() {
+            prev_history_segments.push(prompt_text_ids.clone());
+        }
+        let mut do_condition_on_prev = false;
+
+        let max_initial_ts_index = (K_DEFAULT_MAX_INITIAL_TS as f64 / 0.02).floor() as i32;
+        let no_speech_token_id = self.hp.no_timestamps_token_id - 1;
+
+        let mut seek = 0usize;
+        while seek < total_mel_frames {
+            let is_first_chunk = seek == 0;
+            let time_offset_ms = (seek as i64) * 10;
+            let seek_num_frames = (total_mel_frames - seek).min(n_mel_frames_per_chunk);
+
+            // Build [1, n_mels, n_mel_frames_per_chunk] zero-padded mel window.
+            let mut chunk_mel = vec![0.0f32; n_mels * n_mel_frames_per_chunk];
+            for m in 0..n_mels {
+                let src_off = m * total_mel_frames + seek;
+                let dst_off = m * n_mel_frames_per_chunk;
+                chunk_mel[dst_off..dst_off + seek_num_frames]
+                    .copy_from_slice(&mel_res.mel[src_off..src_off + seek_num_frames]);
+            }
+            let mel_t = Tensor::<B, 3>::from_data(
+                TensorData::new(chunk_mel, [1, n_mels, n_mel_frames_per_chunk]),
+                &self.device,
+            );
+            let enc_out = encode_mel(&self.weights, &self.hp, mel_t);
+            let cross_kv = compute_cross_kv(&self.weights, &self.hp, &enc_out);
+
+            // Language detection on first chunk if multilingual and no hint.
+            if is_first_chunk && is_multilingual && lang_token < 0 && !self.lang_token_ids.is_empty() {
+                let mut det_kv = SelfKv::new(self.hp.dec_n_layers);
+                let sot_logits_t = decode_step(
+                    &self.weights,
+                    &self.hp,
+                    &cross_kv,
+                    &mut det_kv,
+                    &[self.hp.decoder_start_token_id],
+                    &self.device,
+                );
+                let sot_logits: Vec<f32> = sot_logits_t.to_data().to_vec().unwrap();
+                let mut best = f32::NEG_INFINITY;
+                let mut best_idx = None;
+                for (i, &id) in self.lang_token_ids.iter().enumerate() {
+                    if id >= 0 && (id as usize) < vocab_size {
+                        let v = sot_logits[id as usize];
+                        if v > best {
+                            best = v;
+                            lang_token = id;
+                            best_idx = Some(i);
+                        }
+                    }
+                }
+                if let Some(idx) = best_idx {
+                    detected_language = Some(self.lang_codes[idx].clone());
+                }
+            }
+            if is_multilingual && lang_token < 0 {
+                return Err(SessionError::Other(
+                    "whisper: could not resolve decoder language token".into(),
+                ));
+            }
+
+            // Assemble per-chunk prompt_ids.
+            let mut prev_tokens: Vec<i32> = Vec::new();
+            if do_condition_on_prev && !prev_history_segments.is_empty() && prev_sot_id >= 0 {
+                prev_tokens.push(prev_sot_id);
+                let mut hist = Vec::new();
+                for seg in &prev_history_segments {
+                    let mut n = seg.len();
+                    if n > 2 && seg[n - 2] >= timestamp_begin && (seg[n - 2] as usize) < vocab_size {
+                        n -= 1;
+                    }
+                    hist.extend_from_slice(&seg[..n]);
+                }
+                let cap = hist.len().min(K_DEFAULT_MAX_PREV_CONTEXT);
+                prev_tokens.extend_from_slice(&hist[hist.len() - cap..]);
+            } else if is_first_chunk && !prompt_text_ids.is_empty() && prev_sot_id >= 0 {
+                prev_tokens.push(prev_sot_id);
+                prev_tokens.extend_from_slice(&prompt_text_ids);
+            }
+
+            let sot_index = prev_tokens.len();
+            let mut prompt_ids = prev_tokens;
+            prompt_ids.push(self.hp.decoder_start_token_id);
+            if is_multilingual {
+                prompt_ids.push(lang_token);
+                prompt_ids.push(task_token);
+            }
+            if !want_segment_timestamps {
+                prompt_ids.push(self.hp.no_timestamps_token_id);
+            }
+            if prompt_ids.len() + 1 > n_ctx_decoder {
+                return Err(SessionError::Other(
+                    "whisper: prompt length exceeds decoder context".into(),
+                ));
+            }
+
+            // Temperature fallback ladder.
+            let mut temperatures = vec![params.temperature];
+            if params.temperature == 0.0 {
+                let mut t = K_DEFAULT_TEMP_INC;
+                while t <= 1.0 + 1e-4 {
+                    temperatures.push(t);
+                    t += K_DEFAULT_TEMP_INC;
+                }
+            }
+
+            let mut accepted_generated_ids: Vec<i32> = Vec::new();
+            let mut accepted_generated_text_ids: Vec<i32> = Vec::new();
+            let mut accepted_t = params.temperature;
+            let mut no_speech_prob = 0.0f32;
+            let mut no_speech_captured = false;
+            let mut no_speech_fired = false;
+
+            for (ti, &tier_t) in temperatures.iter().enumerate() {
+                let mut self_kv = SelfKv::new(self.hp.dec_n_layers);
+                let mut generated_ids: Vec<i32> = Vec::new();
+                let mut generated_text_ids: Vec<i32> = Vec::new();
+                let mut tier_hit_eos = false;
+                let mut sum_logprob = 0.0f64;
+                let mut n_logprob = 0usize;
+
+                // Prompt prefill
+                let logits_t = decode_step(
+                    &self.weights,
+                    &self.hp,
+                    &cross_kv,
+                    &mut self_kv,
+                    &prompt_ids,
+                    &self.device,
+                );
+                let logits_all: Vec<f32> = logits_t.to_data().to_vec().unwrap();
+
+                if ti == 0 && !no_speech_captured && no_speech_token_id >= 0 && (no_speech_token_id as usize) < vocab_size {
+                    let sot_row = &logits_all[sot_index * vocab_size..(sot_index + 1) * vocab_size];
+                    no_speech_prob = softmax_prob_at(sot_row, no_speech_token_id as usize);
+                    no_speech_captured = true;
+                }
+
+                let last_row_off = (prompt_ids.len() - 1) * vocab_size;
+                let mut last_logits = logits_all[last_row_off..last_row_off + vocab_size].to_vec();
+
+                // Suppress + begin_suppress + timestamp rules on first step.
+                for &id in &self.hp.suppress_tokens {
+                    if id >= 0 && (id as usize) < vocab_size {
+                        last_logits[id as usize] = f32::NEG_INFINITY;
+                    }
+                }
+                for &id in &self.hp.begin_suppress_tokens {
+                    if id >= 0 && (id as usize) < vocab_size {
+                        last_logits[id as usize] = f32::NEG_INFINITY;
+                    }
+                }
+                apply_whisper_timestamp_rules(
+                    &mut last_logits,
+                    &generated_ids,
+                    want_segment_timestamps,
+                    self.hp.no_timestamps_token_id,
+                    timestamp_begin,
+                    vocab_size,
+                    eos_id,
+                    max_initial_ts_index,
+                );
+
+                let (mut next_id, lp) = sample_with_temperature(&last_logits, tier_t, &mut rng);
+                sum_logprob += lp as f64;
+                n_logprob += 1;
+
+                for _step in 0..max_new_tokens {
+                    if next_id == eos_id {
+                        tier_hit_eos = true;
+                        break;
+                    }
+                    generated_ids.push(next_id);
+                    if next_id >= 0 && next_id < 50257 && next_id < timestamp_begin {
+                        generated_text_ids.push(next_id);
+                    }
+                    total_generated_tokens += 1;
+                    if self_kv.n_past + 1 > n_ctx_decoder {
+                        break;
+                    }
+
+                    let step_logits_t = decode_step(
+                        &self.weights,
+                        &self.hp,
+                        &cross_kv,
+                        &mut self_kv,
+                        &[next_id],
+                        &self.device,
+                    );
+                    let mut step_logits: Vec<f32> = step_logits_t.to_data().to_vec().unwrap();
+                    for &id in &self.hp.suppress_tokens {
+                        if id >= 0 && (id as usize) < vocab_size {
+                            step_logits[id as usize] = f32::NEG_INFINITY;
+                        }
+                    }
+                    apply_whisper_timestamp_rules(
+                        &mut step_logits,
+                        &generated_ids,
+                        want_segment_timestamps,
+                        self.hp.no_timestamps_token_id,
+                        timestamp_begin,
+                        vocab_size,
+                        eos_id,
+                        max_initial_ts_index,
+                    );
+                    let (nid, lp) = sample_with_temperature(&step_logits, tier_t, &mut rng);
+                    next_id = nid;
+                    sum_logprob += lp as f64;
+                    n_logprob += 1;
+                }
+
+                let mut comp_tail = generated_ids.clone();
+                if tier_hit_eos {
+                    comp_tail.push(eos_id);
+                }
+                let comp_ratio = compute_compression_ratio(&comp_tail, vocab_size);
+                let avg_logprob = if n_logprob > 0 {
+                    (sum_logprob / n_logprob as f64) as f32
+                } else {
+                    f32::NEG_INFINITY
+                };
+
+                let comp_ok = comp_ratio <= K_DEFAULT_COMPRESSION_THOLD;
+                let lp_ok = avg_logprob >= K_DEFAULT_LOGPROB_THOLD;
+                let no_speech_skip =
+                    no_speech_prob > K_DEFAULT_NO_SPEECH_THOLD && avg_logprob < K_DEFAULT_LOGPROB_THOLD;
+
+                accepted_generated_ids = generated_ids;
+                accepted_generated_text_ids = generated_text_ids;
+                accepted_t = tier_t;
+
+                if no_speech_skip {
+                    no_speech_fired = true;
+                    break;
+                }
+                if comp_ok && lp_ok {
+                    break;
+                }
+            }
+
+            if no_speech_fired {
+                accepted_generated_ids.clear();
+                accepted_generated_text_ids.clear();
+            }
+
+            do_condition_on_prev = accepted_t < 0.5;
+
+            let seg_res = whisper_retrieve_segment(
+                &accepted_generated_ids,
+                &self.tok,
+                time_offset_ms,
+                seek_num_frames,
+                want_segment_timestamps,
+                timestamp_begin,
+                vocab_size,
+            );
+            all_segments.extend(seg_res.segments);
+            if !no_speech_fired && !seg_res.prev_chunk_segments.is_empty() {
+                prev_history_segments.extend(seg_res.prev_chunk_segments);
+            }
+            all_text_ids.extend_from_slice(&accepted_generated_text_ids);
+
+            if no_speech_fired {
+                seek += seek_num_frames;
+            } else {
+                let adv = if seg_res.segment_offset_frames == 0 {
+                    seek_num_frames
+                } else {
+                    seg_res.segment_offset_frames
+                };
+                seek += adv;
+            }
+        }
+
+        let text = if all_text_ids.is_empty() {
+            String::new()
+        } else {
+            self.tok.decode(&all_text_ids).trim().to_string()
+        };
+        if !want_segment_timestamps && !text.is_empty() {
+            all_segments.push(Segment {
+                start: 0.0,
+                end: audio.len() as f64 / self.hp.fe_sample_rate as f64,
+                text: text.clone(),
+                words: Vec::new(),
+                speaker: None,
+            });
+        }
+
+        let decode_secs = t0.elapsed().as_secs_f64();
+        let tokens_per_second = if decode_secs > 0.0 {
+            total_generated_tokens as f64 / decode_secs
+        } else {
+            0.0
+        };
+        Ok(Transcript {
+            text,
+            segments: all_segments,
+            language: detected_language.or_else(|| params.language.clone()),
+            tokens_per_second,
+            decode_secs,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_rules_first_token_must_be_capped_timestamp() {
+        let vocab = 51865;
+        let no_ts = 50363;
+        let ts_begin = 50364;
+        let eos = 50257;
+        let mut logits = vec![1.0f32; vocab];
+        apply_whisper_timestamp_rules(&mut logits, &[], true, no_ts, ts_begin, vocab, eos, 50);
+        assert!(logits[..ts_begin as usize]
+            .iter()
+            .all(|v| v.is_infinite() && *v < 0.0));
+        assert!(logits[ts_begin as usize..=(ts_begin + 50) as usize]
+            .iter()
+            .all(|v| v.is_finite()));
+        assert!(logits[(ts_begin + 51) as usize..]
+            .iter()
+            .all(|v| v.is_infinite() && *v < 0.0));
+    }
+
+    #[test]
+    fn timestamp_rules_pairing_and_monotonicity() {
+        let vocab = 51865;
+        let no_ts = 50363;
+        let ts_begin = 50364;
+        let eos = 50257;
+
+        let mut logits = vec![1.0f32; vocab];
+        apply_whisper_timestamp_rules(
+            &mut logits,
+            &[ts_begin, 100, ts_begin + 50],
+            true,
+            no_ts,
+            ts_begin,
+            vocab,
+            eos,
+            50,
+        );
+        assert!(logits[100].is_infinite());
+        assert!(logits[(ts_begin + 49) as usize].is_infinite());
+        assert!(logits[(ts_begin + 50) as usize].is_finite());
+
+        let mut logits2 = vec![1.0f32; vocab];
+        apply_whisper_timestamp_rules(
+            &mut logits2,
+            &[ts_begin, 100, ts_begin + 50, ts_begin + 50],
+            true,
+            no_ts,
+            ts_begin,
+            vocab,
+            eos,
+            50,
+        );
+        assert!(logits2[ts_begin as usize..].iter().all(|v| v.is_infinite()));
+        assert!(logits2[100].is_finite());
+    }
+
+    #[test]
+    fn compression_ratio_detects_repetition() {
+        let diverse: Vec<i32> = (100..200).collect();
+        let repeated: Vec<i32> = vec![100, 101, 102].into_iter().cycle().take(100).collect();
+        let r_div = compute_compression_ratio(&diverse, 51865);
+        let r_rep = compute_compression_ratio(&repeated, 51865);
+        assert!(r_rep > r_div, "expected repeated {r_rep} > diverse {r_div}");
+        assert!(r_rep > 2.4, "expected repeated ratio {r_rep} > 2.4");
+    }
+
+    #[test]
+    fn argmax_and_logprob_consistent() {
+        let logits = vec![0.0f32, 2.0, 1.0, f32::NEG_INFINITY];
+        let (id, lp) = sample_argmax_and_logprob(&logits);
+        assert_eq!(id, 1);
+        let z = (0.0f64.exp() + 2.0f64.exp() + 1.0f64.exp()).ln() as f32;
+        assert!((lp - (2.0 - z)).abs() < 1e-5);
+    }
+}

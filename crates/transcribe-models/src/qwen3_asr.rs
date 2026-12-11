@@ -1,0 +1,861 @@
+//! Qwen3-ASR family (port of transcribe.cpp/src/arch/qwen3_asr + src/causal_lm).
+//!
+//! Audio encoder (3x Conv2d subsampler + bidirectional Transformer + post head)
+//! + Qwen3 causal LM decoder (GQA, per-head Q/K RMSNorm, NeoX RoPE, SwiGLU,
+//! tied lm_head). The Qwen3 decoder primitives are `pub(crate)` for reuse by
+//! `funasr_nano`.
+
+use burn::tensor::activation::{gelu, silu, softmax};
+use burn::tensor::backend::Backend;
+use burn::tensor::module::conv2d;
+use burn::tensor::ops::ConvOptions;
+use burn::tensor::{Int, Tensor, TensorData};
+use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
+use transcribe_core::gguf::{GgufError, GgufFile};
+use std::time::Instant;
+use transcribe_core::session::{
+    Feature, RunParams, Segment, Session, SessionError, Transcript,
+};
+use transcribe_core::tokenizer::Tokenizer;
+
+use crate::sensevoice::{layer_norm_eps, load_1d, load_linear_t};
+
+const ENC_LAYER_NORM_EPS: f32 = 1e-5;
+const DEFAULT_MAX_NEW_TOKENS: usize = 448;
+
+// ---------------------------------------------------------------------------
+// Shared Qwen3 causal LM decoder (reused by funasr_nano)
+// ---------------------------------------------------------------------------
+
+pub(crate) struct Qwen3DecConfig {
+    pub n_layers: usize,
+    pub hidden: usize,
+    pub intermediate: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub vocab_size: usize,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f32,
+}
+
+pub(crate) struct Qwen3DecBlock<B: Backend> {
+    pub norm_attn_w: Tensor<B, 1>,
+    pub norm_ffn_w: Tensor<B, 1>,
+    pub attn_q_w_t: Tensor<B, 2>,
+    pub attn_k_w_t: Tensor<B, 2>,
+    pub attn_v_w_t: Tensor<B, 2>,
+    pub attn_o_w_t: Tensor<B, 2>,
+    pub attn_q_norm: Tensor<B, 1>,
+    pub attn_k_norm: Tensor<B, 1>,
+    pub ffn_gate_w_t: Tensor<B, 2>,
+    pub ffn_up_w_t: Tensor<B, 2>,
+    pub ffn_down_w_t: Tensor<B, 2>,
+}
+
+pub(crate) struct Qwen3Decoder<B: Backend> {
+    pub cfg: Qwen3DecConfig,
+    /// `[vocab_size, hidden]`, tied to `lm_head`.
+    pub token_embd: Tensor<B, 2>,
+    pub blocks: Vec<Qwen3DecBlock<B>>,
+    pub final_norm_w: Tensor<B, 1>,
+}
+
+pub(crate) struct KvCache<B: Backend> {
+    /// Per-layer `(K, V)` with shape `[n_kv_heads, seq_len, head_dim]`.
+    pub layers: Vec<Option<(Tensor<B, 3>, Tensor<B, 3>)>>,
+}
+
+impl<B: Backend> KvCache<B> {
+    pub fn new(n_layers: usize) -> Self {
+        KvCache {
+            layers: vec![None; n_layers],
+        }
+    }
+}
+
+pub(crate) fn rms_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B, 2> {
+    let ms = x.clone().powf_scalar(2.0).mean_dim(1);
+    let inv = (ms + eps).sqrt().recip();
+    x * inv * w.clone().unsqueeze::<2>()
+}
+
+pub(crate) fn rms_norm_3d<B: Backend>(x: Tensor<B, 3>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B, 3> {
+    let ms = x.clone().powf_scalar(2.0).mean_dim(2);
+    let inv = (ms + eps).sqrt().recip();
+    x * inv * w.clone().unsqueeze_dims::<3>(&[0, 1])
+}
+
+/// NeoX (`rotate_half`) RoPE on `[n_heads, T, head_dim]` starting at `pos_start`.
+pub(crate) fn apply_rope_neox<B: Backend>(
+    x: Tensor<B, 3>,
+    pos_start: usize,
+    rope_theta: f32,
+    device: &B::Device,
+) -> Tensor<B, 3> {
+    let [n_heads, t, head_dim] = x.dims();
+    let half = head_dim / 2;
+    let mut cos_v = Vec::with_capacity(t * half);
+    let mut sin_v = Vec::with_capacity(t * half);
+    for p in 0..t {
+        let pos = (pos_start + p) as f64;
+        for k in 0..half {
+            let freq = 1.0 / (rope_theta as f64).powf((2 * k) as f64 / head_dim as f64);
+            let ang = pos * freq;
+            cos_v.push(ang.cos() as f32);
+            sin_v.push(ang.sin() as f32);
+        }
+    }
+    let cos = Tensor::<B, 3>::from_data(TensorData::new(cos_v, [1, t, half]), device);
+    let sin = Tensor::<B, 3>::from_data(TensorData::new(sin_v, [1, t, half]), device);
+    let x1 = x.clone().slice([0..n_heads, 0..t, 0..half]);
+    let x2 = x.slice([0..n_heads, 0..t, half..head_dim]);
+    let o1 = x1.clone() * cos.clone() - x2.clone() * sin.clone();
+    let o2 = x2 * cos + x1 * sin;
+    Tensor::cat(vec![o1, o2], 2)
+}
+
+fn repeat_kv<B: Backend>(x: Tensor<B, 3>, n_rep: usize) -> Tensor<B, 3> {
+    if n_rep == 1 {
+        return x;
+    }
+    let [n_kv, t, hd] = x.dims();
+    x.unsqueeze_dim::<4>(1)
+        .repeat_dim(1, n_rep)
+        .reshape([n_kv * n_rep, t, hd])
+}
+
+fn causal_mask<B: Backend>(t: usize, device: &B::Device) -> Tensor<B, 3> {
+    let mut m = vec![0.0f32; t * t];
+    for i in 0..t {
+        for j in (i + 1)..t {
+            m[i * t + j] = -1e9;
+        }
+    }
+    Tensor::from_data(TensorData::new(m, [1, t, t]), device)
+}
+
+impl<B: Backend> Qwen3Decoder<B> {
+    pub fn load(
+        gguf: &GgufFile,
+        cfg: Qwen3DecConfig,
+        layer_prefix: &str,
+        device: &B::Device,
+    ) -> Result<Self, SessionError> {
+        let (emb_data, ne0, ne1) = gguf.load_matrix("dec.token_embd.weight")?;
+        if ne0 != cfg.hidden || ne1 != cfg.vocab_size {
+            return Err(SessionError::Other(format!(
+                "dec.token_embd.weight: expected [{}, {}], got [{ne0}, {ne1}]",
+                cfg.hidden, cfg.vocab_size
+            )));
+        }
+        let token_embd = Tensor::from_data(TensorData::new(emb_data, [cfg.vocab_size, cfg.hidden]), device);
+
+        let q_out = cfg.n_heads * cfg.head_dim;
+        let kv_out = cfg.n_kv_heads * cfg.head_dim;
+        let mut blocks = Vec::with_capacity(cfg.n_layers);
+        for i in 0..cfg.n_layers {
+            blocks.push(Qwen3DecBlock {
+                norm_attn_w: load_1d(gguf, &format!("{layer_prefix}.{i}.norm_attn.weight"), cfg.hidden, device)?,
+                norm_ffn_w: load_1d(gguf, &format!("{layer_prefix}.{i}.norm_ffn.weight"), cfg.hidden, device)?,
+                attn_q_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.attn.q.weight"), cfg.hidden, q_out, device)?,
+                attn_k_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.attn.k.weight"), cfg.hidden, kv_out, device)?,
+                attn_v_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.attn.v.weight"), cfg.hidden, kv_out, device)?,
+                attn_o_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.attn.o.weight"), q_out, cfg.hidden, device)?,
+                attn_q_norm: load_1d(gguf, &format!("{layer_prefix}.{i}.attn.q_norm.weight"), cfg.head_dim, device)?,
+                attn_k_norm: load_1d(gguf, &format!("{layer_prefix}.{i}.attn.k_norm.weight"), cfg.head_dim, device)?,
+                ffn_gate_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.ffn.gate.weight"), cfg.hidden, cfg.intermediate, device)?,
+                ffn_up_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.ffn.up.weight"), cfg.hidden, cfg.intermediate, device)?,
+                ffn_down_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.ffn.down.weight"), cfg.intermediate, cfg.hidden, device)?,
+            });
+        }
+        let final_norm_w = load_1d(gguf, "dec.output_norm.weight", cfg.hidden, device)?;
+        Ok(Qwen3Decoder {
+            cfg,
+            token_embd,
+            blocks,
+            final_norm_w,
+        })
+    }
+
+    pub fn embed_ids(&self, ids: &[i32], device: &B::Device) -> Tensor<B, 2> {
+        let idx = Tensor::<B, 1, Int>::from_data(TensorData::new(ids.to_vec(), [ids.len()]), device);
+        self.token_embd.clone().select(0, idx)
+    }
+
+    /// Forward a sequence `[T, hidden]` starting at `pos_start`, updating `kv`.
+    /// Returns logits `[vocab_size]` for the LAST token in the sequence.
+    pub fn forward_last_logits(
+        &self,
+        mut x: Tensor<B, 2>,
+        pos_start: usize,
+        kv: &mut KvCache<B>,
+        device: &B::Device,
+    ) -> Result<Vec<f32>, SessionError> {
+        let [t, _] = x.dims();
+        let n_heads = self.cfg.n_heads;
+        let n_kv = self.cfg.n_kv_heads;
+        let hd = self.cfg.head_dim;
+        let n_rep = n_heads / n_kv;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let eps = self.cfg.rms_norm_eps;
+        let mask = if t > 1 {
+            Some(causal_mask::<B>(t, device))
+        } else {
+            None
+        };
+
+        for (il, blk) in self.blocks.iter().enumerate() {
+            let h = rms_norm_2d(x.clone(), &blk.norm_attn_w, eps);
+            let q = h.clone().matmul(blk.attn_q_w_t.clone())
+                .reshape([t, n_heads, hd])
+                .swap_dims(0, 1); // [H, T, D]
+            let k = h.clone().matmul(blk.attn_k_w_t.clone())
+                .reshape([t, n_kv, hd])
+                .swap_dims(0, 1); // [Hkv, T, D]
+            let v = h.matmul(blk.attn_v_w_t.clone())
+                .reshape([t, n_kv, hd])
+                .swap_dims(0, 1); // [Hkv, T, D]
+
+            let q = rms_norm_3d(q, &blk.attn_q_norm, eps);
+            let k = rms_norm_3d(k, &blk.attn_k_norm, eps);
+            let q = apply_rope_neox(q, pos_start, self.cfg.rope_theta, device);
+            let k = apply_rope_neox(k, pos_start, self.cfg.rope_theta, device);
+
+            let (k_all, v_all) = match kv.layers[il].take() {
+                Some((kp, vp)) => (Tensor::cat(vec![kp, k], 1), Tensor::cat(vec![vp, v], 1)),
+                None => (k, v),
+            };
+            kv.layers[il] = Some((k_all.clone(), v_all.clone()));
+
+            let k_rep = repeat_kv(k_all, n_rep);
+            let v_rep = repeat_kv(v_all, n_rep);
+
+            let mut scores = q.matmul(k_rep.swap_dims(1, 2)) * scale;
+            if let Some(ref m) = mask {
+                scores = scores + m.clone();
+            }
+            let attn = softmax(scores, 2);
+            let o = attn.matmul(v_rep)
+                .swap_dims(0, 1)
+                .reshape([t, n_heads * hd])
+                .matmul(blk.attn_o_w_t.clone());
+            x = x + o;
+
+            let h2 = rms_norm_2d(x.clone(), &blk.norm_ffn_w, eps);
+            let gate = silu(h2.clone().matmul(blk.ffn_gate_w_t.clone()));
+            let up = h2.matmul(blk.ffn_up_w_t.clone());
+            let ffn = (gate * up).matmul(blk.ffn_down_w_t.clone());
+            x = x + ffn;
+        }
+
+        let last = x.slice([(t - 1)..t, 0..self.cfg.hidden]);
+        let last = rms_norm_2d(last, &self.final_norm_w, eps);
+        let logits = last.matmul(self.token_embd.clone().transpose());
+        logits
+            .into_data()
+            .to_vec()
+            .map_err(|e| SessionError::Other(format!("logits to_vec: {e:?}")))
+    }
+}
+
+pub(crate) fn argmax_f32(v: &[f32]) -> i32 {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &x) in v.iter().enumerate() {
+        if x > best_v {
+            best_v = x;
+            best_i = i;
+        }
+    }
+    best_i as i32
+}
+
+// ---------------------------------------------------------------------------
+// Qwen3-ASR audio encoder & model
+// ---------------------------------------------------------------------------
+
+struct QwenAsrHParams {
+    enc_n_layers: usize,
+    enc_d_model: usize,
+    enc_n_heads: usize,
+    enc_ffn_dim: usize,
+    enc_num_mel_bins: usize,
+    enc_downsample_hidden: usize,
+    enc_output_dim: usize,
+    enc_n_window: usize,
+    _audio_token_id: i32,
+    audio_start_token_id: i32,
+    audio_end_token_id: i32,
+    eos_token_id: i32,
+    fe_sample_rate: usize,
+    fe_num_mels: usize,
+    fe_n_fft: usize,
+    fe_win_length: usize,
+    fe_hop_length: usize,
+    fe_pre_emphasis: f32,
+    fe_f_min: f32,
+    fe_f_max: f32,
+    fe_pad_mode: String,
+    fe_window: String,
+    fe_normalize: String,
+}
+
+struct ChatTokens {
+    im_start: i32,
+    im_end: i32,
+    newline: i32,
+    role_system: i32,
+    role_user: i32,
+    role_assistant: i32,
+}
+
+struct EncSubsample<B: Backend> {
+    conv0_w: Tensor<B, 4>,
+    conv0_b: Tensor<B, 1>,
+    conv1_w: Tensor<B, 4>,
+    conv1_b: Tensor<B, 1>,
+    conv2_w: Tensor<B, 4>,
+    conv2_b: Tensor<B, 1>,
+    conv_out_w_t: Tensor<B, 2>,
+}
+
+struct EncBlock<B: Backend> {
+    norm_attn_w: Tensor<B, 1>,
+    norm_attn_b: Tensor<B, 1>,
+    attn_q_w_t: Tensor<B, 2>,
+    attn_q_b: Tensor<B, 1>,
+    attn_k_w_t: Tensor<B, 2>,
+    attn_k_b: Tensor<B, 1>,
+    attn_v_w_t: Tensor<B, 2>,
+    attn_v_b: Tensor<B, 1>,
+    attn_out_w_t: Tensor<B, 2>,
+    attn_out_b: Tensor<B, 1>,
+    norm_ffn_w: Tensor<B, 1>,
+    norm_ffn_b: Tensor<B, 1>,
+    fc1_w_t: Tensor<B, 2>,
+    fc1_b: Tensor<B, 1>,
+    fc2_w_t: Tensor<B, 2>,
+    fc2_b: Tensor<B, 1>,
+}
+
+struct EncHead<B: Backend> {
+    ln_post_w: Tensor<B, 1>,
+    ln_post_b: Tensor<B, 1>,
+    proj1_w_t: Tensor<B, 2>,
+    proj1_b: Tensor<B, 1>,
+    proj2_w_t: Tensor<B, 2>,
+    proj2_b: Tensor<B, 1>,
+}
+
+const QWEN3_ASR_LANGUAGES: &[(&str, &str)] = &[
+    ("zh", "Chinese"),
+    ("en", "English"),
+    ("yue", "Cantonese"),
+    ("ar", "Arabic"),
+    ("de", "German"),
+    ("fr", "French"),
+    ("es", "Spanish"),
+    ("pt", "Portuguese"),
+    ("id", "Indonesian"),
+    ("it", "Italian"),
+    ("ko", "Korean"),
+    ("ru", "Russian"),
+    ("th", "Thai"),
+    ("vi", "Vietnamese"),
+    ("ja", "Japanese"),
+    ("tr", "Turkish"),
+    ("hi", "Hindi"),
+    ("ms", "Malay"),
+    ("nl", "Dutch"),
+    ("sv", "Swedish"),
+    ("da", "Danish"),
+    ("fi", "Finnish"),
+    ("pl", "Polish"),
+    ("cs", "Czech"),
+    ("fil", "Filipino"),
+    ("fa", "Persian"),
+    ("el", "Greek"),
+    ("ro", "Romanian"),
+    ("hu", "Hungarian"),
+    ("mk", "Macedonian"),
+];
+
+fn req_u32(gguf: &GgufFile, key: &str) -> Result<usize, SessionError> {
+    gguf.get_u32(key)
+        .map(|v| v as usize)
+        .ok_or_else(|| SessionError::Gguf(GgufError::MissingKey(key.to_string())))
+}
+
+fn req_f32(gguf: &GgufFile, key: &str) -> Result<f32, SessionError> {
+    gguf.get_f32(key)
+        .ok_or_else(|| SessionError::Gguf(GgufError::MissingKey(key.to_string())))
+}
+
+fn load_conv2d<B: Backend>(
+    gguf: &GgufFile,
+    name: &str,
+    out_c: usize,
+    in_c: usize,
+    kh: usize,
+    kw: usize,
+    device: &B::Device,
+) -> Result<Tensor<B, 4>, SessionError> {
+    let data = gguf.load_f32(name)?;
+    let expected = out_c * in_c * kh * kw;
+    if data.len() != expected {
+        return Err(SessionError::Other(format!(
+            "{name}: expected {expected} elements, got {}",
+            data.len()
+        )));
+    }
+    Ok(Tensor::from_data(TensorData::new(data, [out_c, in_c, kh, kw]), device))
+}
+
+fn aftercnn_len(mel_len: usize) -> usize {
+    let step = |l: usize| (l + 1) / 2;
+    step(step(step(mel_len)))
+}
+
+/// 0-based sinusoidal PE `[length, d_model]` (matches `qwen3_asr::build_sinusoid_pe`).
+fn build_sinusoid_pe(d_model: usize, length: usize) -> Vec<f32> {
+    let mut pe = vec![0.0f32; length * d_model];
+    if d_model == 0 || length == 0 || d_model % 2 != 0 {
+        return pe;
+    }
+    let half = d_model / 2;
+    let log_ts = 10000.0f64.ln() / (half - 1) as f64;
+    for p in 0..length {
+        for k in 0..half {
+            let inv_ts = (-log_ts * k as f64).exp();
+            let scaled = (p as f64) * inv_ts;
+            pe[p * d_model + k] = scaled.sin() as f32;
+            pe[p * d_model + k + half] = scaled.cos() as f32;
+        }
+    }
+    pe
+}
+
+fn resolve_chat_tokens(tok: &Tokenizer) -> Result<ChatTokens, SessionError> {
+    let find = |piece: &str| -> Result<i32, SessionError> {
+        tok.find(piece).ok_or_else(|| {
+            SessionError::Other(format!("qwen3_asr: missing chat token '{piece}'"))
+        })
+    };
+    Ok(ChatTokens {
+        im_start: find("<|im_start|>")?,
+        im_end: find("<|im_end|>")?,
+        newline: find("\u{010A}")?, // "Ċ" = byte-level \n
+        role_system: find("system")?,
+        role_user: find("user")?,
+        role_assistant: find("assistant")?,
+    })
+}
+
+pub struct Qwen3Asr<B: Backend> {
+    device: B::Device,
+    hp: QwenAsrHParams,
+    tok: Tokenizer,
+    chat: ChatTokens,
+    frontend: MelFrontend,
+    enc_subsample: EncSubsample<B>,
+    enc_blocks: Vec<EncBlock<B>>,
+    enc_head: EncHead<B>,
+    decoder: Qwen3Decoder<B>,
+}
+
+impl<B: Backend> Qwen3Asr<B> {
+    pub fn load(gguf: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
+        let tok = Tokenizer::from_gguf(gguf)?;
+        let chat = resolve_chat_tokens(&tok)?;
+        let eos_token_id = gguf
+            .get_u32("tokenizer.ggml.eos_token_id")
+            .map(|v| v as i32)
+            .unwrap_or(chat.im_end);
+
+        let enc_n_layers = req_u32(gguf, "stt.qwen3_asr.encoder.n_layers")?;
+        let enc_d_model = req_u32(gguf, "stt.qwen3_asr.encoder.d_model")?;
+        let enc_n_heads = req_u32(gguf, "stt.qwen3_asr.encoder.n_heads")?;
+        let enc_ffn_dim = req_u32(gguf, "stt.qwen3_asr.encoder.ffn_dim")?;
+        let enc_num_mel_bins = req_u32(gguf, "stt.qwen3_asr.encoder.num_mel_bins")?;
+        let enc_downsample_hidden = req_u32(gguf, "stt.qwen3_asr.encoder.downsample_hidden")?;
+        let enc_output_dim = req_u32(gguf, "stt.qwen3_asr.encoder.output_dim")?;
+        let enc_n_window = req_u32(gguf, "stt.qwen3_asr.encoder.n_window")?;
+
+        let dec_cfg = Qwen3DecConfig {
+            n_layers: req_u32(gguf, "stt.qwen3_asr.decoder.n_layers")?,
+            hidden: req_u32(gguf, "stt.qwen3_asr.decoder.hidden_size")?,
+            intermediate: req_u32(gguf, "stt.qwen3_asr.decoder.intermediate_size")?,
+            n_heads: req_u32(gguf, "stt.qwen3_asr.decoder.n_heads")?,
+            n_kv_heads: req_u32(gguf, "stt.qwen3_asr.decoder.n_kv_heads")?,
+            head_dim: req_u32(gguf, "stt.qwen3_asr.decoder.head_dim")?,
+            vocab_size: req_u32(gguf, "stt.qwen3_asr.decoder.vocab_size")?,
+            rms_norm_eps: req_f32(gguf, "stt.qwen3_asr.decoder.rms_norm_eps")?,
+            rope_theta: req_f32(gguf, "stt.qwen3_asr.decoder.rope_theta")?,
+        };
+
+        let hp = QwenAsrHParams {
+            enc_n_layers,
+            enc_d_model,
+            enc_n_heads,
+            enc_ffn_dim,
+            enc_num_mel_bins,
+            enc_downsample_hidden,
+            enc_output_dim,
+            enc_n_window,
+            _audio_token_id: req_u32(gguf, "stt.qwen3_asr.audio_token_id")? as i32,
+            audio_start_token_id: req_u32(gguf, "stt.qwen3_asr.audio_start_token_id")? as i32,
+            audio_end_token_id: req_u32(gguf, "stt.qwen3_asr.audio_end_token_id")? as i32,
+            eos_token_id,
+            fe_sample_rate: req_u32(gguf, "stt.frontend.sample_rate")?,
+            fe_num_mels: req_u32(gguf, "stt.frontend.num_mels")?,
+            fe_n_fft: req_u32(gguf, "stt.frontend.n_fft")?,
+            fe_win_length: req_u32(gguf, "stt.frontend.win_length")?,
+            fe_hop_length: req_u32(gguf, "stt.frontend.hop_length")?,
+            fe_pre_emphasis: req_f32(gguf, "stt.frontend.pre_emphasis")?,
+            fe_f_min: req_f32(gguf, "stt.frontend.f_min")?,
+            fe_f_max: req_f32(gguf, "stt.frontend.f_max")?,
+            fe_pad_mode: gguf.get_str("stt.frontend.pad_mode").unwrap_or("reflect").to_string(),
+            fe_window: gguf.require_str("stt.frontend.window")?.to_string(),
+            fe_normalize: gguf.require_str("stt.frontend.normalize")?.to_string(),
+        };
+
+        let mut mel_cfg = MelConfig {
+            sample_rate: hp.fe_sample_rate,
+            num_mels: hp.fe_num_mels,
+            n_fft: hp.fe_n_fft,
+            win_length: hp.fe_win_length,
+            hop_length: hp.fe_hop_length,
+            pre_emphasis: hp.fe_pre_emphasis,
+            f_min: hp.fe_f_min,
+            f_max: hp.fe_f_max,
+            pad_mode: if hp.fe_pad_mode == "constant" {
+                PadMode::Constant
+            } else {
+                PadMode::Reflect
+            },
+            window_type: if hp.fe_window == "hann_periodic" {
+                WindowType::HannPeriodic
+            } else {
+                WindowType::HannSymmetric
+            },
+            normalize: if hp.fe_normalize == "per_utterance" {
+                NormalizeMode::PerUtterance
+            } else {
+                NormalizeMode::None
+            },
+            ..MelConfig::default()
+        };
+        if gguf.tensor("frontend.mel_filterbank").is_some() {
+            mel_cfg.filterbank = gguf.load_f32("frontend.mel_filterbank")?;
+        }
+        let frontend = MelFrontend::new(mel_cfg);
+
+        let ds_h = hp.enc_downsample_hidden;
+        let mel_ds3 = aftercnn_len(hp.enc_num_mel_bins);
+        let conv_out_in = ds_h * mel_ds3;
+        let enc_subsample = EncSubsample {
+            conv0_w: load_conv2d(gguf, "enc.conv.0.weight", ds_h, 1, 3, 3, device)?,
+            conv0_b: load_1d(gguf, "enc.conv.0.bias", ds_h, device)?,
+            conv1_w: load_conv2d(gguf, "enc.conv.1.weight", ds_h, ds_h, 3, 3, device)?,
+            conv1_b: load_1d(gguf, "enc.conv.1.bias", ds_h, device)?,
+            conv2_w: load_conv2d(gguf, "enc.conv.2.weight", ds_h, ds_h, 3, 3, device)?,
+            conv2_b: load_1d(gguf, "enc.conv.2.bias", ds_h, device)?,
+            conv_out_w_t: load_linear_t(gguf, "enc.conv_out.weight", conv_out_in, hp.enc_d_model, device)?,
+        };
+
+        let mut enc_blocks = Vec::with_capacity(hp.enc_n_layers);
+        for i in 0..hp.enc_n_layers {
+            let dm = hp.enc_d_model;
+            let ff = hp.enc_ffn_dim;
+            enc_blocks.push(EncBlock {
+                norm_attn_w: load_1d(gguf, &format!("enc.blocks.{i}.norm_attn.weight"), dm, device)?,
+                norm_attn_b: load_1d(gguf, &format!("enc.blocks.{i}.norm_attn.bias"), dm, device)?,
+                attn_q_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.q.weight"), dm, dm, device)?,
+                attn_q_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.q.bias"), dm, device)?,
+                attn_k_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.k.weight"), dm, dm, device)?,
+                attn_k_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.k.bias"), dm, device)?,
+                attn_v_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.v.weight"), dm, dm, device)?,
+                attn_v_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.v.bias"), dm, device)?,
+                attn_out_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.out.weight"), dm, dm, device)?,
+                attn_out_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.out.bias"), dm, device)?,
+                norm_ffn_w: load_1d(gguf, &format!("enc.blocks.{i}.norm_ffn.weight"), dm, device)?,
+                norm_ffn_b: load_1d(gguf, &format!("enc.blocks.{i}.norm_ffn.bias"), dm, device)?,
+                fc1_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.ffn.fc1.weight"), dm, ff, device)?,
+                fc1_b: load_1d(gguf, &format!("enc.blocks.{i}.ffn.fc1.bias"), ff, device)?,
+                fc2_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.ffn.fc2.weight"), ff, dm, device)?,
+                fc2_b: load_1d(gguf, &format!("enc.blocks.{i}.ffn.fc2.bias"), dm, device)?,
+            });
+        }
+
+        let enc_head = EncHead {
+            ln_post_w: load_1d(gguf, "enc.ln_post.weight", hp.enc_d_model, device)?,
+            ln_post_b: load_1d(gguf, "enc.ln_post.bias", hp.enc_d_model, device)?,
+            proj1_w_t: load_linear_t(gguf, "enc.proj1.weight", hp.enc_d_model, hp.enc_d_model, device)?,
+            proj1_b: load_1d(gguf, "enc.proj1.bias", hp.enc_d_model, device)?,
+            proj2_w_t: load_linear_t(gguf, "enc.proj2.weight", hp.enc_d_model, hp.enc_output_dim, device)?,
+            proj2_b: load_1d(gguf, "enc.proj2.bias", hp.enc_output_dim, device)?,
+        };
+
+        let decoder = Qwen3Decoder::load(gguf, dec_cfg, "dec.blocks", device)?;
+
+        Ok(Qwen3Asr {
+            device: device.clone(),
+            hp,
+            tok,
+            chat,
+            frontend,
+            enc_subsample,
+            enc_blocks,
+            enc_head,
+            decoder,
+        })
+    }
+
+    fn encode_audio(&self, mel: &[f32], n_mels: usize, n_frames: usize) -> Tensor<B, 2> {
+        let mel_per_chunk = self.hp.enc_n_window * 2;
+        let n_chunks = n_frames.div_ceil(mel_per_chunk);
+        let last_real = {
+            let rem = n_frames % mel_per_chunk;
+            if rem == 0 { mel_per_chunk } else { rem }
+        };
+        let t_per_chunk = aftercnn_len(mel_per_chunk);
+        let t_last = aftercnn_len(last_real);
+        let t_enc = (n_chunks - 1) * t_per_chunk + t_last;
+
+        let per_chunk_elems = n_mels * mel_per_chunk;
+        let mut packed = vec![0.0f32; n_chunks * per_chunk_elems];
+        for c in 0..n_chunks {
+            let tail = if c + 1 == n_chunks { last_real } else { mel_per_chunk };
+            for m in 0..n_mels {
+                let src_off = m * n_frames + c * mel_per_chunk;
+                let dst_off = c * per_chunk_elems + m * mel_per_chunk;
+                packed[dst_off..dst_off + tail].copy_from_slice(&mel[src_off..src_off + tail]);
+            }
+        }
+
+        let conv_opts = ConvOptions::new([2, 2], [1, 1], [1, 1], 1);
+        let x = Tensor::<B, 4>::from_data(
+            TensorData::new(packed, [n_chunks, 1, n_mels, mel_per_chunk]),
+            &self.device,
+        );
+        let x = gelu(conv2d(x, self.enc_subsample.conv0_w.clone(), Some(self.enc_subsample.conv0_b.clone()), conv_opts.clone()));
+        let x = gelu(conv2d(x, self.enc_subsample.conv1_w.clone(), Some(self.enc_subsample.conv1_b.clone()), conv_opts.clone()));
+        let x = gelu(conv2d(x, self.enc_subsample.conv2_w.clone(), Some(self.enc_subsample.conv2_b.clone()), conv_opts));
+
+        let [_, ds_h, mel_ds3, w_ds] = x.dims();
+        // [B, C, F, T] -> [B, T, C, F] -> [B*T, C*F]
+        let x = x
+            .permute([0, 3, 1, 2])
+            .reshape([n_chunks * w_ds, ds_h * mel_ds3])
+            .matmul(self.enc_subsample.conv_out_w_t.clone())
+            .reshape([n_chunks, w_ds, self.hp.enc_d_model]);
+
+        let pe = build_sinusoid_pe(self.hp.enc_d_model, w_ds);
+        let pe_t = Tensor::<B, 3>::from_data(
+            TensorData::new(pe, [1, w_ds, self.hp.enc_d_model]),
+            &self.device,
+        );
+        let mut x = (x + pe_t)
+            .reshape([n_chunks * w_ds, self.hp.enc_d_model])
+            .slice([0..t_enc, 0..self.hp.enc_d_model]);
+
+        let dm = self.hp.enc_d_model;
+        let nh = self.hp.enc_n_heads;
+        let hd = dm / nh;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        for blk in &self.enc_blocks {
+            let xn = layer_norm_eps(x.clone(), &blk.norm_attn_w, &blk.norm_attn_b, ENC_LAYER_NORM_EPS);
+            let q = (xn.clone().matmul(blk.attn_q_w_t.clone()) + blk.attn_q_b.clone().unsqueeze::<2>())
+                .reshape([t_enc, nh, hd])
+                .swap_dims(0, 1);
+            let k = (xn.clone().matmul(blk.attn_k_w_t.clone()) + blk.attn_k_b.clone().unsqueeze::<2>())
+                .reshape([t_enc, nh, hd])
+                .swap_dims(0, 1);
+            let v = (xn.matmul(blk.attn_v_w_t.clone()) + blk.attn_v_b.clone().unsqueeze::<2>())
+                .reshape([t_enc, nh, hd])
+                .swap_dims(0, 1);
+            let attn = softmax(q.matmul(k.swap_dims(1, 2)) * scale, 2);
+            let o = attn
+                .matmul(v)
+                .swap_dims(0, 1)
+                .reshape([t_enc, dm])
+                .matmul(blk.attn_out_w_t.clone())
+                + blk.attn_out_b.clone().unsqueeze::<2>();
+            x = x + o;
+
+            let yn = layer_norm_eps(x.clone(), &blk.norm_ffn_w, &blk.norm_ffn_b, ENC_LAYER_NORM_EPS);
+            let y = gelu(yn.matmul(blk.fc1_w_t.clone()) + blk.fc1_b.clone().unsqueeze::<2>())
+                .matmul(blk.fc2_w_t.clone())
+                + blk.fc2_b.clone().unsqueeze::<2>();
+            x = x + y;
+        }
+
+        x = layer_norm_eps(x, &self.enc_head.ln_post_w, &self.enc_head.ln_post_b, ENC_LAYER_NORM_EPS);
+        x = gelu(x.matmul(self.enc_head.proj1_w_t.clone()) + self.enc_head.proj1_b.clone().unsqueeze::<2>());
+        x.matmul(self.enc_head.proj2_w_t.clone()) + self.enc_head.proj2_b.clone().unsqueeze::<2>()
+    }
+}
+
+fn parse_qwen3_output(raw: &str, user_supplied_lang: bool) -> (String, Option<String>) {
+    if let Some(sep) = raw.find("<asr_text>") {
+        let mut detected = None;
+        if !user_supplied_lang {
+            if let Some(ns) = raw[..sep].find("language ") {
+                let name = raw[ns + "language ".len()..sep].trim();
+                for &(code, pub_name) in QWEN3_ASR_LANGUAGES {
+                    if name == pub_name {
+                        detected = Some(code.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        (raw[sep + "<asr_text>".len()..].to_string(), detected)
+    } else {
+        (raw.to_string(), None)
+    }
+}
+
+impl<B: Backend> Session for Qwen3Asr<B> {
+    fn arch(&self) -> &'static str {
+        "qwen3_asr"
+    }
+
+    fn supports(&self, feature: Feature) -> bool {
+        matches!(feature, Feature::Prompting)
+    }
+
+    fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
+        if audio.is_empty() {
+            return Err(SessionError::Other("qwen3_asr: empty audio".into()));
+        }
+        let mel = self.frontend.compute(audio, None);
+        if mel.n_frames == 0 {
+            return Err(SessionError::Other("qwen3_asr: empty mel".into()));
+        }
+
+        let t0 = Instant::now();
+        let enc_out = self.encode_audio(&mel.mel, mel.n_mels, mel.n_frames);
+                let [t_enc, _] = enc_out.dims();
+
+                let mut system_ids = Vec::new();
+                let mut sys_text = params.phrases.join(" ");
+                if let Some(ref p) = params.prompt {
+                    if !p.is_empty() {
+                        if !sys_text.is_empty() {
+                            sys_text.push(' ');
+                        }
+                        sys_text.push_str(p);
+                    }
+                }
+                if !sys_text.is_empty() && self.tok.has_encoder() {
+                    system_ids = self.tok.encode(&sys_text)?;
+                }
+
+                let mut lang_prefix_ids = Vec::new();
+                let user_supplied_lang = params.language.as_deref().is_some_and(|l| !l.is_empty());
+                if let Some(lang) = params.language.as_deref().filter(|l| !l.is_empty()) {
+                    let pub_name = QWEN3_ASR_LANGUAGES
+                        .iter()
+                        .find(|&&(c, _)| c == lang)
+                        .map(|&(_, n)| n)
+                        .ok_or_else(|| {
+                            SessionError::Unsupported(format!("qwen3_asr: unsupported language '{lang}'"))
+                        })?;
+                    let asr_text_id = self.tok.find("<asr_text>").ok_or_else(|| {
+                        SessionError::Other("qwen3_asr: missing <asr_text> token".into())
+                    })?;
+                    lang_prefix_ids = self.tok.encode(&format!("language {pub_name}"))?;
+                    lang_prefix_ids.push(asr_text_id);
+                }
+
+                let ct = &self.chat;
+                let mut prefix_ids = Vec::with_capacity(10 + system_ids.len());
+                prefix_ids.push(ct.im_start);
+                prefix_ids.push(ct.role_system);
+                prefix_ids.push(ct.newline);
+                prefix_ids.extend_from_slice(&system_ids);
+                prefix_ids.push(ct.im_end);
+                prefix_ids.push(ct.newline);
+                prefix_ids.push(ct.im_start);
+                prefix_ids.push(ct.role_user);
+                prefix_ids.push(ct.newline);
+                prefix_ids.push(self.hp.audio_start_token_id);
+
+                let mut suffix_ids = Vec::with_capacity(6 + lang_prefix_ids.len());
+                suffix_ids.push(self.hp.audio_end_token_id);
+                suffix_ids.push(ct.im_end);
+                suffix_ids.push(ct.newline);
+                suffix_ids.push(ct.im_start);
+                suffix_ids.push(ct.role_assistant);
+                suffix_ids.push(ct.newline);
+                suffix_ids.extend_from_slice(&lang_prefix_ids);
+
+                let prefix_emb = self.decoder.embed_ids(&prefix_ids, &self.device);
+                let suffix_emb = self.decoder.embed_ids(&suffix_ids, &self.device);
+                let prompt_emb = Tensor::cat(vec![prefix_emb, enc_out, suffix_emb], 0);
+                let t_prompt = prefix_ids.len() + t_enc + suffix_ids.len();
+
+                let mut kv = KvCache::new(self.decoder.cfg.n_layers);
+                let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &self.device)?;
+                let mut next_tok = argmax_f32(&logits);
+
+                let max_new = params.max_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS);
+                let eos_id = self.hp.eos_token_id;
+                let mut generated = Vec::new();
+                let mut cur_past = t_prompt;
+                while next_tok != eos_id && next_tok != ct.im_end && generated.len() < max_new {
+                    generated.push(next_tok);
+                    let step_emb = self.decoder.embed_ids(&[next_tok], &self.device);
+                    let step_logits =
+                        self.decoder.forward_last_logits(step_emb, cur_past, &mut kv, &self.device)?;
+                    next_tok = argmax_f32(&step_logits);
+                    cur_past += 1;
+                }
+                let n_tokens = generated.len();
+
+                let raw = self.tok.decode(&generated);
+                let (text, detected) = parse_qwen3_output(&raw, user_supplied_lang);
+                let dur = audio.len() as f64 / self.hp.fe_sample_rate as f64;
+                let mut tr = Transcript::new(text.clone());
+                tr.language = detected;
+                if !text.is_empty() {
+                    tr.segments.push(Segment {
+                        start: 0.0,
+                        end: dur,
+                        text,
+                        words: Vec::new(),
+                        speaker: None,
+                    });
+                }
+                tr.decode_secs = t0.elapsed().as_secs_f64();
+                if tr.decode_secs > 0.0 {
+                    tr.tokens_per_second = n_tokens as f64 / tr.decode_secs;
+                }
+                Ok(tr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aftercnn_len_matches_reference() {
+        assert_eq!(aftercnn_len(100), 13);
+        assert_eq!(aftercnn_len(128), 16);
+        assert_eq!(aftercnn_len(1), 1);
+    }
+
+    #[test]
+    fn parse_qwen3_envelope_extracts_language() {
+        let (text, lang) = parse_qwen3_output("language English<asr_text>Hello world", false);
+        assert_eq!(text, "Hello world");
+        assert_eq!(lang.as_deref(), Some("en"));
+        let (text2, lang2) = parse_qwen3_output("Hello world", true);
+        assert_eq!(text2, "Hello world");
+        assert_eq!(lang2, None);
+    }
+}

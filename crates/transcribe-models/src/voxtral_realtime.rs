@@ -1,0 +1,1137 @@
+//! Voxtral Realtime (2602) family — causal RoPE sliding-window encoder + 4x projector
+//! + Ministral LM with additive audio fusion and delay-conditioned adaptive-norm.
+//!
+//! Port of transcribe.cpp's `src/arch/voxtral_realtime/` (voxtral-mini-4b-realtime-2602).
+//! Implements both `Session` (offline) and `StreamSession` (incremental streaming).
+
+use std::time::Instant;
+
+use burn::tensor::activation::{gelu, silu, softmax};
+use burn::tensor::backend::Backend;
+use burn::tensor::module::conv1d;
+use burn::tensor::ops::ConvOptions;
+use burn::tensor::{Int, Tensor, TensorData};
+use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
+use transcribe_core::gguf::GgufFile;
+use transcribe_core::session::{
+    Feature, RunParams, Segment, Session, SessionError, StreamSession, Transcript,
+};
+use transcribe_core::tokenizer::Tokenizer;
+
+const K_OFFLINE_NUM_DELAY_TOKENS: usize = 30;
+const K_N_LEFT_PAD_TOKENS: usize = 32;
+const K_OFFLINE_RIGHT_BUFFER_TOKENS: usize = 10;
+
+// ---------------------------------------------------------------------------
+// Hyperparameters
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct HParams {
+    enc_n_layers: usize,
+    enc_d_model: usize,
+    enc_n_heads: usize,
+    #[allow(dead_code)]
+    enc_n_kv_heads: usize,
+    enc_head_dim: usize,
+    enc_ffn_dim: usize,
+    enc_num_mel_bins: usize,
+    enc_sliding_window: usize,
+    enc_rope_theta: f32,
+    enc_rms_norm_eps: f32,
+
+    proj_downsample: usize,
+    proj_in: usize,
+    audio_length_per_tok: usize,
+
+    dec_n_layers: usize,
+    dec_hidden: usize,
+    dec_intermediate: usize,
+    dec_n_heads: usize,
+    dec_n_kv_heads: usize,
+    dec_head_dim: usize,
+    dec_rms_norm_eps: f32,
+    dec_rope_theta: f32,
+    dec_sliding_window: usize,
+    dec_max_position: usize,
+    dec_vocab_size: usize,
+
+    default_num_delay_tokens: usize,
+    time_embed_dim: usize,
+    ada_hidden: usize,
+    streaming_pad_token_id: i32,
+
+    fe_num_mels: usize,
+    fe_sample_rate: usize,
+    fe_n_fft: usize,
+    fe_win_length: usize,
+    fe_hop_length: usize,
+    fe_window: String,
+    fe_normalize: String,
+    fe_global_log_mel_max: f32,
+    fe_pre_emphasis: f32,
+    fe_f_min: f32,
+    fe_f_max: f32,
+    fe_pad_mode: String,
+}
+
+impl HParams {
+    fn from_gguf(gguf: &GgufFile) -> Result<Self, SessionError> {
+        let req_u32 = |k: &str| -> Result<usize, SessionError> {
+            gguf.get_u32(k)
+                .map(|v| v as usize)
+                .ok_or_else(|| SessionError::Other(format!("voxtral_realtime: missing key {k}")))
+        };
+        let req_f32 = |k: &str| -> Result<f32, SessionError> {
+            gguf.get_f32(k)
+                .ok_or_else(|| SessionError::Other(format!("voxtral_realtime: missing key {k}")))
+        };
+        let req_str = |k: &str| -> Result<String, SessionError> {
+            gguf.get_str(k)
+                .map(|s| s.to_string())
+                .ok_or_else(|| SessionError::Other(format!("voxtral_realtime: missing key {k}")))
+        };
+
+        let enc_n_layers = req_u32("stt.voxtral_realtime.encoder.n_layers")?;
+        let enc_d_model = req_u32("stt.voxtral_realtime.encoder.d_model")?;
+        let enc_n_heads = req_u32("stt.voxtral_realtime.encoder.n_heads")?;
+        let enc_n_kv_heads = req_u32("stt.voxtral_realtime.encoder.n_kv_heads")?;
+        let enc_head_dim = req_u32("stt.voxtral_realtime.encoder.head_dim")?;
+        let enc_ffn_dim = req_u32("stt.voxtral_realtime.encoder.ffn_dim")?;
+        let enc_num_mel_bins = req_u32("stt.voxtral_realtime.encoder.num_mel_bins")?;
+        let enc_sliding_window = req_u32("stt.voxtral_realtime.encoder.sliding_window")?;
+        let enc_rope_theta = req_f32("stt.voxtral_realtime.encoder.rope_theta")?;
+        let enc_rms_norm_eps = req_f32("stt.voxtral_realtime.encoder.rms_norm_eps")?;
+        let enc_hidden_act = req_str("stt.voxtral_realtime.encoder.hidden_act")?;
+        if enc_hidden_act != "silu" && enc_hidden_act != "swish" {
+            return Err(SessionError::Unsupported(format!(
+                "voxtral_realtime: unsupported encoder hidden_act {enc_hidden_act:?}"
+            )));
+        }
+
+        let proj_downsample = req_u32("stt.voxtral_realtime.projector.downsample_factor")?;
+        let proj_in = req_u32("stt.voxtral_realtime.projector.input_dim")?;
+        let proj_hidden_act = req_str("stt.voxtral_realtime.projector.hidden_act")?;
+        if proj_hidden_act != "gelu" {
+            return Err(SessionError::Unsupported(format!(
+                "voxtral_realtime: unsupported projector hidden_act {proj_hidden_act:?}"
+            )));
+        }
+        let audio_length_per_tok = req_u32("stt.voxtral_realtime.projector.audio_length_per_tok")?;
+
+        let dec_n_layers = req_u32("stt.voxtral_realtime.decoder.n_layers")?;
+        let dec_hidden = req_u32("stt.voxtral_realtime.decoder.hidden_size")?;
+        let dec_intermediate = req_u32("stt.voxtral_realtime.decoder.intermediate_size")?;
+        let dec_n_heads = req_u32("stt.voxtral_realtime.decoder.n_heads")?;
+        let dec_n_kv_heads = req_u32("stt.voxtral_realtime.decoder.n_kv_heads")?;
+        let dec_head_dim = req_u32("stt.voxtral_realtime.decoder.head_dim")?;
+        let dec_hidden_act = req_str("stt.voxtral_realtime.decoder.hidden_act")?;
+        if dec_hidden_act != "silu" && dec_hidden_act != "swish" {
+            return Err(SessionError::Unsupported(format!(
+                "voxtral_realtime: unsupported decoder hidden_act {dec_hidden_act:?}"
+            )));
+        }
+        let dec_rms_norm_eps = req_f32("stt.voxtral_realtime.decoder.rms_norm_eps")?;
+        let dec_rope_theta = req_f32("stt.voxtral_realtime.decoder.rope_theta")?;
+        let dec_sliding_window = req_u32("stt.voxtral_realtime.decoder.sliding_window")?;
+        let dec_max_position = req_u32("stt.voxtral_realtime.decoder.max_position_embeddings")?;
+        let dec_tie = gguf
+            .get_bool("stt.voxtral_realtime.decoder.tie_word_embeddings")
+            .unwrap_or(true);
+        if !dec_tie {
+            return Err(SessionError::Unsupported(
+                "voxtral_realtime: decoder expects tied lm_head".into(),
+            ));
+        }
+        let dec_vocab_size = req_u32("stt.voxtral_realtime.decoder.vocab_size")?;
+
+        let default_num_delay_tokens =
+            req_u32("stt.voxtral_realtime.time.default_num_delay_tokens")?;
+        let time_embed_dim = req_u32("stt.voxtral_realtime.time.embed_dim")?;
+        let ada_hidden = req_u32("stt.voxtral_realtime.time.ada_hidden")?;
+        let streaming_pad_token_id = gguf
+            .get_u32("stt.voxtral_realtime.streaming_pad_token_id")
+            .unwrap_or(32) as i32;
+
+        let fe_type = req_str("stt.frontend.type")?;
+        if fe_type != "mel" {
+            return Err(SessionError::Unsupported(format!(
+                "voxtral_realtime: unsupported frontend type {fe_type:?}"
+            )));
+        }
+        let fe_num_mels = req_u32("stt.frontend.num_mels")?;
+        let fe_sample_rate = req_u32("stt.frontend.sample_rate")?;
+        let fe_n_fft = req_u32("stt.frontend.n_fft")?;
+        let fe_win_length = req_u32("stt.frontend.win_length")?;
+        let fe_hop_length = req_u32("stt.frontend.hop_length")?;
+        let fe_window = req_str("stt.frontend.window")?;
+        let fe_normalize = req_str("stt.frontend.normalize")?;
+        let fe_global_log_mel_max = req_f32("stt.frontend.global_log_mel_max")?;
+        let fe_pre_emphasis = req_f32("stt.frontend.pre_emphasis")?;
+        let fe_f_min = req_f32("stt.frontend.f_min")?;
+        let fe_f_max = req_f32("stt.frontend.f_max")?;
+        let fe_pad_mode = gguf
+            .get_str("stt.frontend.pad_mode")
+            .unwrap_or("reflect")
+            .to_string();
+
+        if enc_n_heads != enc_n_kv_heads
+            || proj_in != enc_d_model * proj_downsample
+            || dec_n_heads % dec_n_kv_heads != 0
+            || time_embed_dim != dec_hidden
+        {
+            return Err(SessionError::Other(
+                "voxtral_realtime: hparams invariant failed".into(),
+            ));
+        }
+
+        Ok(Self {
+            enc_n_layers,
+            enc_d_model,
+            enc_n_heads,
+            enc_n_kv_heads,
+            enc_head_dim,
+            enc_ffn_dim,
+            enc_num_mel_bins,
+            enc_sliding_window,
+            enc_rope_theta,
+            enc_rms_norm_eps,
+            proj_downsample,
+            proj_in,
+            audio_length_per_tok,
+            dec_n_layers,
+            dec_hidden,
+            dec_intermediate,
+            dec_n_heads,
+            dec_n_kv_heads,
+            dec_head_dim,
+            dec_rms_norm_eps,
+            dec_rope_theta,
+            dec_sliding_window,
+            dec_max_position,
+            dec_vocab_size,
+            default_num_delay_tokens,
+            time_embed_dim,
+            ada_hidden,
+            streaming_pad_token_id,
+            fe_num_mels,
+            fe_sample_rate,
+            fe_n_fft,
+            fe_win_length,
+            fe_hop_length,
+            fe_window,
+            fe_normalize,
+            fe_global_log_mel_max,
+            fe_pre_emphasis,
+            fe_f_min,
+            fe_f_max,
+            fe_pad_mode,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Weights
+// ---------------------------------------------------------------------------
+
+struct EncBlock<B: Backend> {
+    norm_attn_w: Tensor<B, 1>,
+    attn_q_w_t: Tensor<B, 2>,
+    attn_q_b: Tensor<B, 1>,
+    attn_k_w_t: Tensor<B, 2>,
+    attn_v_w_t: Tensor<B, 2>,
+    attn_v_b: Tensor<B, 1>,
+    attn_out_w_t: Tensor<B, 2>,
+    attn_out_b: Tensor<B, 1>,
+    norm_ffn_w: Tensor<B, 1>,
+    ffn_gate_w_t: Tensor<B, 2>,
+    ffn_up_w_t: Tensor<B, 2>,
+    ffn_down_w_t: Tensor<B, 2>,
+    ffn_down_b: Tensor<B, 1>,
+}
+
+struct DecBlock<B: Backend> {
+    norm_attn_w: Tensor<B, 1>,
+    norm_ffn_w: Tensor<B, 1>,
+    attn_q_w_t: Tensor<B, 2>,
+    attn_k_w_t: Tensor<B, 2>,
+    attn_v_w_t: Tensor<B, 2>,
+    attn_o_w_t: Tensor<B, 2>,
+    ffn_gate_w_t: Tensor<B, 2>,
+    ffn_up_w_t: Tensor<B, 2>,
+    ffn_down_w_t: Tensor<B, 2>,
+    ada_linear_1_w_t: Tensor<B, 2>,
+    ada_linear_2_w_t: Tensor<B, 2>,
+}
+
+struct Weights<B: Backend> {
+    conv0_w: Tensor<B, 3>,
+    conv0_b: Tensor<B, 1>,
+    conv1_w: Tensor<B, 3>,
+    conv1_b: Tensor<B, 1>,
+    enc_final_norm_w: Tensor<B, 1>,
+    enc_blocks: Vec<EncBlock<B>>,
+
+    proj_linear_1_w_t: Tensor<B, 2>,
+    proj_linear_2_w_t: Tensor<B, 2>,
+
+    token_embd: Tensor<B, 2>, // [vocab, dec_hidden], TIED lm_head
+    dec_blocks: Vec<DecBlock<B>>,
+    dec_norm_w: Tensor<B, 1>,
+    time_inv_freq: Vec<f32>,
+}
+
+fn load_1d<B: Backend>(
+    gguf: &GgufFile,
+    name: &str,
+    expected_len: usize,
+    device: &B::Device,
+) -> Result<Tensor<B, 1>, SessionError> {
+    let data = gguf.load_f32(name)?;
+    if data.len() != expected_len {
+        return Err(SessionError::Other(format!(
+            "voxtral_realtime: tensor {name} len {} != {expected_len}",
+            data.len()
+        )));
+    }
+    Ok(Tensor::from_data(TensorData::new(data, [expected_len]), device))
+}
+
+fn load_linear_t<B: Backend>(
+    gguf: &GgufFile,
+    name: &str,
+    expected_in: usize,
+    expected_out: usize,
+    device: &B::Device,
+) -> Result<Tensor<B, 2>, SessionError> {
+    // GGUF stores dims in ggml order [ne0, ne1] = [in, out], with row-major
+    // layout [out, in] in memory.
+    let (data, ne0, ne1) = gguf.load_matrix(name)?;
+    if ne0 != expected_in || ne1 != expected_out {
+        return Err(SessionError::Other(format!(
+            "voxtral_realtime: tensor {name} ggml shape [{ne0}, {ne1}] != [{expected_in}, {expected_out}]"
+        )));
+    }
+    let t: Tensor<B, 2> =
+        Tensor::from_data(TensorData::new(data, [expected_out, expected_in]), device);
+    Ok(t.transpose())
+}
+
+fn load_2d<B: Backend>(
+    gguf: &GgufFile,
+    name: &str,
+    expected_rows: usize,
+    expected_cols: usize,
+    device: &B::Device,
+) -> Result<Tensor<B, 2>, SessionError> {
+    // GGUF stores dims in ggml order [ne0, ne1] = [cols, rows], with row-major
+    // layout [rows, cols] in memory.
+    let (data, ne0, ne1) = gguf.load_matrix(name)?;
+    if ne0 != expected_cols || ne1 != expected_rows {
+        return Err(SessionError::Other(format!(
+            "voxtral_realtime: tensor {name} ggml shape [{ne0}, {ne1}] != [{expected_cols}, {expected_rows}]"
+        )));
+    }
+    Ok(Tensor::from_data(TensorData::new(data, [expected_rows, expected_cols]), device))
+}
+
+fn load_conv1d<B: Backend>(
+    gguf: &GgufFile,
+    name: &str,
+    out_c: usize,
+    in_c: usize,
+    k: usize,
+    device: &B::Device,
+) -> Result<Tensor<B, 3>, SessionError> {
+    let data = gguf.load_f32(name)?;
+    let expected = out_c * in_c * k;
+    if data.len() != expected {
+        return Err(SessionError::Other(format!(
+            "voxtral_realtime: conv tensor {name} len {} != {expected}",
+            data.len()
+        )));
+    }
+    Ok(Tensor::from_data(TensorData::new(data, [out_c, in_c, k]), device))
+}
+
+// ---------------------------------------------------------------------------
+// Tensor helpers
+// ---------------------------------------------------------------------------
+
+fn rms_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B, 2> {
+    let var = x.clone().powf_scalar(2.0).mean_dim(1);
+    let normed = x / (var + eps).sqrt();
+    let [_, d] = normed.dims();
+    normed * w.clone().reshape([1, d])
+}
+
+fn apply_rope_neox<B: Backend>(
+    x: Tensor<B, 3>,
+    pos_start: usize,
+    rope_theta: f32,
+    device: &B::Device,
+) -> Tensor<B, 3> {
+    let [t, n_heads, head_dim] = x.dims();
+    let half = head_dim / 2;
+    let mut cos_vals = Vec::with_capacity(t * half);
+    let mut sin_vals = Vec::with_capacity(t * half);
+    for p in 0..t {
+        let pos = (pos_start + p) as f64;
+        for i in 0..half {
+            let inv_freq = (rope_theta as f64).powf(-2.0 * (i as f64) / (head_dim as f64));
+            let angle = pos * inv_freq;
+            cos_vals.push(angle.cos() as f32);
+            sin_vals.push(angle.sin() as f32);
+        }
+    }
+    let cos: Tensor<B, 3> = Tensor::from_data(TensorData::new(cos_vals, [t, 1, half]), device);
+    let sin: Tensor<B, 3> = Tensor::from_data(TensorData::new(sin_vals, [t, 1, half]), device);
+
+    let x0 = x.clone().slice([0..t, 0..n_heads, 0..half]);
+    let x1 = x.slice([0..t, 0..n_heads, half..head_dim]);
+    let r0 = x0.clone() * cos.clone() - x1.clone() * sin.clone();
+    let r1 = x0 * sin + x1 * cos;
+    Tensor::cat(vec![r0, r1], 2)
+}
+
+fn repeat_kv<B: Backend>(x: Tensor<B, 3>, n_rep: usize) -> Tensor<B, 3> {
+    if n_rep == 1 {
+        return x;
+    }
+    let [n_kv, seq, hd] = x.dims();
+    x.reshape([n_kv, 1, seq, hd])
+        .repeat_dim(1, n_rep)
+        .reshape([n_kv * n_rep, seq, hd])
+}
+
+/// Causal + sliding-window mask for queries at `q_abs_start..q_abs_start+t_q`
+/// attending to keys at `k_abs_start..k_abs_start+t_kv`.
+fn sw_causal_mask<B: Backend>(
+    t_q: usize,
+    t_kv: usize,
+    q_abs_start: usize,
+    k_abs_start: usize,
+    window: usize,
+    device: &B::Device,
+) -> Tensor<B, 3> {
+    let mut mask = vec![0.0f32; t_q * t_kv];
+    for q in 0..t_q {
+        let aq = q_abs_start + q;
+        for k in 0..t_kv {
+            let ak = k_abs_start + k;
+            let allowed = ak <= aq && (aq - ak) < window;
+            if !allowed {
+                mask[q * t_kv + k] = -1.0e9f32;
+            }
+        }
+    }
+    Tensor::from_data(TensorData::new(mask, [1, t_q, t_kv]), device)
+}
+
+fn argmax_1d<B: Backend>(logits: Tensor<B, 1>) -> i32 {
+    let data: Vec<f32> = logits.into_data().to_vec().unwrap();
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in data.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i as i32
+}
+
+// ---------------------------------------------------------------------------
+// KV cache & Streaming state
+// ---------------------------------------------------------------------------
+
+struct KvLayer<B: Backend> {
+    k: Option<Tensor<B, 3>>, // [n_kv_heads, seq, head_dim]
+    v: Option<Tensor<B, 3>>,
+    abs_start: usize,
+}
+
+impl<B: Backend> KvLayer<B> {
+    fn new() -> Self {
+        Self {
+            k: None,
+            v: None,
+            abs_start: 0,
+        }
+    }
+
+    fn append_and_trim(&mut self, k_new: Tensor<B, 3>, v_new: Tensor<B, 3>, max_window: usize) -> (Tensor<B, 3>, Tensor<B, 3>, usize) {
+        let (mut k_all, mut v_all) = match (self.k.take(), self.v.take()) {
+            (Some(pk), Some(pv)) => (Tensor::cat(vec![pk, k_new], 1), Tensor::cat(vec![pv, v_new], 1)),
+            _ => (k_new, v_new),
+        };
+        let [n_kv, t_kv, hd] = k_all.dims();
+        if t_kv > max_window {
+            let drop = t_kv - max_window;
+            k_all = k_all.slice([0..n_kv, drop..t_kv, 0..hd]);
+            v_all = v_all.slice([0..n_kv, drop..t_kv, 0..hd]);
+            self.abs_start += drop;
+        }
+        let start = self.abs_start;
+        self.k = Some(k_all.clone());
+        self.v = Some(v_all.clone());
+        (k_all, v_all, start)
+    }
+}
+
+struct StreamState<B: Backend> {
+    pcm: Vec<f32>,
+    num_delay: usize,
+    ada_scales: Option<Vec<Tensor<B, 1>>>,
+    enc_kv: Vec<KvLayer<B>>,
+    dec_kv: Vec<KvLayer<B>>,
+    n_mel_committed: usize,
+    n_enc_committed: usize,
+    audio_embeds: Vec<Tensor<B, 2>>, // each [n_new_audio, dec_hidden]
+    n_audio_ready: usize,
+    prompt_done: bool,
+    dec_pos: usize,
+    next_tok: i32,
+    eos_hit: bool,
+    generated: Vec<i32>,
+}
+
+impl<B: Backend> StreamState<B> {
+    fn new(n_enc_layers: usize, n_dec_layers: usize, num_delay: usize) -> Self {
+        Self {
+            pcm: Vec::new(),
+            num_delay,
+            ada_scales: None,
+            enc_kv: (0..n_enc_layers).map(|_| KvLayer::new()).collect(),
+            dec_kv: (0..n_dec_layers).map(|_| KvLayer::new()).collect(),
+            n_mel_committed: 0,
+            n_enc_committed: 0,
+            audio_embeds: Vec::new(),
+            n_audio_ready: 0,
+            prompt_done: false,
+            dec_pos: 0,
+            next_tok: 0,
+            eos_hit: false,
+            generated: Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model struct
+// ---------------------------------------------------------------------------
+
+pub struct VoxtralRealtime<B: Backend> {
+    hp: HParams,
+    tok: Tokenizer,
+    mel: MelFrontend,
+    w: Weights<B>,
+    device: B::Device,
+    stream: StreamState<B>,
+}
+
+impl<B: Backend> VoxtralRealtime<B> {
+    pub fn load(gguf: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
+        let hp = HParams::from_gguf(gguf)?;
+        let tok = Tokenizer::from_gguf(gguf)?;
+        if tok.vocab_size() != hp.dec_vocab_size {
+            return Err(SessionError::Other(format!(
+                "voxtral_realtime: tokenizer vocab ({}) != decoder vocab_size ({})",
+                tok.vocab_size(),
+                hp.dec_vocab_size
+            )));
+        }
+        if tok.bos_id < 0 || tok.eos_id < 0 {
+            return Err(SessionError::Other("voxtral_realtime: missing bos/eos id".into()));
+        }
+
+        let mut mel_cfg = MelConfig {
+            sample_rate: hp.fe_sample_rate,
+            num_mels: hp.fe_num_mels,
+            n_fft: hp.fe_n_fft,
+            win_length: hp.fe_win_length,
+            hop_length: hp.fe_hop_length,
+            pre_emphasis: hp.fe_pre_emphasis,
+            f_min: hp.fe_f_min,
+            f_max: hp.fe_f_max,
+            global_log_mel_max: hp.fe_global_log_mel_max,
+            pad_mode: match hp.fe_pad_mode.as_str() {
+                "constant" => PadMode::Constant,
+                "none" => PadMode::None,
+                _ => PadMode::Reflect,
+            },
+            window_type: match hp.fe_window.as_str() {
+                "hann_periodic" => WindowType::HannPeriodic,
+                "hamming_periodic" => WindowType::HammingPeriodic,
+                _ => WindowType::HannSymmetric,
+            },
+            normalize: match hp.fe_normalize.as_str() {
+                "per_utterance" => NormalizeMode::PerUtterance,
+                "global" => NormalizeMode::Global,
+                "sentence_mean" => NormalizeMode::SentenceMean,
+                "none" => NormalizeMode::None,
+                _ => NormalizeMode::PerFeature,
+            },
+            ..MelConfig::default()
+        };
+        if gguf.tensor("frontend.mel_filterbank").is_some() {
+            mel_cfg.filterbank = gguf.load_f32("frontend.mel_filterbank")?;
+        }
+        let mel = MelFrontend::new(mel_cfg);
+
+        let d = hp.enc_d_model;
+        let nm = hp.enc_num_mel_bins;
+        let enc_ff = hp.enc_ffn_dim;
+        let enc_qkv = hp.enc_n_heads * hp.enc_head_dim;
+
+        let conv0_w = load_conv1d(gguf, "enc.conv.0.weight", d, nm, 3, device)?;
+        let conv0_b = load_1d(gguf, "enc.conv.0.bias", d, device)?;
+        let conv1_w = load_conv1d(gguf, "enc.conv.1.weight", d, d, 3, device)?;
+        let conv1_b = load_1d(gguf, "enc.conv.1.bias", d, device)?;
+        let enc_final_norm_w = load_1d(gguf, "enc.final_norm.weight", d, device)?;
+
+        let mut enc_blocks = Vec::with_capacity(hp.enc_n_layers);
+        for i in 0..hp.enc_n_layers {
+            enc_blocks.push(EncBlock {
+                norm_attn_w: load_1d(gguf, &format!("enc.blocks.{i}.norm_attn.weight"), d, device)?,
+                attn_q_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.q.weight"), d, enc_qkv, device)?,
+                attn_q_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.q.bias"), enc_qkv, device)?,
+                attn_k_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.k.weight"), d, enc_qkv, device)?,
+                attn_v_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.v.weight"), d, enc_qkv, device)?,
+                attn_v_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.v.bias"), enc_qkv, device)?,
+                attn_out_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.out.weight"), enc_qkv, d, device)?,
+                attn_out_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.out.bias"), d, device)?,
+                norm_ffn_w: load_1d(gguf, &format!("enc.blocks.{i}.norm_ffn.weight"), d, device)?,
+                ffn_gate_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.ffn.gate.weight"), d, enc_ff, device)?,
+                ffn_up_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.ffn.up.weight"), d, enc_ff, device)?,
+                ffn_down_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.ffn.down.weight"), enc_ff, d, device)?,
+                ffn_down_b: load_1d(gguf, &format!("enc.blocks.{i}.ffn.down.bias"), d, device)?,
+            });
+        }
+
+        let dh = hp.dec_hidden;
+        let proj_linear_1_w_t = load_linear_t(gguf, "proj.linear_1.weight", hp.proj_in, dh, device)?;
+        let proj_linear_2_w_t = load_linear_t(gguf, "proj.linear_2.weight", dh, dh, device)?;
+        let token_embd = load_2d(gguf, "dec.token_embd.weight", hp.dec_vocab_size, dh, device)?;
+
+        let q_out = hp.dec_n_heads * hp.dec_head_dim;
+        let kv_out = hp.dec_n_kv_heads * hp.dec_head_dim;
+        let im = hp.dec_intermediate;
+        let ada_h = hp.ada_hidden;
+
+        let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
+        for i in 0..hp.dec_n_layers {
+            dec_blocks.push(DecBlock {
+                norm_attn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_attn.weight"), dh, device)?,
+                norm_ffn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_ffn.weight"), dh, device)?,
+                attn_q_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.attn.q.weight"), dh, q_out, device)?,
+                attn_k_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.attn.k.weight"), dh, kv_out, device)?,
+                attn_v_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.attn.v.weight"), dh, kv_out, device)?,
+                attn_o_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.attn.o.weight"), q_out, dh, device)?,
+                ffn_gate_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.gate.weight"), dh, im, device)?,
+                ffn_up_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.up.weight"), dh, im, device)?,
+                ffn_down_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.down.weight"), im, dh, device)?,
+                ada_linear_1_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ada.linear_1.weight"), dh, ada_h, device)?,
+                ada_linear_2_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ada.linear_2.weight"), ada_h, dh, device)?,
+            });
+        }
+        let dec_norm_w = load_1d(gguf, "dec.output_norm.weight", dh, device)?;
+        let time_inv_freq = gguf.load_f32("dec.time_embed.inv_freq")?;
+        if time_inv_freq.len() != hp.time_embed_dim / 2 {
+            return Err(SessionError::Other(format!(
+                "voxtral_realtime: time_inv_freq len {} != {}",
+                time_inv_freq.len(),
+                hp.time_embed_dim / 2
+            )));
+        }
+
+        let stream = StreamState::new(hp.enc_n_layers, hp.dec_n_layers, hp.default_num_delay_tokens);
+
+        Ok(Self {
+            hp,
+            tok,
+            mel,
+            w: Weights {
+                conv0_w,
+                conv0_b,
+                conv1_w,
+                conv1_b,
+                enc_final_norm_w,
+                enc_blocks,
+                proj_linear_1_w_t,
+                proj_linear_2_w_t,
+                token_embd,
+                dec_blocks,
+                dec_norm_w,
+                time_inv_freq,
+            },
+            device: device.clone(),
+            stream,
+        })
+    }
+
+    /// Precompute per-layer adaptive-norm FFN scale: `s_l = 1 + linear2(gelu(linear1(t_cond)))`.
+    fn compute_ada_scales(&self, num_delay: usize) -> Vec<Tensor<B, 1>> {
+        let half = self.w.time_inv_freq.len();
+        let mut t_cond = vec![0.0f32; half * 2];
+        for i in 0..half {
+            let e = (num_delay as f64) * (self.w.time_inv_freq[i] as f64);
+            t_cond[i] = e.cos() as f32;
+            t_cond[half + i] = e.sin() as f32;
+        }
+        let t_in: Tensor<B, 2> =
+            Tensor::from_data(TensorData::new(t_cond, [1, self.hp.dec_hidden]), &self.device);
+        self.w
+            .dec_blocks
+            .iter()
+            .map(|b| {
+                let h = gelu(t_in.clone().matmul(b.ada_linear_1_w_t.clone()));
+                let a = h.matmul(b.ada_linear_2_w_t.clone()).reshape([self.hp.dec_hidden]);
+                a + 1.0
+            })
+            .collect()
+    }
+
+    /// Causal Conv1d stem: left-pad(2)+conv0(k3,s1) -> gelu -> left-pad(1)+conv1(k3,s2) -> gelu.
+    /// Input `mel`: `[1, n_mels, T_mel]`, output `[T_enc, d_model]`.
+    fn run_conv_stem(&self, mel: Tensor<B, 3>) -> Tensor<B, 2> {
+        let [_, n_mels, _] = mel.dims();
+        let pad2: Tensor<B, 3> = Tensor::zeros([1, n_mels, 2], &self.device);
+        let x = Tensor::cat(vec![pad2, mel], 2);
+        let x = conv1d(x, self.w.conv0_w.clone(), Some(self.w.conv0_b.clone()), ConvOptions::new([1], [0], [1], 1));
+        let x = gelu(x);
+
+        let [_, d_model, _] = x.dims();
+        let pad1: Tensor<B, 3> = Tensor::zeros([1, d_model, 1], &self.device);
+        let x = Tensor::cat(vec![pad1, x], 2);
+        let x = conv1d(x, self.w.conv1_w.clone(), Some(self.w.conv1_b.clone()), ConvOptions::new([2], [0], [1], 1));
+        let x = gelu(x);
+        let [_, d_model, t_enc] = x.dims();
+        x.reshape([d_model, t_enc]).transpose()
+    }
+
+    /// Run causal RoPE sliding-window encoder blocks + final RMSNorm + 4x projector.
+    /// `embed`: `[n_new, d_model]` at absolute positions `pos_start..pos_start+n_new`.
+    /// `n_new` must be a multiple of `proj_downsample` (4).
+    fn encode_blocks_and_project(
+        &self,
+        mut x: Tensor<B, 2>,
+        pos_start: usize,
+        enc_kv: &mut [KvLayer<B>],
+    ) -> Tensor<B, 2> {
+        let [t, d_model] = x.dims();
+        let n_heads = self.hp.enc_n_heads;
+        let hd = self.hp.enc_head_dim;
+        let q_dim = n_heads * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        for (il, b) in self.w.enc_blocks.iter().enumerate() {
+            let y = rms_norm_2d(x.clone(), &b.norm_attn_w, self.hp.enc_rms_norm_eps);
+            let q = (y.clone().matmul(b.attn_q_w_t.clone()) + b.attn_q_b.clone().reshape([1, q_dim]))
+                .reshape([t, n_heads, hd]);
+            let k = y.clone().matmul(b.attn_k_w_t.clone()).reshape([t, n_heads, hd]);
+            let v = (y.matmul(b.attn_v_w_t.clone()) + b.attn_v_b.clone().reshape([1, q_dim]))
+                .reshape([t, n_heads, hd]);
+
+            let q = apply_rope_neox(q, pos_start, self.hp.enc_rope_theta, &self.device)
+                .swap_dims(0, 1);
+            let k = apply_rope_neox(k, pos_start, self.hp.enc_rope_theta, &self.device)
+                .swap_dims(0, 1);
+            let v = v.swap_dims(0, 1);
+
+            let (k_all, v_all, k_abs_start) =
+                enc_kv[il].append_and_trim(k, v, self.hp.enc_sliding_window);
+            let [_, t_kv, _] = k_all.dims();
+
+            let mask = sw_causal_mask(t, t_kv, pos_start, k_abs_start, self.hp.enc_sliding_window, &self.device);
+            let scores = q.matmul(k_all.swap_dims(1, 2)) * scale + mask;
+            let probs = softmax(scores, 2);
+            let o = probs
+                .matmul(v_all)
+                .swap_dims(0, 1)
+                .reshape([t, q_dim])
+                .matmul(b.attn_out_w_t.clone())
+                + b.attn_out_b.clone().reshape([1, d_model]);
+            x = x + o;
+
+            let y = rms_norm_2d(x.clone(), &b.norm_ffn_w, self.hp.enc_rms_norm_eps);
+            let gate = silu(y.clone().matmul(b.ffn_gate_w_t.clone()));
+            let up = y.matmul(b.ffn_up_w_t.clone());
+            let ffn = (gate * up).matmul(b.ffn_down_w_t.clone())
+                + b.ffn_down_b.clone().reshape([1, d_model]);
+            x = x + ffn;
+        }
+
+        let x = rms_norm_2d(x, &self.w.enc_final_norm_w, self.hp.enc_rms_norm_eps);
+        let n_audio = t / self.hp.proj_downsample;
+        let grouped = x.reshape([n_audio, self.hp.proj_in]);
+        let p = gelu(grouped.matmul(self.w.proj_linear_1_w_t.clone()));
+        p.matmul(self.w.proj_linear_2_w_t.clone())
+    }
+
+    fn embed_tokens(&self, ids: &[i32]) -> Tensor<B, 2> {
+        let idx: Tensor<B, 1, Int> = Tensor::from_data(
+            TensorData::new(ids.iter().map(|&v| v as i64).collect::<Vec<_>>(), [ids.len()]),
+            &self.device,
+        );
+        self.w.token_embd.clone().select(0, idx)
+    }
+
+    fn decode_forward(
+        &self,
+        mut x: Tensor<B, 2>,
+        pos_start: usize,
+        ada_scales: &[Tensor<B, 1>],
+        dec_kv: &mut [KvLayer<B>],
+    ) -> Tensor<B, 1> {
+        let [t, _] = x.dims();
+        let n_heads = self.hp.dec_n_heads;
+        let n_kv = self.hp.dec_n_kv_heads;
+        let hd = self.hp.dec_head_dim;
+        let n_rep = n_heads / n_kv;
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        for (il, b) in self.w.dec_blocks.iter().enumerate() {
+            let y = rms_norm_2d(x.clone(), &b.norm_attn_w, self.hp.dec_rms_norm_eps);
+            let q = y.clone().matmul(b.attn_q_w_t.clone()).reshape([t, n_heads, hd]);
+            let k = y.clone().matmul(b.attn_k_w_t.clone()).reshape([t, n_kv, hd]);
+            let v = y.matmul(b.attn_v_w_t.clone()).reshape([t, n_kv, hd]);
+
+            let q = apply_rope_neox(q, pos_start, self.hp.dec_rope_theta, &self.device)
+                .swap_dims(0, 1);
+            let k = apply_rope_neox(k, pos_start, self.hp.dec_rope_theta, &self.device)
+                .swap_dims(0, 1);
+            let v = v.swap_dims(0, 1);
+
+            let (k_all, v_all, k_abs_start) =
+                dec_kv[il].append_and_trim(k, v, self.hp.dec_sliding_window);
+            let [_, t_kv, _] = k_all.dims();
+
+            let k_rep = repeat_kv(k_all, n_rep);
+            let v_rep = repeat_kv(v_all, n_rep);
+
+            let mut scores = q.matmul(k_rep.swap_dims(1, 2)) * scale;
+            if t > 1 || (pos_start + t > k_abs_start + self.hp.dec_sliding_window) {
+                scores = scores
+                    + sw_causal_mask(t, t_kv, pos_start, k_abs_start, self.hp.dec_sliding_window, &self.device);
+            }
+            let probs = softmax(scores, 2);
+            let o = probs
+                .matmul(v_rep)
+                .swap_dims(0, 1)
+                .reshape([t, n_heads * hd])
+                .matmul(b.attn_o_w_t.clone());
+            x = x + o;
+
+            let y = rms_norm_2d(x.clone(), &b.norm_ffn_w, self.hp.dec_rms_norm_eps)
+                * ada_scales[il].clone().reshape([1, self.hp.dec_hidden]);
+            let gate = silu(y.clone().matmul(b.ffn_gate_w_t.clone()));
+            let up = y.matmul(b.ffn_up_w_t.clone());
+            let ffn = (gate * up).matmul(b.ffn_down_w_t.clone());
+            x = x + ffn;
+        }
+
+        let last = if t > 1 {
+            x.slice([t - 1..t, 0..self.hp.dec_hidden])
+        } else {
+            x
+        };
+        let normed = rms_norm_2d(last, &self.w.dec_norm_w, self.hp.dec_rms_norm_eps);
+        // TIED lm_head: reuse token_embd^T.
+        normed
+            .matmul(self.w.token_embd.clone().transpose())
+            .reshape([self.hp.dec_vocab_size])
+    }
+
+    fn get_stream_audio_slice(&self, start: usize, len: usize) -> Tensor<B, 2> {
+        let all = Tensor::cat(self.stream.audio_embeds.clone(), 0);
+        all.slice([start..start + len, 0..self.hp.dec_hidden])
+    }
+
+    fn stream_process(&mut self, is_final: bool) -> Result<bool, SessionError> {
+        if self.stream.pcm.is_empty() && !is_final {
+            return Ok(false);
+        }
+        let num_delay = self.stream.num_delay;
+        if self.stream.ada_scales.is_none() {
+            self.stream.ada_scales = Some(self.compute_ada_scales(num_delay));
+        }
+        let raw_per_tok = self.hp.audio_length_per_tok * self.hp.fe_hop_length;
+        let left = K_N_LEFT_PAD_TOKENS * raw_per_tok;
+        let n_aud = self.stream.pcm.len();
+        let total_abs = if is_final {
+            let raw_pad = ((n_aud + raw_per_tok - 1) / raw_per_tok) * raw_per_tok;
+            let right = (num_delay + 1 + K_OFFLINE_RIGHT_BUFFER_TOKENS) * raw_per_tok;
+            left + raw_pad + right
+        } else {
+            left + n_aud
+        };
+        let mut padded = vec![0.0f32; total_abs];
+        padded[left..left + n_aud].copy_from_slice(&self.stream.pcm);
+
+        let mel_res = self.mel.compute(&padded, None);
+        let n_mels = mel_res.n_mels;
+        let mel_n = mel_res.n_frames;
+        let n_mel_ready = if is_final {
+            mel_n
+        } else {
+            let fr = (total_abs as isize - self.hp.fe_win_length as isize) / self.hp.fe_hop_length as isize;
+            (fr.max(0) as usize + 1).min(mel_n)
+        };
+        let step_mel = 2 * self.hp.proj_downsample;
+        let new_mel = ((n_mel_ready.saturating_sub(self.stream.n_mel_committed)) / step_mel) * step_mel;
+
+        if new_mel > 0 {
+            // Re-run causal conv stem over [0..committed+new_mel] and slice the new embedder frames.
+            let total_mel = self.stream.n_mel_committed + new_mel;
+            let mut mel_slice = vec![0.0f32; n_mels * total_mel];
+            for m in 0..n_mels {
+                mel_slice[m * total_mel..(m + 1) * total_mel]
+                    .copy_from_slice(&mel_res.mel[m * mel_n..m * mel_n + total_mel]);
+            }
+            let mel_t: Tensor<B, 3> =
+                Tensor::from_data(TensorData::new(mel_slice, [1, n_mels, total_mel]), &self.device);
+            let emb_all = self.run_conv_stem(mel_t);
+            let [t_emb_all, d_model] = emb_all.dims();
+            let n_new_emb = new_mel / 2;
+            let start_emb = t_emb_all - n_new_emb;
+            let emb_new = emb_all.slice([start_emb..t_emb_all, 0..d_model]);
+            let pos_start = self.stream.n_enc_committed;
+            let mut enc_kv = std::mem::take(&mut self.stream.enc_kv);
+            let proj_new = self.encode_blocks_and_project(emb_new, pos_start, &mut enc_kv);
+            self.stream.enc_kv = enc_kv;
+            let [n_aud_new, _] = proj_new.dims();
+            self.stream.audio_embeds.push(proj_new);
+            self.stream.n_audio_ready += n_aud_new;
+            self.stream.n_mel_committed = total_mel;
+            self.stream.n_enc_committed += n_new_emb;
+        }
+
+        let t_prompt = 1 + K_N_LEFT_PAD_TOKENS + num_delay;
+        let prev_gen_len = self.stream.generated.len();
+        let ada_scales = self.stream.ada_scales.clone().unwrap();
+
+        if !self.stream.prompt_done && self.stream.n_audio_ready >= t_prompt {
+            let mut prompt_ids = Vec::with_capacity(t_prompt);
+            prompt_ids.push(self.tok.bos_id);
+            prompt_ids.extend(std::iter::repeat_n(self.hp.streaming_pad_token_id, t_prompt - 1));
+            let audio_slice = self.get_stream_audio_slice(0, t_prompt);
+            let prefill_x = self.embed_tokens(&prompt_ids) + audio_slice;
+            let mut dec_kv = std::mem::take(&mut self.stream.dec_kv);
+            let logits = self.decode_forward(prefill_x, 0, &ada_scales, &mut dec_kv);
+            self.stream.dec_kv = dec_kv;
+            let tok_id = argmax_1d(logits);
+            self.stream.prompt_done = true;
+            self.stream.dec_pos = t_prompt;
+            self.stream.next_tok = tok_id;
+            if tok_id == self.tok.eos_id {
+                self.stream.eos_hit = true;
+            } else {
+                self.stream.generated.push(tok_id);
+            }
+        }
+
+        while self.stream.prompt_done
+            && !self.stream.eos_hit
+            && self.stream.dec_pos < self.stream.n_audio_ready
+            && self.stream.dec_pos < self.hp.dec_max_position
+        {
+            let pos = self.stream.dec_pos;
+            let audio_pos = self.get_stream_audio_slice(pos, 1);
+            let step_x = self.embed_tokens(&[self.stream.next_tok]) + audio_pos;
+            let mut dec_kv = std::mem::take(&mut self.stream.dec_kv);
+            let logits = self.decode_forward(step_x, pos, &ada_scales, &mut dec_kv);
+            self.stream.dec_kv = dec_kv;
+            let tok_id = argmax_1d(logits);
+            self.stream.dec_pos += 1;
+            self.stream.next_tok = tok_id;
+            if tok_id == self.tok.eos_id {
+                self.stream.eos_hit = true;
+            } else {
+                self.stream.generated.push(tok_id);
+            }
+        }
+
+        Ok(self.stream.generated.len() > prev_gen_len)
+    }
+}
+
+impl<B: Backend> Session for VoxtralRealtime<B> {
+    fn arch(&self) -> &'static str {
+        "voxtral_realtime"
+    }
+
+    fn supports(&self, feature: Feature) -> bool {
+        matches!(feature, Feature::Streaming)
+    }
+
+    fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
+        if audio.is_empty() {
+            return Ok(Transcript::new(String::new()));
+        }
+
+        let num_delay = K_OFFLINE_NUM_DELAY_TOKENS;
+        let raw_per_tok = self.hp.audio_length_per_tok * self.hp.fe_hop_length;
+        let left = K_N_LEFT_PAD_TOKENS * raw_per_tok;
+        let right = (num_delay + 1 + K_OFFLINE_RIGHT_BUFFER_TOKENS) * raw_per_tok;
+        let raw_pad = ((audio.len() + raw_per_tok - 1) / raw_per_tok) * raw_per_tok;
+        let mut padded = vec![0.0f32; left + raw_pad + right];
+        padded[left..left + audio.len()].copy_from_slice(audio);
+
+        let mel_res = self.mel.compute(&padded, None);
+        let n_mels = mel_res.n_mels;
+        let n_frames = mel_res.n_frames;
+        let step_mel = 2 * self.hp.proj_downsample;
+        let usable_frames = (n_frames / step_mel) * step_mel;
+        if n_mels != self.hp.enc_num_mel_bins || usable_frames == 0 {
+            return Err(SessionError::Other("voxtral_realtime: invalid mel output".into()));
+        }
+        let mut mel_slice = vec![0.0f32; n_mels * usable_frames];
+        for m in 0..n_mels {
+            mel_slice[m * usable_frames..(m + 1) * usable_frames]
+                .copy_from_slice(&mel_res.mel[m * n_frames..m * n_frames + usable_frames]);
+        }
+        let mel_t: Tensor<B, 3> =
+            Tensor::from_data(TensorData::new(mel_slice, [1, n_mels, usable_frames]), &self.device);
+
+        let emb = self.run_conv_stem(mel_t);
+        let mut enc_kv: Vec<KvLayer<B>> = (0..self.hp.enc_n_layers).map(|_| KvLayer::new()).collect();
+        let audio_embeds = self.encode_blocks_and_project(emb, 0, &mut enc_kv);
+        let [n_audio, _] = audio_embeds.dims();
+
+        let ada_scales = self.compute_ada_scales(num_delay);
+        let t_prompt = 1 + K_N_LEFT_PAD_TOKENS + num_delay;
+        if n_audio < t_prompt {
+            return Ok(Transcript::new(String::new()));
+        }
+
+        let mut prompt_ids = Vec::with_capacity(t_prompt);
+        prompt_ids.push(self.tok.bos_id);
+        prompt_ids.extend(std::iter::repeat_n(self.hp.streaming_pad_token_id, t_prompt - 1));
+
+        let max_steps = params
+            .max_tokens
+            .unwrap_or(n_audio - t_prompt)
+            .min(n_audio - t_prompt)
+            .min(self.hp.dec_max_position.saturating_sub(t_prompt));
+
+        let t0 = Instant::now();
+        let prefill_x =
+            self.embed_tokens(&prompt_ids) + audio_embeds.clone().slice([0..t_prompt, 0..self.hp.dec_hidden]);
+        let mut dec_kv: Vec<KvLayer<B>> =
+            (0..self.hp.dec_n_layers).map(|_| KvLayer::new()).collect();
+
+        let logits = self.decode_forward(prefill_x, 0, &ada_scales, &mut dec_kv);
+        let mut next_tok = argmax_1d(logits);
+        let mut generated = Vec::new();
+        let eos_id = self.tok.eos_id;
+        if next_tok != eos_id {
+            generated.push(next_tok);
+        }
+
+        let mut cur_pos = t_prompt;
+        while next_tok != eos_id && generated.len() < max_steps && cur_pos < n_audio {
+            let step_x = self.embed_tokens(&[next_tok])
+                + audio_embeds.clone().slice([cur_pos..cur_pos + 1, 0..self.hp.dec_hidden]);
+            let logits = self.decode_forward(step_x, cur_pos, &ada_scales, &mut dec_kv);
+            next_tok = argmax_1d(logits);
+            if next_tok != eos_id {
+                generated.push(next_tok);
+            }
+            cur_pos += 1;
+        }
+        let n_generated = generated.len();
+        let decode_secs = t0.elapsed().as_secs_f64();
+        let text = self.tok.decode(&generated).trim().to_string();
+        let duration = audio.len() as f64 / self.hp.fe_sample_rate as f64;
+        let mut tr = Transcript::new(text.clone());
+        tr.decode_secs = decode_secs;
+        if decode_secs > 0.0 {
+            tr.tokens_per_second = n_generated as f64 / decode_secs;
+        }
+        if !text.is_empty() {
+            tr.segments.push(Segment {
+                start: 0.0,
+                end: duration,
+                text,
+                words: Vec::new(),
+                speaker: None,
+            });
+        }
+        Ok(tr)
+    }
+}
+
+impl<B: Backend> StreamSession for VoxtralRealtime<B> {
+    fn feed(&mut self, audio: &[f32]) -> Result<Option<String>, SessionError> {
+        self.stream.pcm.extend_from_slice(audio);
+        let changed = self.stream_process(false)?;
+        if changed {
+            Ok(Some(self.tok.decode(&self.stream.generated).trim().to_string()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn flush(&mut self) -> Result<Transcript, SessionError> {
+        let _ = self.stream_process(true)?;
+        let text = self.tok.decode(&self.stream.generated).trim().to_string();
+        let duration = self.stream.pcm.len() as f64 / self.hp.fe_sample_rate as f64;
+        self.stream = StreamState::new(
+            self.hp.enc_n_layers,
+            self.hp.dec_n_layers,
+            self.hp.default_num_delay_tokens,
+        );
+        let mut tr = Transcript::new(text.clone());
+        if !text.is_empty() {
+            tr.segments.push(Segment {
+                start: 0.0,
+                end: duration,
+                text,
+                words: Vec::new(),
+                speaker: None,
+            });
+        }
+        Ok(tr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use transcribe_core::backend::Cpu;
+
+    #[test]
+    fn sw_causal_mask_enforces_window_and_causality() {
+        let device = <Cpu as Backend>::Device::default();
+        let mask = sw_causal_mask::<Cpu>(3, 4, 2, 0, 2, &device);
+        let vals: Vec<f32> = mask.into_data().to_vec().unwrap();
+        // q=0 (abs 2): allowed k in {1, 2}
+        assert!(vals[0] < -1e8);
+        assert_eq!(vals[1], 0.0);
+        assert_eq!(vals[2], 0.0);
+        assert!(vals[3] < -1e8);
+        // q=1 (abs 3): allowed k in {2, 3}
+        assert!(vals[4] < -1e8);
+        assert!(vals[5] < -1e8);
+        assert_eq!(vals[6], 0.0);
+        assert_eq!(vals[7], 0.0);
+    }
+
+    #[test]
+    fn kv_layer_trims_to_sliding_window() {
+        let device = <Cpu as Backend>::Device::default();
+        let mut kv: KvLayer<Cpu> = KvLayer::new();
+        let k1: Tensor<Cpu, 3> = Tensor::zeros([2, 3, 4], &device);
+        let v1: Tensor<Cpu, 3> = Tensor::zeros([2, 3, 4], &device);
+        let (k, _, start) = kv.append_and_trim(k1, v1, 4);
+        assert_eq!(k.dims(), [2, 3, 4]);
+        assert_eq!(start, 0);
+
+        let k2: Tensor<Cpu, 3> = Tensor::zeros([2, 3, 4], &device);
+        let v2: Tensor<Cpu, 3> = Tensor::zeros([2, 3, 4], &device);
+        let (k, _, start) = kv.append_and_trim(k2, v2, 4);
+        assert_eq!(k.dims(), [2, 4, 4]);
+        assert_eq!(start, 2);
+    }
+}

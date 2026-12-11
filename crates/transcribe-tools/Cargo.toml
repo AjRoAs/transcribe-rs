@@ -1,0 +1,20 @@
+[package]
+name = "transcribe-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "transcribe tools: quantize + bench."
+
+[[bin]]
+name = "transcribe-quantize"
+path = "src/quantize.rs"
+
+[[bin]]
+name = "transcribe-bench"
+path = "src/bench.rs"
+
+[dependencies]
+transcribe-core = { path = "../transcribe-core" }
+transcribe-models = { path = "../transcribe-models" }
+clap = { workspace = true }
+half = { workspace = true }
