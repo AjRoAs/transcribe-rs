@@ -8,7 +8,8 @@
 
 use std::time::Instant;
 
-use burn::tensor::activation::{sigmoid, silu, softmax};
+use burn::tensor::activation::sigmoid;
+use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;

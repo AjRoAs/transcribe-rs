@@ -5,7 +5,8 @@
 //! adaptor (linear1 -> ReLU -> linear2 -> MHA + bottleneck FFN blocks)
 //! -> Qwen3-0.6B causal LM decoder.
 
-use burn::tensor::activation::{relu, softmax};
+use burn::tensor::activation::relu;
+use crate::fast_ops::softmax;
 use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{KaldiFbankFrontend, KaldiFbankParams};

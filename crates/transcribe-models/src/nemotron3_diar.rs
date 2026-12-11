@@ -7,7 +7,8 @@
 //! reshape [8*T_cat, 192] -> ReLU -> fc1 -> ReLU -> spk_head -> sigmoid
 //! -> [8*T_cat, 8] (10 ms speaker activity).
 
-use burn::tensor::activation::{gelu, relu, sigmoid, softmax};
+use burn::tensor::activation::{relu, sigmoid};
+use crate::fast_ops::{gelu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;

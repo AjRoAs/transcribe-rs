@@ -14,7 +14,8 @@
 
 use std::time::Instant;
 
-use burn::tensor::activation::{gelu, sigmoid, softmax};
+use burn::tensor::activation::sigmoid;
+use crate::fast_ops::{gelu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;

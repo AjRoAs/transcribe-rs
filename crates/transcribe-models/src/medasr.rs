@@ -6,7 +6,8 @@
 //! bias=false LayerNorms/linears, load-time fused BatchNorm in the conv module,
 //! scaled macaron FF [1.5, 0.5] and conv [2.0, 1.0] residuals, and a k=1 CTC head.
 
-use burn::tensor::activation::{relu, sigmoid, silu, softmax};
+use burn::tensor::activation::{relu, sigmoid};
+use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;

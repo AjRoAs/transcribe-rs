@@ -10,6 +10,7 @@ pub mod cohere;
 pub mod cohere_v2;
 pub mod ecapa_tdnn;
 pub(crate) mod fast_linear;
+pub(crate) mod fast_ops;
 pub mod funasr_nano;
 pub mod gigaam;
 pub mod granite;
@@ -49,6 +50,23 @@ pub(crate) fn conv1d<B: Backend>(
     bias: Option<Tensor<B, 1>>,
     options: ConvOptions<1>,
 ) -> Tensor<B, 3> {
+    let [_, _, t] = x.dims();
+    let [o, c, k] = weight.dims();
+    let t_out = (t + 2 * options.padding[0]).saturating_sub(options.dilation[0] * (k - 1) + 1)
+        / options.stride[0]
+        + 1;
+    if fast_ops::conv_fast_path::<B>(
+        x.dims()[0] * t_out,
+        [o, c, 1, k],
+        [1, options.dilation[0]],
+        options.groups,
+    ) {
+        // CPU: a 1-D convolution is a 2-D one over a single row.
+        let opt2 = ConvOptions::new([1, options.stride[0]], [0, options.padding[0]], [1, 1], 1);
+        let y = fast_ops::conv2d_cpu(x.unsqueeze_dim::<4>(2), weight.unsqueeze_dim::<4>(2), bias, &opt2);
+        let [n, o, _, t_out] = y.dims();
+        return y.reshape([n, o, t_out]);
+    }
     let y = burn::tensor::module::conv1d(x, weight, bias, options);
     let dims = y.dims();
     y.reshape(dims)
@@ -62,6 +80,17 @@ pub(crate) fn conv2d<B: Backend>(
     bias: Option<Tensor<B, 1>>,
     options: ConvOptions<2>,
 ) -> Tensor<B, 4> {
+    let [n, _, h, w] = x.dims();
+    let wd = weight.dims();
+    let oh = (h + 2 * options.padding[0]).saturating_sub(options.dilation[0] * (wd[2] - 1) + 1)
+        / options.stride[0]
+        + 1;
+    let ow = (w + 2 * options.padding[1]).saturating_sub(options.dilation[1] * (wd[3] - 1) + 1)
+        / options.stride[1]
+        + 1;
+    if fast_ops::conv_fast_path::<B>(n * oh * ow, wd, options.dilation, options.groups) {
+        return fast_ops::conv2d_cpu(x, weight, bias, &options);
+    }
     let y = burn::tensor::module::conv2d(x, weight, bias, options);
     let dims = y.dims();
     y.reshape(dims)

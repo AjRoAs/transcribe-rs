@@ -10,3 +10,4 @@ transcribe-core = { path = "../transcribe-core" }
 burn = { workspace = true }
 half = { workspace = true }
 rayon = { workspace = true }
+libm = { workspace = true }

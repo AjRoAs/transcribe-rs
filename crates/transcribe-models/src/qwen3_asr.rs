@@ -5,7 +5,7 @@
 //! tied lm_head). The Qwen3 decoder primitives are `pub(crate)` for reuse by
 //! `funasr_nano`.
 
-use burn::tensor::activation::{gelu, silu, softmax};
+use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv2d;
 use burn::tensor::ops::ConvOptions;

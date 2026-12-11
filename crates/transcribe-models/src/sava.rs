@@ -12,7 +12,7 @@
 //! - Turn head: `[rms(trunk) | embed(sigmoid(prev_on_time_logit))]` -> down-proj,
 //!   sliding-window attention, SwiGLU FFN, RMSNorm, multi-horizon readout.
 
-use burn::tensor::activation::silu;
+use crate::fast_ops::silu;
 use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
 use transcribe_core::gguf::GgufFile;

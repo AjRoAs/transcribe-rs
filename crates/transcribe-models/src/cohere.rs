@@ -2,7 +2,8 @@
 //!
 //! Port of transcribe.cpp's `src/arch/cohere/`.
 
-use burn::tensor::activation::{relu, sigmoid, silu, softmax};
+use burn::tensor::activation::{relu, sigmoid};
+use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::{conv1d, conv2d};
 use burn::tensor::ops::ConvOptions;

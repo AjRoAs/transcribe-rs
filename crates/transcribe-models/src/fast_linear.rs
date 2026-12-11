@@ -6,10 +6,11 @@
 //! Rayon-parallelized GEMV/GEMM using hardware F16C + AVX2 + FMA intrinsics
 //! (`_mm256_cvtph_ps` + `_mm256_fmadd_ps`) on x86_64 with a portable fallback.
 
-use std::any::TypeId;
+use std::any::{Any, TypeId};
 
 use burn::tensor::backend::Backend;
-use burn::tensor::{Tensor, TensorData};
+use burn::backend::ndarray::NdArrayTensorFloat;
+use burn::tensor::{Tensor, TensorData, TensorPrimitive};
 use half::f16;
 use rayon::prelude::*;
 use transcribe_core::backend::Cpu;
@@ -19,6 +20,29 @@ use transcribe_core::session::SessionError;
 #[inline]
 pub(crate) fn is_cpu_backend<B: Backend>() -> bool {
     TypeId::of::<B>() == TypeId::of::<Cpu>()
+}
+
+/// Run `f` over the row-major `f32` contents of a CPU-backend tensor without
+/// going through `TensorData` (whose shared-array path iterates element by
+/// element). Zero-copy for standard-layout arrays; strided views are compacted
+/// once by ndarray.
+///
+/// Panics if `B` is not the CPU backend: guard with [`is_cpu_backend`].
+pub(crate) fn with_host_slice<const D: usize, B: Backend, R>(
+    x: &Tensor<B, D>,
+    f: impl FnOnce(&[f32]) -> R,
+) -> R {
+    let any: &dyn Any = x;
+    let t = any
+        .downcast_ref::<Tensor<Cpu, D>>()
+        .expect("with_host_slice: CPU backend tensor");
+    match t.clone().into_primitive() {
+        TensorPrimitive::Float(NdArrayTensorFloat::F32(nd)) => {
+            let arr = nd.array.as_standard_layout();
+            f(arr.as_slice().expect("standard layout is contiguous"))
+        }
+        _ => panic!("with_host_slice: expected an f32 tensor"),
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -260,40 +284,199 @@ pub(crate) fn matmul_f32_f16_cpu(
             }
         }
     } else {
-        // Parallelize across 4-row blocks of x so each f16 weight row is converted once per 4 rows.
-        out.par_chunks_mut(4 * n)
-            .enumerate()
-            .for_each(|(bi, out_blk)| {
-                let m0 = bi * 4;
-                let rows = out_blk.len() / n;
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2 && rows == 4 {
-                    let x0 = &x[m0 * k..(m0 + 1) * k];
-                    let x1 = &x[(m0 + 1) * k..(m0 + 2) * k];
-                    let x2 = &x[(m0 + 2) * k..(m0 + 3) * k];
-                    let x3 = &x[(m0 + 3) * k..(m0 + 4) * k];
-                    for r in 0..n {
-                        let w_row = &w_f16[r * k..(r + 1) * k];
-                        let b = bias.map_or(0.0, |bv| bv[r]);
-                        let s = unsafe { dot4_f32_f16_avx2(x0, x1, x2, x3, w_row) };
-                        out_blk[r] = b + s[0];
-                        out_blk[n + r] = b + s[1];
-                        out_blk[2 * n + r] = b + s[2];
-                        out_blk[3 * n + r] = b + s[3];
-                    }
-                    return;
-                }
-                for dm in 0..rows {
-                    let x_row = &x[(m0 + dm) * k..(m0 + dm + 1) * k];
-                    let dst_row = &mut out_blk[dm * n..(dm + 1) * n];
-                    for (r, dst) in dst_row.iter_mut().enumerate() {
-                        let w_row = &w_f16[r * k..(r + 1) * k];
-                        let b = bias.map_or(0.0, |bv| bv[r]);
-                        *dst = b + dot_f32_f16(x_row, w_row, use_avx2);
-                    }
-                }
-            });
+        return gemm_cpu(x, m, k, WRef::F16(w_f16), n, bias);
     }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Cache-blocked multi-row GEMM (encoders, prefill, im2col convolutions)
+// ---------------------------------------------------------------------------
+
+/// Row-major `[n, k]` weight matrix in either storage precision.
+pub(crate) enum WRef<'a> {
+    F32(&'a [f32]),
+    F16(&'a [f16]),
+}
+
+impl<'a> WRef<'a> {
+    /// Weight row `r` as `f32`; `F16` rows are widened into `scratch`.
+    #[inline]
+    fn row<'b>(&self, r: usize, k: usize, scratch: &'b mut [f32]) -> &'b [f32]
+    where
+        'a: 'b,
+    {
+        match self {
+            WRef::F32(w) => &w[r * k..(r + 1) * k],
+            WRef::F16(w) => {
+                use half::slice::HalfFloatSliceExt;
+                w[r * k..(r + 1) * k].convert_to_f32_slice(&mut scratch[..k]);
+                &scratch[..k]
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Eight dot products sharing one weight row: `x` holds 8 rows of length
+/// `w.len()` spaced `stride` apart. One weight load feeds 8 independent FMA chains.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot8_f32_avx2(x: *const f32, stride: usize, w: &[f32]) -> [f32; 8] {
+    use std::arch::x86_64::*;
+    let n = w.len();
+    let wp = w.as_ptr();
+    let mut acc = [_mm256_setzero_ps(); 8];
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let wv = _mm256_loadu_ps(wp.add(i));
+        for (j, a) in acc.iter_mut().enumerate() {
+            *a = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(j * stride + i)), wv, *a);
+        }
+        i += 8;
+    }
+    let mut out = [0.0f32; 8];
+    for (j, a) in acc.iter().enumerate() {
+        let hi = _mm256_extractf128_ps(*a, 1);
+        let lo = _mm256_castps256_ps128(*a);
+        let s = _mm_add_ps(lo, hi);
+        let sh = _mm_movehdup_ps(s);
+        let s2 = _mm_add_ps(s, sh);
+        let sh2 = _mm_movehl_ps(sh, s2);
+        out[j] = _mm_cvtss_f32(_mm_add_ss(s2, sh2));
+    }
+    while i < n {
+        let wv = *wp.add(i);
+        for (j, o) in out.iter_mut().enumerate() {
+            *o += *x.add(j * stride + i) * wv;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_f32_avx2(x: &[f32], w: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = w.len();
+    let (xp, wp) = (x.as_ptr(), w.as_ptr());
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(xp.add(i)), _mm256_loadu_ps(wp.add(i)), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(xp.add(i + 8)), _mm256_loadu_ps(wp.add(i + 8)), a1);
+        i += 16;
+    }
+    let a = _mm256_add_ps(a0, a1);
+    let hi = _mm256_extractf128_ps(a, 1);
+    let lo = _mm256_castps256_ps128(a);
+    let s = _mm_add_ps(lo, hi);
+    let sh = _mm_movehdup_ps(s);
+    let s2 = _mm_add_ps(s, sh);
+    let sh2 = _mm_movehl_ps(sh, s2);
+    let mut total = _mm_cvtss_f32(_mm_add_ss(s2, sh2));
+    while i < n {
+        total += *xp.add(i) * *wp.add(i);
+        i += 1;
+    }
+    total
+}
+
+#[inline]
+fn dot_f32_f32(x: &[f32], w: &[f32], use_avx2: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        return unsafe { dot_f32_f32_avx2(x, w) };
+    }
+    let _ = use_avx2;
+    x.iter().zip(w.iter()).map(|(a, b)| a * b).sum()
+}
+
+/// Serial `out_blk[rows, n] = x_blk[rows, k] @ W^T + bias` for one row block
+/// small enough to stay in cache while every weight row streams past once.
+pub(crate) fn gemm_block_serial(
+    x_blk: &[f32],
+    rows: usize,
+    k: usize,
+    w: &WRef<'_>,
+    n: usize,
+    bias: Option<&[f32]>,
+    out_blk: &mut [f32],
+    scratch: &mut [f32],
+    use_avx2: bool,
+) {
+    for r in 0..n {
+        let w_row = w.row(r, k, scratch);
+        let b = bias.map_or(0.0, |bv| bv[r]);
+        let mut mi = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            while mi + 8 <= rows {
+                let s = unsafe { dot8_f32_avx2(x_blk.as_ptr().add(mi * k), k, w_row) };
+                for (j, v) in s.iter().enumerate() {
+                    out_blk[(mi + j) * n + r] = b + v;
+                }
+                mi += 8;
+            }
+        }
+        while mi < rows {
+            out_blk[mi * n + r] = b + dot_f32_f32(&x_blk[mi * k..(mi + 1) * k], w_row, use_avx2);
+            mi += 1;
+        }
+    }
+}
+
+/// Row-block size: a multiple of 8 giving every thread several blocks.
+pub(crate) fn gemm_block_rows(m: usize) -> usize {
+    let threads = rayon::current_num_threads().max(1);
+    ((m / (threads * 4)).clamp(8, 48) + 7) & !7
+}
+
+/// Multi-threaded `y = x @ W^T + bias` for `x: [m, k]`, `w: [n, k]` (row-major).
+pub(crate) fn gemm_cpu(
+    x: &[f32],
+    m: usize,
+    k: usize,
+    w: WRef<'_>,
+    n: usize,
+    bias: Option<&[f32]>,
+) -> Vec<f32> {
+    let use_avx2 = has_avx2_fma();
+    let mb = gemm_block_rows(m);
+    let mut out = vec![0.0f32; m * n];
+    out.par_chunks_mut(mb * n)
+        .enumerate()
+        .for_each_init(
+            || vec![0.0f32; k],
+            |scratch, (bi, out_blk)| {
+                let m0 = bi * mb;
+                let rows = out_blk.len() / n;
+                gemm_block_serial(
+                    &x[m0 * k..(m0 + rows) * k],
+                    rows,
+                    k,
+                    &w,
+                    n,
+                    bias,
+                    out_blk,
+                    scratch,
+                    use_avx2,
+                );
+            },
+        );
     out
 }
 
@@ -379,8 +562,9 @@ impl<B: Backend> FastLinear<B> {
                 let [m, k] = x.dims();
                 debug_assert_eq!(k, *in_dim);
                 let device = x.device();
-                let x_vec: Vec<f32> = x.into_data().to_vec().unwrap();
-                let y = matmul_f32_f16_cpu(&x_vec, m, k, w_f16, *out_dim, bias.as_deref());
+                let y = with_host_slice(&x, |xs| {
+                    matmul_f32_f16_cpu(xs, m, k, w_f16, *out_dim, bias.as_deref())
+                });
                 Tensor::from_data(TensorData::new(y, [m, *out_dim]), &device)
             }
             Self::Device { w_t, bias } => {

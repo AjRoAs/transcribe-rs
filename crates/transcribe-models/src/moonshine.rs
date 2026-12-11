@@ -10,7 +10,7 @@
 //!   encoder K/V, SwiGLU MLP `silu(gate) * x_proj`), final bias-less LN,
 //!   tied logits head, greedy decoding with repetition guard.
 
-use burn::tensor::activation::{gelu, silu, softmax};
+use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;

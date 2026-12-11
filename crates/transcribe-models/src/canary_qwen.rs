@@ -3,7 +3,7 @@
 //! Port of transcribe.cpp's `src/arch/canary_qwen/` (FastConformer perception encoder
 //! + Linear(1024 -> 2048) projection + Qwen3-1.7B causal LM decoder).
 
-use burn::tensor::activation::{silu, softmax};
+use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};

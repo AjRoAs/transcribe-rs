@@ -7,7 +7,8 @@
 //! downsampling, gated attention, and optional FiLM/fusion language
 //! conditioning) and both decoder heads (RNN-T LSTM+Joint and CTC).
 
-use burn::tensor::activation::{relu, sigmoid, silu, softmax};
+use burn::tensor::activation::{relu, sigmoid};
+use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::{conv1d, conv2d};
 use burn::tensor::ops::ConvOptions;

@@ -4,7 +4,8 @@
 //! with Kaldi HTK fbank + LFR + CMVN frontend, 4-token prefix embedding
 //! (language / event+emotion / ITN), sinusoidal PE, and greedy CTC decoding.
 
-use burn::tensor::activation::{relu, softmax};
+use burn::tensor::activation::relu;
+use crate::fast_ops::softmax;
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;

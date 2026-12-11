@@ -9,7 +9,7 @@
 //! Parses the emergent diarized output `[t0][S01]text[t1]...` into
 //! `Segment`s with `speaker` populated and clean dediarized `Transcript.text`.
 
-use burn::tensor::activation::{gelu, silu, softmax};
+use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;

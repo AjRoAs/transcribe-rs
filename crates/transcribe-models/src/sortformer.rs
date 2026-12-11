@@ -8,7 +8,8 @@
 //! Product path runs NeMo's synchronous AOSC speaker-cache + FIFO streaming
 //! loop (`diar_streaming_sortformer_4spk-v2.1`).
 
-use burn::tensor::activation::{relu, sigmoid, silu, softmax};
+use burn::tensor::activation::{relu, sigmoid};
+use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::{conv1d, conv2d};
 use burn::tensor::ops::ConvOptions;

@@ -12,7 +12,7 @@
 //!   SwiGLU MLP), final bias-less LN, greedy decoding with repetition guard.
 //! - Implements both `Session` (one-shot) and `StreamSession` (`feed`/`flush`).
 
-use burn::tensor::activation::{gelu, silu, softmax};
+use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;

@@ -17,6 +17,7 @@ burn = { version = "0.18", default-features = false, features = ["std", "ndarray
 memmap2 = "0.9"
 half = "2"
 rayon = "1"
+libm = "0.2"
 symphonia = { version = "0.5", features = ["wav", "mp3", "ogg", "flac", "aac", "isomp4"] }
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }

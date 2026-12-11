@@ -3239,6 +3239,7 @@ version = "0.1.0"
 dependencies = [
  "burn",
  "half",
+ "libm",
  "rayon",
  "transcribe-core",
 ]
