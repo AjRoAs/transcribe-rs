@@ -9,6 +9,7 @@ pub mod canary_qwen;
 pub mod cohere;
 pub mod cohere_v2;
 pub mod ecapa_tdnn;
+pub(crate) mod fast_linear;
 pub mod funasr_nano;
 pub mod gigaam;
 pub mod granite;

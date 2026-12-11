@@ -822,32 +822,24 @@ fn read_canary_hparams(gguf: &GgufFile, tok: &Tokenizer) -> Result<(CanaryHParam
 struct CanaryDecBlock<B: Backend> {
     norm1_w: Tensor<B, 1>,
     norm1_b: Tensor<B, 1>,
-    self_q_w_t: Tensor<B, 2>,
-    self_q_b: Tensor<B, 1>,
-    self_k_w_t: Tensor<B, 2>,
-    self_k_b: Tensor<B, 1>,
-    self_v_w_t: Tensor<B, 2>,
-    self_v_b: Tensor<B, 1>,
-    self_o_w_t: Tensor<B, 2>,
-    self_o_b: Tensor<B, 1>,
+    self_q: crate::fast_linear::FastLinear<B>,
+    self_k: crate::fast_linear::FastLinear<B>,
+    self_v: crate::fast_linear::FastLinear<B>,
+    self_o: crate::fast_linear::FastLinear<B>,
 
     norm2_w: Tensor<B, 1>,
     norm2_b: Tensor<B, 1>,
-    cross_q_w_t: Tensor<B, 2>,
-    cross_q_b: Tensor<B, 1>,
+    cross_q: crate::fast_linear::FastLinear<B>,
     cross_k_w_t: Tensor<B, 2>,
     cross_k_b: Tensor<B, 1>,
     cross_v_w_t: Tensor<B, 2>,
     cross_v_b: Tensor<B, 1>,
-    cross_o_w_t: Tensor<B, 2>,
-    cross_o_b: Tensor<B, 1>,
+    cross_o: crate::fast_linear::FastLinear<B>,
 
     norm3_w: Tensor<B, 1>,
     norm3_b: Tensor<B, 1>,
-    ffn_up_w_t: Tensor<B, 2>,
-    ffn_up_b: Tensor<B, 1>,
-    ffn_down_w_t: Tensor<B, 2>,
-    ffn_down_b: Tensor<B, 1>,
+    ffn_up: crate::fast_linear::FastLinear<B>,
+    ffn_down: crate::fast_linear::FastLinear<B>,
 }
 
 impl<B: Backend> CanaryDecBlock<B> {
@@ -862,32 +854,24 @@ impl<B: Backend> CanaryDecBlock<B> {
         Ok(Self {
             norm1_w: load_vec1d(gguf, &p("norm1.weight"), d, device)?,
             norm1_b: load_vec1d(gguf, &p("norm1.bias"), d, device)?,
-            self_q_w_t: load_linear_t(gguf, &p("self_attn.q.weight"), d, d, device)?,
-            self_q_b: load_vec1d(gguf, &p("self_attn.q.bias"), d, device)?,
-            self_k_w_t: load_linear_t(gguf, &p("self_attn.k.weight"), d, d, device)?,
-            self_k_b: load_vec1d(gguf, &p("self_attn.k.bias"), d, device)?,
-            self_v_w_t: load_linear_t(gguf, &p("self_attn.v.weight"), d, d, device)?,
-            self_v_b: load_vec1d(gguf, &p("self_attn.v.bias"), d, device)?,
-            self_o_w_t: load_linear_t(gguf, &p("self_attn.o.weight"), d, d, device)?,
-            self_o_b: load_vec1d(gguf, &p("self_attn.o.bias"), d, device)?,
+            self_q: crate::fast_linear::FastLinear::load(gguf, &p("self_attn.q.weight"), Some(&p("self_attn.q.bias")), d, d, device)?,
+            self_k: crate::fast_linear::FastLinear::load(gguf, &p("self_attn.k.weight"), Some(&p("self_attn.k.bias")), d, d, device)?,
+            self_v: crate::fast_linear::FastLinear::load(gguf, &p("self_attn.v.weight"), Some(&p("self_attn.v.bias")), d, d, device)?,
+            self_o: crate::fast_linear::FastLinear::load(gguf, &p("self_attn.o.weight"), Some(&p("self_attn.o.bias")), d, d, device)?,
 
             norm2_w: load_vec1d(gguf, &p("norm2.weight"), d, device)?,
             norm2_b: load_vec1d(gguf, &p("norm2.bias"), d, device)?,
-            cross_q_w_t: load_linear_t(gguf, &p("cross_attn.q.weight"), d, d, device)?,
-            cross_q_b: load_vec1d(gguf, &p("cross_attn.q.bias"), d, device)?,
+            cross_q: crate::fast_linear::FastLinear::load(gguf, &p("cross_attn.q.weight"), Some(&p("cross_attn.q.bias")), d, d, device)?,
             cross_k_w_t: load_linear_t(gguf, &p("cross_attn.k.weight"), d, d, device)?,
             cross_k_b: load_vec1d(gguf, &p("cross_attn.k.bias"), d, device)?,
             cross_v_w_t: load_linear_t(gguf, &p("cross_attn.v.weight"), d, d, device)?,
             cross_v_b: load_vec1d(gguf, &p("cross_attn.v.bias"), d, device)?,
-            cross_o_w_t: load_linear_t(gguf, &p("cross_attn.o.weight"), d, d, device)?,
-            cross_o_b: load_vec1d(gguf, &p("cross_attn.o.bias"), d, device)?,
+            cross_o: crate::fast_linear::FastLinear::load(gguf, &p("cross_attn.o.weight"), Some(&p("cross_attn.o.bias")), d, d, device)?,
 
             norm3_w: load_vec1d(gguf, &p("norm3.weight"), d, device)?,
             norm3_b: load_vec1d(gguf, &p("norm3.bias"), d, device)?,
-            ffn_up_w_t: load_linear_t(gguf, &p("ffn.up.weight"), d, d_ff, device)?,
-            ffn_up_b: load_vec1d(gguf, &p("ffn.up.bias"), d_ff, device)?,
-            ffn_down_w_t: load_linear_t(gguf, &p("ffn.down.weight"), d_ff, d, device)?,
-            ffn_down_b: load_vec1d(gguf, &p("ffn.down.bias"), d, device)?,
+            ffn_up: crate::fast_linear::FastLinear::load(gguf, &p("ffn.up.weight"), Some(&p("ffn.up.bias")), d, d_ff, device)?,
+            ffn_down: crate::fast_linear::FastLinear::load(gguf, &p("ffn.down.weight"), Some(&p("ffn.down.bias")), d_ff, d, device)?,
         })
     }
 }
@@ -916,8 +900,7 @@ pub struct Canary<B: Backend> {
     dec_blocks: Vec<CanaryDecBlock<B>>,
     dec_final_norm_w: Tensor<B, 1>,
     dec_final_norm_b: Tensor<B, 1>,
-    head_w_t: Tensor<B, 2>, // [d_dec, vocab]
-    head_b: Tensor<B, 1>,
+    head: crate::fast_linear::FastLinear<B>, // [d_dec, vocab]
 }
 
 impl<B: Backend> Canary<B> {
@@ -972,8 +955,14 @@ impl<B: Backend> Canary<B> {
         }
         let dec_final_norm_w = load_vec1d(gguf, "dec.norm.weight", d, device)?;
         let dec_final_norm_b = load_vec1d(gguf, "dec.norm.bias", d, device)?;
-        let head_w_t = load_linear_t(gguf, "dec.head.weight", d, vocab, device)?;
-        let head_b = load_vec1d(gguf, "dec.head.bias", vocab, device)?;
+        let head = crate::fast_linear::FastLinear::load(
+            gguf,
+            "dec.head.weight",
+            Some("dec.head.bias"),
+            d,
+            vocab,
+            device,
+        )?;
 
         Ok(Self {
             device: device.clone(),
@@ -988,8 +977,7 @@ impl<B: Backend> Canary<B> {
             dec_blocks,
             dec_final_norm_w,
             dec_final_norm_b,
-            head_w_t,
-            head_b,
+            head,
         })
     }
 
@@ -1130,13 +1118,13 @@ impl<B: Backend> Canary<B> {
         for (il, blk) in self.dec_blocks.iter().enumerate() {
             // 1. Self-attention
             let xn = layer_norm_2d(x.clone(), &blk.norm1_w, &blk.norm1_b, K_LAYER_NORM_EPS);
-            let q = linear_2d(xn.clone(), &blk.self_q_w_t, Some(&blk.self_q_b))
+            let q = blk.self_q.forward(xn.clone())
                 .reshape([n_tokens, h, hd])
                 .swap_dims(0, 1);
-            let k_new = linear_2d(xn.clone(), &blk.self_k_w_t, Some(&blk.self_k_b))
+            let k_new = blk.self_k.forward(xn.clone())
                 .reshape([n_tokens, h, hd])
                 .swap_dims(0, 1);
-            let v_new = linear_2d(xn, &blk.self_v_w_t, Some(&blk.self_v_b))
+            let v_new = blk.self_v.forward(xn)
                 .reshape([n_tokens, h, hd])
                 .swap_dims(0, 1);
 
@@ -1155,30 +1143,30 @@ impl<B: Backend> Canary<B> {
             }
             let attn = softmax(scores, 2);
             let o = attn.matmul(v_all).swap_dims(0, 1).reshape([n_tokens, d]);
-            let self_out = linear_2d(o, &blk.self_o_w_t, Some(&blk.self_o_b));
+            let self_out = blk.self_o.forward(o);
             x = x + self_out;
 
-            // 2. Cross-attention
+            // 2. Cross-attention (kc_t is pre-transposed contiguous [h, hd, t_enc])
             let xn = layer_norm_2d(x.clone(), &blk.norm2_w, &blk.norm2_b, K_LAYER_NORM_EPS);
-            let q = linear_2d(xn, &blk.cross_q_w_t, Some(&blk.cross_q_b))
+            let q = blk.cross_q.forward(xn)
                 .reshape([n_tokens, h, hd])
                 .swap_dims(0, 1);
-            let (ref kc, ref vc) = cross_kv[il];
-            let scores = q.matmul(kc.clone().swap_dims(1, 2)) * scale;
+            let (ref kc_t, ref vc) = cross_kv[il];
+            let scores = q.matmul(kc_t.clone()) * scale;
             let attn = softmax(scores, 2);
             let o = attn.matmul(vc.clone()).swap_dims(0, 1).reshape([n_tokens, d]);
-            let cross_out = linear_2d(o, &blk.cross_o_w_t, Some(&blk.cross_o_b));
+            let cross_out = blk.cross_o.forward(o);
             x = x + cross_out;
 
             // 3. FFN
             let xn = layer_norm_2d(x.clone(), &blk.norm3_w, &blk.norm3_b, K_LAYER_NORM_EPS);
-            let ff = linear_2d(xn, &blk.ffn_up_w_t, Some(&blk.ffn_up_b));
+            let ff = blk.ffn_up.forward(xn);
             let ff = if self.hp.dec_activation == "relu" {
                 relu(ff)
             } else {
                 silu(ff)
             };
-            let ff = linear_2d(ff, &blk.ffn_down_w_t, Some(&blk.ffn_down_b));
+            let ff = blk.ffn_down.forward(ff);
             x = x + ff;
         }
 
@@ -1190,7 +1178,7 @@ impl<B: Backend> Canary<B> {
             &self.dec_final_norm_b,
             K_LAYER_NORM_EPS,
         );
-        let logits = linear_2d(x_last, &self.head_w_t, Some(&self.head_b));
+        let logits = self.head.forward(x_last);
         let data = logits.to_data();
         let slice = data.as_slice::<f32>().expect("f32 logits");
         let mut best_id = 0usize;
@@ -1260,16 +1248,18 @@ impl<B: Backend> Session for Canary<B> {
                 let h = self.hp.dec_n_heads;
                 let hd = self.hp.dec_d_model / h;
 
-                // Precompute cross-attention K/V for all decoder layers.
+                // Precompute cross-attention K^T (contiguous) and V for all decoder layers.
                 let mut cross_kv = Vec::with_capacity(self.dec_blocks.len());
                 for blk in &self.dec_blocks {
-                    let kc = linear_2d(enc_out.clone(), &blk.cross_k_w_t, Some(&blk.cross_k_b))
+                    let kc_t = linear_2d(enc_out.clone(), &blk.cross_k_w_t, Some(&blk.cross_k_b))
                         .reshape([t_enc, h, hd])
-                        .swap_dims(0, 1);
+                        .permute([1, 2, 0])
+                        .reshape([h, hd, t_enc]);
                     let vc = linear_2d(enc_out.clone(), &blk.cross_v_w_t, Some(&blk.cross_v_b))
                         .reshape([t_enc, h, hd])
-                        .swap_dims(0, 1);
-                    cross_kv.push((kc, vc));
+                        .swap_dims(0, 1)
+                        .reshape([h, t_enc, hd]);
+                    cross_kv.push((kc_t, vc));
                 }
 
                 let mut self_kv: Vec<Option<(Tensor<B, 3>, Tensor<B, 3>)>> =

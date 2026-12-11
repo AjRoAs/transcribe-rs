@@ -254,18 +254,13 @@ impl WhisperHParams {
 // ---- Weights ----------------------------------------------------------------
 
 struct Linear<B: Backend> {
-    /// Stored transposed as [in_dim, out_dim] for `x.matmul(w_t)`.
-    w_t: Tensor<B, 2>,
-    b: Option<Tensor<B, 1>>,
+    inner: crate::fast_linear::FastLinear<B>,
 }
 
 impl<B: Backend> Linear<B> {
+    #[inline]
     fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let y = x.matmul(self.w_t.clone());
-        match &self.b {
-            Some(b) => y + b.clone().unsqueeze::<2>(),
-            None => y,
-        }
+        self.inner.forward(x)
     }
 }
 
@@ -321,7 +316,7 @@ struct WhisperWeights<B: Backend> {
     enc_final_norm: LayerNormW<B>,
     // Decoder top + blocks
     dec_token_embd: Tensor<B, 2>,   // [vocab_size, d_model]
-    dec_token_embd_t: Tensor<B, 2>, // [d_model, vocab_size] (tied lm_head)
+    dec_token_embd_t: crate::fast_linear::FastLinear<B>, // [d_model, vocab_size] (tied lm_head)
     dec_pos_emb: Tensor<B, 2>,      // [max_target_positions, d_model]
     dec_blocks: Vec<DecBlock<B>>,
     dec_final_norm: LayerNormW<B>,
@@ -391,13 +386,9 @@ fn load_linear<B: Backend>(
     out_dim: usize,
     device: &B::Device,
 ) -> Result<Linear<B>, SessionError> {
-    // GGUF stores [out_dim, in_dim] row-major (ggml ne=[in_dim, out_dim]).
-    let w = load_2d::<B>(gguf, w_name, out_dim, in_dim, device)?;
-    let b = match b_name {
-        Some(bn) => Some(load_1d::<B>(gguf, bn, out_dim, device)?),
-        None => None,
-    };
-    Ok(Linear { w_t: crate::transpose_contiguous(w), b })
+    Ok(Linear {
+        inner: crate::fast_linear::FastLinear::load(gguf, w_name, b_name, in_dim, out_dim, device)?,
+    })
 }
 
 fn load_ln<B: Backend>(
@@ -499,8 +490,15 @@ impl<B: Backend> WhisperWeights<B> {
             });
         }
 
-        let dec_token_embd = load_2d::<B>(gguf, "dec.token_embd.weight", vocab, d, device)?;
-        let dec_token_embd_t = crate::transpose_contiguous(dec_token_embd.clone());
+        let emb_raw = gguf.load_f32("dec.token_embd.weight")?;
+        if emb_raw.len() != vocab * d {
+            return Err(SessionError::Other(format!(
+                "whisper: tensor dec.token_embd.weight len {} != expected {vocab}x{d}",
+                emb_raw.len()
+            )));
+        }
+        let dec_token_embd_t = crate::fast_linear::FastLinear::from_row_major(&emb_raw, None, d, vocab, device);
+        let dec_token_embd = Tensor::from_data(TensorData::new(emb_raw, [vocab, d]), device);
         let dec_pos_emb = load_2d::<B>(gguf, "dec.pos_emb.weight", tgt_pos, d, device)?;
         let dec_final_norm = load_ln::<B>(gguf, "dec.final_norm.weight", "dec.final_norm.bias", d, device)?;
 
@@ -822,7 +820,7 @@ fn decode_step<B: Backend>(
 
     self_kv.n_past += n_tokens;
     let x = w.dec_final_norm.forward(x);
-    x.matmul(w.dec_token_embd_t.clone())
+    w.dec_token_embd_t.forward(x)
 }
 
 // ---- Decoding rules & metrics (exact port of model.cpp) ---------------------

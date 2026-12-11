@@ -1,0 +1,395 @@
+//! Fast backend-aware linear layer.
+//!
+//! On GPU (`Wgpu`), delegates directly to contiguous `x.matmul(w_t)` (+ bias).
+//! On CPU (`NdArray`), stores weights as row-major `[out_dim, in_dim]` `f16`
+//! (half the RAM bandwidth, bit-exact for F16 GGUF models) and executes a
+//! Rayon-parallelized GEMV/GEMM using hardware F16C + AVX2 + FMA intrinsics
+//! (`_mm256_cvtph_ps` + `_mm256_fmadd_ps`) on x86_64 with a portable fallback.
+
+use std::any::TypeId;
+
+use burn::tensor::backend::Backend;
+use burn::tensor::{Tensor, TensorData};
+use half::f16;
+use rayon::prelude::*;
+use transcribe_core::backend::Cpu;
+use transcribe_core::gguf::GgufFile;
+use transcribe_core::session::SessionError;
+
+#[inline]
+pub(crate) fn is_cpu_backend<B: Backend>() -> bool {
+    TypeId::of::<B>() == TypeId::of::<Cpu>()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_f32_f16_avx2(x: &[f32], w: &[f16]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let xp = x.as_ptr();
+    let wp = w.as_ptr() as *const u16;
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let w0 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(i) as *const __m128i));
+        let w1 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(i + 8) as *const __m128i));
+        let w2 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(i + 16) as *const __m128i));
+        let w3 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(i + 24) as *const __m128i));
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(xp.add(i)), w0, acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(xp.add(i + 8)), w1, acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(xp.add(i + 16)), w2, acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(xp.add(i + 24)), w3, acc3);
+        i += 32;
+    }
+    while i + 8 <= n {
+        let w0 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(i) as *const __m128i));
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(xp.add(i)), w0, acc0);
+        i += 8;
+    }
+    let s01 = _mm256_add_ps(acc0, acc1);
+    let s23 = _mm256_add_ps(acc2, acc3);
+    let s = _mm256_add_ps(s01, s23);
+    let hi = _mm256_extractf128_ps(s, 1);
+    let lo = _mm256_castps256_ps128(s);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, sums);
+    let mut total = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+    while i < n {
+        total += *xp.add(i) * w[i].to_f32();
+        i += 1;
+    }
+    total
+}
+
+/// 4-row dot product against one shared `f16` weight row: converts `w` once
+/// and reuses it across 4 input rows (4x less weight bandwidth during prefill).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot4_f32_f16_avx2(
+    x0: &[f32],
+    x1: &[f32],
+    x2: &[f32],
+    x3: &[f32],
+    w: &[f16],
+) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let n = w.len();
+    let wp = w.as_ptr() as *const u16;
+    let p0 = x0.as_ptr();
+    let p1 = x1.as_ptr();
+    let p2 = x2.as_ptr();
+    let p3 = x3.as_ptr();
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut b0 = _mm256_setzero_ps();
+    let mut b1 = _mm256_setzero_ps();
+    let mut b2 = _mm256_setzero_ps();
+    let mut b3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let w0 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(i) as *const __m128i));
+        let w1 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(i + 8) as *const __m128i));
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(i)), w0, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(i)), w0, a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(i)), w0, a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(i)), w0, a3);
+        b0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(i + 8)), w1, b0);
+        b1 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(i + 8)), w1, b1);
+        b2 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(i + 8)), w1, b2);
+        b3 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(i + 8)), w1, b3);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let w0 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(i) as *const __m128i));
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(i)), w0, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(i)), w0, a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(i)), w0, a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(i)), w0, a3);
+        i += 8;
+    }
+    let hsum = |v: __m256| -> f32 {
+        let hi = _mm256_extractf128_ps(v, 1);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let sh = _mm_movehdup_ps(s);
+        let s2 = _mm_add_ps(s, sh);
+        let sh2 = _mm_movehl_ps(sh, s2);
+        _mm_cvtss_f32(_mm_add_ss(s2, sh2))
+    };
+    let mut out = [
+        hsum(_mm256_add_ps(a0, b0)),
+        hsum(_mm256_add_ps(a1, b1)),
+        hsum(_mm256_add_ps(a2, b2)),
+        hsum(_mm256_add_ps(a3, b3)),
+    ];
+    while i < n {
+        let wv = w[i].to_f32();
+        out[0] += *p0.add(i) * wv;
+        out[1] += *p1.add(i) * wv;
+        out[2] += *p2.add(i) * wv;
+        out[3] += *p3.add(i) * wv;
+        i += 1;
+    }
+    out
+}
+
+#[inline(always)]
+fn dot_f32_f16_scalar(x: &[f32], w: &[f16]) -> f32 {
+    let n = x.len();
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut i = 0;
+    while i + 4 <= n {
+        s0 += x[i] * w[i].to_f32();
+        s1 += x[i + 1] * w[i + 1].to_f32();
+        s2 += x[i + 2] * w[i + 2].to_f32();
+        s3 += x[i + 3] * w[i + 3].to_f32();
+        i += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while i < n {
+        sum += x[i] * w[i].to_f32();
+        i += 1;
+    }
+    sum
+}
+
+#[inline]
+fn has_avx2_f16c() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline(always)]
+fn dot_f32_f16(x: &[f32], w: &[f16], use_avx2: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        return unsafe { dot_f32_f16_avx2(x, w) };
+    }
+    let _ = use_avx2;
+    dot_f32_f16_scalar(x, w)
+}
+
+/// Multi-threaded `y = x @ W^T + bias` where `x` is `[m, k]` row-major
+/// and `w_f16` is `[n, k]` row-major.
+pub(crate) fn matmul_f32_f16_cpu(
+    x: &[f32],
+    m: usize,
+    k: usize,
+    w_f16: &[f16],
+    n: usize,
+    bias: Option<&[f32]>,
+) -> Vec<f32> {
+    let use_avx2 = has_avx2_f16c();
+    let mut out = vec![0.0f32; m * n];
+    if m == 1 {
+        let x_row = &x[..k];
+        let chunk_rows = if n >= 4096 { 64 } else { 32 };
+        out.par_chunks_mut(chunk_rows)
+            .enumerate()
+            .for_each(|(ci, out_chunk)| {
+                let r0 = ci * chunk_rows;
+                for (dr, dst) in out_chunk.iter_mut().enumerate() {
+                    let r = r0 + dr;
+                    let w_row = &w_f16[r * k..(r + 1) * k];
+                    let b = bias.map_or(0.0, |bv| bv[r]);
+                    *dst = b + dot_f32_f16(x_row, w_row, use_avx2);
+                }
+            });
+    } else if m <= 16 {
+        let chunk_rows = 32;
+        let n_chunks = n.div_ceil(chunk_rows);
+        let partials: Vec<(usize, Vec<f32>)> = (0..n_chunks)
+            .into_par_iter()
+            .map(|ci| {
+                let r0 = ci * chunk_rows;
+                let r1 = (r0 + chunk_rows).min(n);
+                let len = r1 - r0;
+                let mut buf = vec![0.0f32; m * len];
+                for dr in 0..len {
+                    let r = r0 + dr;
+                    let w_row = &w_f16[r * k..(r + 1) * k];
+                    let b = bias.map_or(0.0, |bv| bv[r]);
+                    let mut mi = 0;
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        while mi + 4 <= m {
+                            let x0 = &x[mi * k..(mi + 1) * k];
+                            let x1 = &x[(mi + 1) * k..(mi + 2) * k];
+                            let x2 = &x[(mi + 2) * k..(mi + 3) * k];
+                            let x3 = &x[(mi + 3) * k..(mi + 4) * k];
+                            let s = unsafe { dot4_f32_f16_avx2(x0, x1, x2, x3, w_row) };
+                            buf[mi * len + dr] = b + s[0];
+                            buf[(mi + 1) * len + dr] = b + s[1];
+                            buf[(mi + 2) * len + dr] = b + s[2];
+                            buf[(mi + 3) * len + dr] = b + s[3];
+                            mi += 4;
+                        }
+                    }
+                    while mi < m {
+                        let x_row = &x[mi * k..(mi + 1) * k];
+                        buf[mi * len + dr] = b + dot_f32_f16(x_row, w_row, use_avx2);
+                        mi += 1;
+                    }
+                }
+                (r0, buf)
+            })
+            .collect();
+        for (r0, buf) in partials {
+            let r1 = (r0 + chunk_rows).min(n);
+            let len = r1 - r0;
+            for mi in 0..m {
+                out[mi * n + r0..mi * n + r1].copy_from_slice(&buf[mi * len..(mi + 1) * len]);
+            }
+        }
+    } else {
+        // Parallelize across 4-row blocks of x so each f16 weight row is converted once per 4 rows.
+        out.par_chunks_mut(4 * n)
+            .enumerate()
+            .for_each(|(bi, out_blk)| {
+                let m0 = bi * 4;
+                let rows = out_blk.len() / n;
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 && rows == 4 {
+                    let x0 = &x[m0 * k..(m0 + 1) * k];
+                    let x1 = &x[(m0 + 1) * k..(m0 + 2) * k];
+                    let x2 = &x[(m0 + 2) * k..(m0 + 3) * k];
+                    let x3 = &x[(m0 + 3) * k..(m0 + 4) * k];
+                    for r in 0..n {
+                        let w_row = &w_f16[r * k..(r + 1) * k];
+                        let b = bias.map_or(0.0, |bv| bv[r]);
+                        let s = unsafe { dot4_f32_f16_avx2(x0, x1, x2, x3, w_row) };
+                        out_blk[r] = b + s[0];
+                        out_blk[n + r] = b + s[1];
+                        out_blk[2 * n + r] = b + s[2];
+                        out_blk[3 * n + r] = b + s[3];
+                    }
+                    return;
+                }
+                for dm in 0..rows {
+                    let x_row = &x[(m0 + dm) * k..(m0 + dm + 1) * k];
+                    let dst_row = &mut out_blk[dm * n..(dm + 1) * n];
+                    for (r, dst) in dst_row.iter_mut().enumerate() {
+                        let w_row = &w_f16[r * k..(r + 1) * k];
+                        let b = bias.map_or(0.0, |bv| bv[r]);
+                        *dst = b + dot_f32_f16(x_row, w_row, use_avx2);
+                    }
+                }
+            });
+    }
+    out
+}
+
+pub(crate) enum FastLinear<B: Backend> {
+    Cpu {
+        w_f16: Vec<f16>,
+        bias: Option<Vec<f32>>,
+        in_dim: usize,
+        out_dim: usize,
+    },
+    Device {
+        w_t: Tensor<B, 2>,
+        bias: Option<Tensor<B, 1>>,
+    },
+}
+
+impl<B: Backend> FastLinear<B> {
+    /// Build from row-major `[out_dim, in_dim]` weight slice and optional bias.
+    pub(crate) fn from_row_major(
+        w: &[f32],
+        bias: Option<Vec<f32>>,
+        in_dim: usize,
+        out_dim: usize,
+        device: &B::Device,
+    ) -> Self {
+        if is_cpu_backend::<B>() {
+            let w_f16: Vec<f16> = w.par_iter().map(|&v| f16::from_f32(v)).collect();
+            Self::Cpu {
+                w_f16,
+                bias,
+                in_dim,
+                out_dim,
+            }
+        } else {
+            let w_t = crate::tensor_from_row_major_t(w, out_dim, in_dim, device);
+            let bias = bias.map(|b| Tensor::from_data(TensorData::new(b, [out_dim]), device));
+            Self::Device { w_t, bias }
+        }
+    }
+
+    /// Load a linear weight (and optional bias) directly from a GGUF file.
+    pub(crate) fn load(
+        gguf: &GgufFile,
+        w_name: &str,
+        b_name: Option<&str>,
+        in_dim: usize,
+        out_dim: usize,
+        device: &B::Device,
+    ) -> Result<Self, SessionError> {
+        let w = gguf.load_f32(w_name)?;
+        if w.len() != out_dim * in_dim {
+            return Err(SessionError::Other(format!(
+                "{w_name}: len {} expected {out_dim}*{in_dim}",
+                w.len()
+            )));
+        }
+        let bias = match b_name {
+            Some(bn) => {
+                let b = gguf.load_f32(bn)?;
+                if b.len() != out_dim {
+                    return Err(SessionError::Other(format!(
+                        "{bn}: len {} expected {out_dim}",
+                        b.len()
+                    )));
+                }
+                Some(b)
+            }
+            None => None,
+        };
+        Ok(Self::from_row_major(&w, bias, in_dim, out_dim, device))
+    }
+
+    /// Forward `x: [m, in_dim]` -> `[m, out_dim]`.
+    #[inline]
+    pub(crate) fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+        match self {
+            Self::Cpu {
+                w_f16,
+                bias,
+                in_dim,
+                out_dim,
+            } => {
+                let [m, k] = x.dims();
+                debug_assert_eq!(k, *in_dim);
+                let device = x.device();
+                let x_vec: Vec<f32> = x.into_data().to_vec().unwrap();
+                let y = matmul_f32_f16_cpu(&x_vec, m, k, w_f16, *out_dim, bias.as_deref());
+                Tensor::from_data(TensorData::new(y, [m, *out_dim]), &device)
+            }
+            Self::Device { w_t, bias } => {
+                let y = x.matmul(w_t.clone());
+                match bias {
+                    Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
+                    None => y,
+                }
+            }
+        }
+    }
+}

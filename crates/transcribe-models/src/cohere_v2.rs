@@ -1185,25 +1185,25 @@ struct EncBlockV2<B: Backend> {
 
 struct DecBlockV2<B: Backend> {
     norm_self_w: Tensor<B, 1>,
-    self_q_w_t: Tensor<B, 2>,
-    self_k_w_t: Tensor<B, 2>,
-    self_v_w_t: Tensor<B, 2>,
-    self_o_w_t: Tensor<B, 2>,
+    self_q: crate::fast_linear::FastLinear<B>,
+    self_k: crate::fast_linear::FastLinear<B>,
+    self_v: crate::fast_linear::FastLinear<B>,
+    self_o: crate::fast_linear::FastLinear<B>,
     self_q_norm: Tensor<B, 1>,
     self_k_norm: Tensor<B, 1>,
 
     norm_cross_w: Tensor<B, 1>,
-    cross_q_w_t: Tensor<B, 2>,
+    cross_q: crate::fast_linear::FastLinear<B>,
     cross_k_w_t: Tensor<B, 2>,
     cross_v_w_t: Tensor<B, 2>,
-    cross_o_w_t: Tensor<B, 2>,
+    cross_o: crate::fast_linear::FastLinear<B>,
     cross_q_norm: Tensor<B, 1>,
     cross_k_norm: Tensor<B, 1>,
 
     norm_ff_w: Tensor<B, 1>,
-    ff_gate_w_t: Tensor<B, 2>,
-    ff_up_w_t: Tensor<B, 2>,
-    ff_down_w_t: Tensor<B, 2>,
+    ff_gate: crate::fast_linear::FastLinear<B>,
+    ff_up: crate::fast_linear::FastLinear<B>,
+    ff_down: crate::fast_linear::FastLinear<B>,
 }
 
 struct BoundaryBlockV2<B: Backend> {
@@ -1220,8 +1220,8 @@ struct WeightsV2<B: Backend> {
     enc_blocks: Vec<EncBlockV2<B>>,
     enc_final_norm: Tensor<B, 1>,
     enc_dec_proj_t: Tensor<B, 2>,
-    dec_embed: Tensor<B, 2>,   // [V, D]
-    dec_embed_t: Tensor<B, 2>, // [D, V]
+    dec_embed: Tensor<B, 2>,                           // [V, D]
+    dec_embed_t: crate::fast_linear::FastLinear<B>,    // [D, V]
     dec_blocks: Vec<DecBlockV2<B>>,
     dec_final_norm: Tensor<B, 1>,
 
@@ -1345,32 +1345,32 @@ fn load_weights<B: Backend>(g: &GgufFile, hp: &HParams, dev: &B::Device) -> Resu
     let enc_dec_proj_t = load_linear_t(g, "enc_dec_proj.weight", d, dm, dev)?;
 
     let emb_v = g.load_f32("dec.embed.token.weight")?;
+    let dec_embed_t = crate::fast_linear::FastLinear::from_row_major(&emb_v, None, dm, v, dev);
     let dec_embed = Tensor::<B, 2>::from_data(TensorData::new(emb_v, [v, dm]), dev);
-    let dec_embed_t = crate::transpose_contiguous(dec_embed.clone());
 
     let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
     for i in 0..hp.dec_n_layers {
         dec_blocks.push(DecBlockV2 {
             norm_self_w: load_1d(g, &format!("dec.blocks.{i}.norm_self.weight"), dm, dev)?,
-            self_q_w_t: load_linear_t(g, &format!("dec.blocks.{i}.self_attn.q.weight"), dm, qd, dev)?,
-            self_k_w_t: load_linear_t(g, &format!("dec.blocks.{i}.self_attn.k.weight"), dm, kvd, dev)?,
-            self_v_w_t: load_linear_t(g, &format!("dec.blocks.{i}.self_attn.v.weight"), dm, kvd, dev)?,
-            self_o_w_t: load_linear_t(g, &format!("dec.blocks.{i}.self_attn.out.weight"), qd, dm, dev)?,
+            self_q: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.self_attn.q.weight"), None, dm, qd, dev)?,
+            self_k: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.self_attn.k.weight"), None, dm, kvd, dev)?,
+            self_v: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.self_attn.v.weight"), None, dm, kvd, dev)?,
+            self_o: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.self_attn.out.weight"), None, qd, dm, dev)?,
             self_q_norm: load_1d(g, &format!("dec.blocks.{i}.self_attn.q_norm.weight"), dhd, dev)?,
             self_k_norm: load_1d(g, &format!("dec.blocks.{i}.self_attn.k_norm.weight"), dhd, dev)?,
 
             norm_cross_w: load_1d(g, &format!("dec.blocks.{i}.norm_cross.weight"), dm, dev)?,
-            cross_q_w_t: load_linear_t(g, &format!("dec.blocks.{i}.cross_attn.q.weight"), dm, qd, dev)?,
+            cross_q: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.cross_attn.q.weight"), None, dm, qd, dev)?,
             cross_k_w_t: load_linear_t(g, &format!("dec.blocks.{i}.cross_attn.k.weight"), dm, qd, dev)?,
             cross_v_w_t: load_linear_t(g, &format!("dec.blocks.{i}.cross_attn.v.weight"), dm, qd, dev)?,
-            cross_o_w_t: load_linear_t(g, &format!("dec.blocks.{i}.cross_attn.out.weight"), qd, dm, dev)?,
+            cross_o: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.cross_attn.out.weight"), None, qd, dm, dev)?,
             cross_q_norm: load_1d(g, &format!("dec.blocks.{i}.cross_attn.q_norm.weight"), dhd, dev)?,
             cross_k_norm: load_1d(g, &format!("dec.blocks.{i}.cross_attn.k_norm.weight"), dhd, dev)?,
 
             norm_ff_w: load_1d(g, &format!("dec.blocks.{i}.norm_ff.weight"), dm, dev)?,
-            ff_gate_w_t: load_linear_t(g, &format!("dec.blocks.{i}.ffn.gate_proj.weight"), dm, dff, dev)?,
-            ff_up_w_t: load_linear_t(g, &format!("dec.blocks.{i}.ffn.up_proj.weight"), dm, dff, dev)?,
-            ff_down_w_t: load_linear_t(g, &format!("dec.blocks.{i}.ffn.down_proj.weight"), dff, dm, dev)?,
+            ff_gate: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.ffn.gate_proj.weight"), None, dm, dff, dev)?,
+            ff_up: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.ffn.up_proj.weight"), None, dm, dff, dev)?,
+            ff_down: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.ffn.down_proj.weight"), None, dff, dm, dev)?,
         });
     }
     let dec_final_norm = load_1d(g, "dec.final_norm.weight", dm, dev)?;
@@ -1777,9 +1777,9 @@ fn decoder_step<B: Backend>(
         // 1. Self-attention (GQA + QK-RMSNorm + NEOX RoPE)
         {
             let h = rms_norm_2d(x.clone(), &b.norm_self_w, hp.dec_rms_eps);
-            let q = h.clone().matmul(b.self_q_w_t.clone()).reshape([n_tok, nh, hd]).swap_dims(0, 1);
-            let k_new = h.clone().matmul(b.self_k_w_t.clone()).reshape([n_tok, nh_kv, hd]).swap_dims(0, 1);
-            let v_new = h.matmul(b.self_v_w_t.clone()).reshape([n_tok, nh_kv, hd]).swap_dims(0, 1);
+            let q = b.self_q.forward(h.clone()).reshape([n_tok, nh, hd]).swap_dims(0, 1);
+            let k_new = b.self_k.forward(h.clone()).reshape([n_tok, nh_kv, hd]).swap_dims(0, 1);
+            let v_new = b.self_v.forward(h).reshape([n_tok, nh_kv, hd]).swap_dims(0, 1);
             let q = apply_rope(rms_norm_3d(q, &b.self_q_norm, hp.dec_rms_eps), &cos, &sin);
             let k_new = apply_rope(rms_norm_3d(k_new, &b.self_k_norm, hp.dec_rms_eps), &cos, &sin);
 
@@ -1800,28 +1800,28 @@ fn decoder_step<B: Backend>(
             let out = softmax(scores, 2).matmul(v_rep).swap_dims(0, 1).reshape([n_tok, nh * hd]);
             self_kv[il].k = Some(k_all);
             self_kv[il].v = Some(v_all);
-            x = x + out.matmul(b.self_o_w_t.clone());
+            x = x + b.self_o.forward(out);
         }
         // 2. Cross-attention (QK-RMSNorm, no RoPE)
         {
             let h = rms_norm_2d(x.clone(), &b.norm_cross_w, hp.dec_rms_eps);
-            let q = h.matmul(b.cross_q_w_t.clone()).reshape([n_tok, nh, hd]).swap_dims(0, 1);
+            let q = b.cross_q.forward(h).reshape([n_tok, nh, hd]).swap_dims(0, 1);
             let q = rms_norm_3d(q, &b.cross_q_norm, hp.dec_rms_eps);
             let scores = q.matmul(cross_kv[il].k_t.clone()).mul_scalar(scale);
             let out = softmax(scores, 2).matmul(cross_kv[il].v.clone()).swap_dims(0, 1).reshape([n_tok, nh * hd]);
-            x = x + out.matmul(b.cross_o_w_t.clone());
+            x = x + b.cross_o.forward(out);
         }
         // 3. SwiGLU FFN
         {
             let h = rms_norm_2d(x.clone(), &b.norm_ff_w, hp.dec_rms_eps);
-            let g = silu(h.clone().matmul(b.ff_gate_w_t.clone()));
-            let u = h.matmul(b.ff_up_w_t.clone());
-            x = x + (g * u).matmul(b.ff_down_w_t.clone());
+            let g = silu(b.ff_gate.forward(h.clone()));
+            let u = b.ff_up.forward(h);
+            x = x + b.ff_down.forward(g * u);
         }
     }
 
     let x = rms_norm_2d(x, &w.dec_final_norm, hp.dec_rms_eps);
-    x.matmul(w.dec_embed_t.clone())
+    w.dec_embed_t.forward(x)
 }
 
 fn argmax_last_row<B: Backend>(logits: Tensor<B, 2>) -> i32 {

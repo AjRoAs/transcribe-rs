@@ -42,23 +42,23 @@ pub(crate) struct Qwen3DecConfig {
 pub(crate) struct Qwen3DecBlock<B: Backend> {
     pub norm_attn_w: Tensor<B, 1>,
     pub norm_ffn_w: Tensor<B, 1>,
-    pub attn_q_w_t: Tensor<B, 2>,
-    pub attn_k_w_t: Tensor<B, 2>,
-    pub attn_v_w_t: Tensor<B, 2>,
-    pub attn_o_w_t: Tensor<B, 2>,
+    pub attn_q: crate::fast_linear::FastLinear<B>,
+    pub attn_k: crate::fast_linear::FastLinear<B>,
+    pub attn_v: crate::fast_linear::FastLinear<B>,
+    pub attn_o: crate::fast_linear::FastLinear<B>,
     pub attn_q_norm: Tensor<B, 1>,
     pub attn_k_norm: Tensor<B, 1>,
-    pub ffn_gate_w_t: Tensor<B, 2>,
-    pub ffn_up_w_t: Tensor<B, 2>,
-    pub ffn_down_w_t: Tensor<B, 2>,
+    pub ffn_gate: crate::fast_linear::FastLinear<B>,
+    pub ffn_up: crate::fast_linear::FastLinear<B>,
+    pub ffn_down: crate::fast_linear::FastLinear<B>,
 }
 
 pub(crate) struct Qwen3Decoder<B: Backend> {
     pub cfg: Qwen3DecConfig,
     /// Host copy `[vocab_size, hidden]` for O(1) token embedding lookup without duplicating VRAM.
     pub token_embd_cpu: Vec<f32>,
-    /// Contiguous `[hidden, vocab_size]` tied LM head on device.
-    pub token_embd_t: Tensor<B, 2>,
+    /// Tied LM head (`FastLinear`: F16+Rayon on CPU, contiguous `[hidden, vocab_size]` on GPU).
+    pub lm_head: crate::fast_linear::FastLinear<B>,
     pub blocks: Vec<Qwen3DecBlock<B>>,
     pub final_norm_w: Tensor<B, 1>,
 }
@@ -164,7 +164,13 @@ impl<B: Backend> Qwen3Decoder<B> {
                 cfg.hidden, cfg.vocab_size
             )));
         }
-        let token_embd_t = crate::tensor_from_row_major_t(&emb_data, cfg.vocab_size, cfg.hidden, device);
+        let lm_head = crate::fast_linear::FastLinear::from_row_major(
+            &emb_data,
+            None,
+            cfg.hidden,
+            cfg.vocab_size,
+            device,
+        );
         let token_embd_cpu = emb_data;
 
         let q_out = cfg.n_heads * cfg.head_dim;
@@ -174,22 +180,22 @@ impl<B: Backend> Qwen3Decoder<B> {
             blocks.push(Qwen3DecBlock {
                 norm_attn_w: load_1d(gguf, &format!("{layer_prefix}.{i}.norm_attn.weight"), cfg.hidden, device)?,
                 norm_ffn_w: load_1d(gguf, &format!("{layer_prefix}.{i}.norm_ffn.weight"), cfg.hidden, device)?,
-                attn_q_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.attn.q.weight"), cfg.hidden, q_out, device)?,
-                attn_k_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.attn.k.weight"), cfg.hidden, kv_out, device)?,
-                attn_v_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.attn.v.weight"), cfg.hidden, kv_out, device)?,
-                attn_o_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.attn.o.weight"), q_out, cfg.hidden, device)?,
+                attn_q: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.attn.q.weight"), None, cfg.hidden, q_out, device)?,
+                attn_k: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.attn.k.weight"), None, cfg.hidden, kv_out, device)?,
+                attn_v: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.attn.v.weight"), None, cfg.hidden, kv_out, device)?,
+                attn_o: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.attn.o.weight"), None, q_out, cfg.hidden, device)?,
                 attn_q_norm: load_1d(gguf, &format!("{layer_prefix}.{i}.attn.q_norm.weight"), cfg.head_dim, device)?,
                 attn_k_norm: load_1d(gguf, &format!("{layer_prefix}.{i}.attn.k_norm.weight"), cfg.head_dim, device)?,
-                ffn_gate_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.ffn.gate.weight"), cfg.hidden, cfg.intermediate, device)?,
-                ffn_up_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.ffn.up.weight"), cfg.hidden, cfg.intermediate, device)?,
-                ffn_down_w_t: load_linear_t(gguf, &format!("{layer_prefix}.{i}.ffn.down.weight"), cfg.intermediate, cfg.hidden, device)?,
+                ffn_gate: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.ffn.gate.weight"), None, cfg.hidden, cfg.intermediate, device)?,
+                ffn_up: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.ffn.up.weight"), None, cfg.hidden, cfg.intermediate, device)?,
+                ffn_down: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.ffn.down.weight"), None, cfg.intermediate, cfg.hidden, device)?,
             });
         }
         let final_norm_w = load_1d(gguf, "dec.output_norm.weight", cfg.hidden, device)?;
         Ok(Qwen3Decoder {
             cfg,
             token_embd_cpu,
-            token_embd_t,
+            lm_head,
             blocks,
             final_norm_w,
         })
@@ -230,13 +236,13 @@ impl<B: Backend> Qwen3Decoder<B> {
 
         for (il, blk) in self.blocks.iter().enumerate() {
             let h = rms_norm_2d(x.clone(), &blk.norm_attn_w, eps);
-            let q = h.clone().matmul(blk.attn_q_w_t.clone())
+            let q = blk.attn_q.forward(h.clone())
                 .reshape([t, n_heads, hd])
                 .swap_dims(0, 1); // [H, T, D]
-            let k = h.clone().matmul(blk.attn_k_w_t.clone())
+            let k = blk.attn_k.forward(h.clone())
                 .reshape([t, n_kv, hd])
                 .swap_dims(0, 1); // [Hkv, T, D]
-            let v = h.matmul(blk.attn_v_w_t.clone())
+            let v = blk.attn_v.forward(h)
                 .reshape([t, n_kv, hd])
                 .swap_dims(0, 1); // [Hkv, T, D]
 
@@ -259,22 +265,23 @@ impl<B: Backend> Qwen3Decoder<B> {
                 scores = scores + m.clone();
             }
             let attn = softmax(scores, 2);
-            let o = attn.matmul(v_rep)
-                .swap_dims(0, 1)
-                .reshape([t, n_heads * hd])
-                .matmul(blk.attn_o_w_t.clone());
+            let o = blk.attn_o.forward(
+                attn.matmul(v_rep)
+                    .swap_dims(0, 1)
+                    .reshape([t, n_heads * hd]),
+            );
             x = x + o;
 
             let h2 = rms_norm_2d(x.clone(), &blk.norm_ffn_w, eps);
-            let gate = silu(h2.clone().matmul(blk.ffn_gate_w_t.clone()));
-            let up = h2.matmul(blk.ffn_up_w_t.clone());
-            let ffn = (gate * up).matmul(blk.ffn_down_w_t.clone());
+            let gate = silu(blk.ffn_gate.forward(h2.clone()));
+            let up = blk.ffn_up.forward(h2);
+            let ffn = blk.ffn_down.forward(gate * up);
             x = x + ffn;
         }
 
         let last = x.slice([(t - 1)..t, 0..self.cfg.hidden]);
         let last = rms_norm_2d(last, &self.final_norm_w, eps);
-        let logits = last.matmul(self.token_embd_t.clone());
+        let logits = self.lm_head.forward(last);
         logits
             .into_data()
             .to_vec()

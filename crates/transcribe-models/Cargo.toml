@@ -8,3 +8,5 @@ description = "Model families for the pure-Rust transcribe port (port of transcr
 [dependencies]
 transcribe-core = { path = "../transcribe-core" }
 burn = { workspace = true }
+half = { workspace = true }
+rayon = { workspace = true }

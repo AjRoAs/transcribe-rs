@@ -398,22 +398,20 @@ struct EncBlock<B: Backend> {
 
 struct DecBlock<B: Backend> {
     norm_self_w: Tensor<B, 1>,
-    self_q_t: Tensor<B, 2>,
-    self_k_t: Tensor<B, 2>,
-    self_v_t: Tensor<B, 2>,
-    self_out_t: Tensor<B, 2>,
+    self_q: crate::fast_linear::FastLinear<B>,
+    self_k: crate::fast_linear::FastLinear<B>,
+    self_v: crate::fast_linear::FastLinear<B>,
+    self_out: crate::fast_linear::FastLinear<B>,
 
     norm_cross_w: Tensor<B, 1>,
-    cross_q_t: Tensor<B, 2>,
+    cross_q: crate::fast_linear::FastLinear<B>,
     cross_k_t: Tensor<B, 2>,
     cross_v_t: Tensor<B, 2>,
-    cross_out_t: Tensor<B, 2>,
+    cross_out: crate::fast_linear::FastLinear<B>,
 
     norm_ffn_w: Tensor<B, 1>,
-    ffn_fc1_t: Tensor<B, 2>,
-    ffn_fc1_b: Tensor<B, 1>,
-    ffn_fc2_t: Tensor<B, 2>,
-    ffn_fc2_b: Tensor<B, 1>,
+    ffn_fc1: crate::fast_linear::FastLinear<B>,
+    ffn_fc2: crate::fast_linear::FastLinear<B>,
 }
 
 struct MoonshineWeights<B: Backend> {
@@ -422,8 +420,8 @@ struct MoonshineWeights<B: Backend> {
     enc_final_norm_w: Tensor<B, 1>,
     /// `[vocab_size, d_model]`
     token_embd_w: Tensor<B, 2>,
-    /// `[d_model, vocab_size]` (pre-transposed for tied lm_head)
-    lm_head_t: Tensor<B, 2>,
+    /// Tied lm_head (`FastLinear`)
+    lm_head_t: crate::fast_linear::FastLinear<B>,
     dec_blocks: Vec<DecBlock<B>>,
     dec_final_norm_w: Tensor<B, 1>,
 }
@@ -482,29 +480,27 @@ impl<B: Backend> MoonshineWeights<B> {
                 emb_data.len()
             )));
         }
+        let lm_head_t = crate::fast_linear::FastLinear::from_row_major(&emb_data, None, dec_h, vocab, device);
         let token_embd_w =
             Tensor::<B, 2>::from_data(TensorData::new(emb_data, [vocab, dec_h]), device);
-        let lm_head_t = crate::transpose_contiguous(token_embd_w.clone());
         let dec_final_norm_w = load_1d(gguf, "dec.final_norm.weight", dec_h, device)?;
 
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
         for i in 0..hp.dec_n_layers {
             dec_blocks.push(DecBlock {
                 norm_self_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_self.weight"), dec_h, device)?,
-                self_q_t: load_linear_t(gguf, &format!("dec.blocks.{i}.self_attn.q.weight"), dec_h, dec_h, device)?,
-                self_k_t: load_linear_t(gguf, &format!("dec.blocks.{i}.self_attn.k.weight"), dec_h, dec_h, device)?,
-                self_v_t: load_linear_t(gguf, &format!("dec.blocks.{i}.self_attn.v.weight"), dec_h, dec_h, device)?,
-                self_out_t: load_linear_t(gguf, &format!("dec.blocks.{i}.self_attn.out.weight"), dec_h, dec_h, device)?,
+                self_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.q.weight"), None, dec_h, dec_h, device)?,
+                self_k: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.k.weight"), None, dec_h, dec_h, device)?,
+                self_v: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.v.weight"), None, dec_h, dec_h, device)?,
+                self_out: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.out.weight"), None, dec_h, dec_h, device)?,
                 norm_cross_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_cross.weight"), dec_h, device)?,
-                cross_q_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.q.weight"), dec_h, dec_h, device)?,
+                cross_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.cross_attn.q.weight"), None, dec_h, dec_h, device)?,
                 cross_k_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.k.weight"), dec_h, dec_h, device)?,
                 cross_v_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.v.weight"), dec_h, dec_h, device)?,
-                cross_out_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.out.weight"), dec_h, dec_h, device)?,
+                cross_out: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.cross_attn.out.weight"), None, dec_h, dec_h, device)?,
                 norm_ffn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_ffn.weight"), dec_h, device)?,
-                ffn_fc1_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.fc1.weight"), dec_h, 2 * dec_ff, device)?,
-                ffn_fc1_b: load_1d(gguf, &format!("dec.blocks.{i}.ffn.fc1.bias"), 2 * dec_ff, device)?,
-                ffn_fc2_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.fc2.weight"), dec_ff, dec_h, device)?,
-                ffn_fc2_b: load_1d(gguf, &format!("dec.blocks.{i}.ffn.fc2.bias"), dec_h, device)?,
+                ffn_fc1: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.fc1.weight"), Some(&format!("dec.blocks.{i}.ffn.fc1.bias")), dec_h, 2 * dec_ff, device)?,
+                ffn_fc2: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.fc2.weight"), Some(&format!("dec.blocks.{i}.ffn.fc2.bias")), dec_ff, dec_h, device)?,
             });
         }
 
@@ -862,18 +858,13 @@ impl<B: Backend> Moonshine<B> {
             for (il, blk) in self.weights.dec_blocks.iter().enumerate() {
                 // 1. Pre-LN causal self-attention with partial RoPE + KV cache
                 let y = layer_norm_no_bias(h.clone(), &blk.norm_self_w, 1e-5);
-                let q = y
-                    .clone()
-                    .matmul(blk.self_q_t.clone())
+                let q = blk.self_q.forward(y.clone())
                     .reshape([1, n_heads, head_dim])
                     .swap_dims(0, 1);
-                let k_new = y
-                    .clone()
-                    .matmul(blk.self_k_t.clone())
+                let k_new = blk.self_k.forward(y.clone())
                     .reshape([1, n_heads, head_dim])
                     .swap_dims(0, 1);
-                let v_new = y
-                    .matmul(blk.self_v_t.clone())
+                let v_new = blk.self_v.forward(y)
                     .reshape([1, n_heads, head_dim])
                     .swap_dims(0, 1);
 
@@ -890,42 +881,40 @@ impl<B: Backend> Moonshine<B> {
                 };
                 let scores = q.matmul(k_all.clone().swap_dims(1, 2)) * scale;
                 let attn = softmax(scores, 2);
-                let ctx = attn
-                    .matmul(v_all.clone())
-                    .swap_dims(0, 1)
-                    .reshape([1, d_model])
-                    .matmul(blk.self_out_t.clone());
+                let ctx = blk.self_out.forward(
+                    attn.matmul(v_all.clone())
+                        .swap_dims(0, 1)
+                        .reshape([1, d_model]),
+                );
                 self_k_cache[il] = Some(k_all);
                 self_v_cache[il] = Some(v_all);
                 h = h + ctx;
 
                 // 2. Pre-LN cross-attention (no RoPE)
                 let y = layer_norm_no_bias(h.clone(), &blk.norm_cross_w, 1e-5);
-                let q = y
-                    .matmul(blk.cross_q_t.clone())
+                let q = blk.cross_q.forward(y)
                     .reshape([1, n_heads, head_dim])
                     .swap_dims(0, 1);
                 let scores = q.matmul(cross_k_cache[il].clone().swap_dims(1, 2)) * scale;
                 let attn = softmax(scores, 2);
-                let ctx = attn
-                    .matmul(cross_v_cache[il].clone())
-                    .swap_dims(0, 1)
-                    .reshape([1, d_model])
-                    .matmul(blk.cross_out_t.clone());
+                let ctx = blk.cross_out.forward(
+                    attn.matmul(cross_v_cache[il].clone())
+                        .swap_dims(0, 1)
+                        .reshape([1, d_model]),
+                );
                 h = h + ctx;
 
                 // 3. Pre-LN SwiGLU MLP: fc1 -> [x_proj, gate], silu(gate) * x_proj -> fc2
                 let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
-                let fc1 = y.matmul(blk.ffn_fc1_t.clone()) + blk.ffn_fc1_b.clone().unsqueeze_dim(0);
+                let fc1 = blk.ffn_fc1.forward(y);
                 let x_proj = fc1.clone().slice([0..1, 0..ffn_dim]);
                 let gate = fc1.slice([0..1, ffn_dim..2 * ffn_dim]);
-                let ff = (silu(gate) * x_proj).matmul(blk.ffn_fc2_t.clone())
-                    + blk.ffn_fc2_b.clone().unsqueeze_dim(0);
+                let ff = blk.ffn_fc2.forward(silu(gate) * x_proj);
                 h = h + ff;
             }
 
             let h = layer_norm_no_bias(h, &self.weights.dec_final_norm_w, 1e-5);
-            let logits = h.matmul(self.weights.lm_head_t.clone());
+            let logits = self.weights.lm_head_t.forward(h);
             let next_id = logits.argmax(1).into_scalar();
             let next_token = format!("{next_id:?}").parse::<i32>().unwrap_or(eos);
 
