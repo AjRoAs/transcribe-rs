@@ -38,8 +38,7 @@ pub(crate) fn load_linear_t<B: Backend>(
         )));
     }
     // GGUF stores [out_dim, in_dim] row-major; transpose to [in_dim, out_dim] for x @ W_t.
-    let w = Tensor::<B, 2>::from_data(TensorData::new(v, [out_dim, in_dim]), device);
-    Ok(w.transpose())
+    Ok(crate::tensor_from_row_major_t(&v, out_dim, in_dim, device))
 }
 
 pub(crate) fn load_vec1d<B: Backend>(
@@ -394,7 +393,7 @@ impl<B: Backend> ConformerBlock<B> {
             )));
         }
         let conv_pw1_w_t =
-            Tensor::<B, 2>::from_data(TensorData::new(pw1_raw, [2 * d, d]), device).transpose();
+            crate::tensor_from_row_major_t(&pw1_raw, 2 * d, d, device);
 
         let pw2_raw = gguf.load_f32(&p("conv.pointwise2.weight"))?;
         if pw2_raw.len() != d * d {
@@ -403,7 +402,7 @@ impl<B: Backend> ConformerBlock<B> {
             )));
         }
         let conv_pw2_w_t =
-            Tensor::<B, 2>::from_data(TensorData::new(pw2_raw, [d, d]), device).transpose();
+            crate::tensor_from_row_major_t(&pw2_raw, d, d, device);
 
         // Fuse BatchNorm at load time.
         let bn_w = gguf.load_f32(&p("conv.bn.weight"))?;

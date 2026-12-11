@@ -369,7 +369,7 @@ fn load_linear_t<B: Backend>(
     }
     let t: Tensor<B, 2> =
         Tensor::from_data(TensorData::new(data, [expected_out, expected_in]), device);
-    Ok(t.transpose())
+    Ok(crate::transpose_contiguous(t))
 }
 
 fn load_2d<B: Backend>(

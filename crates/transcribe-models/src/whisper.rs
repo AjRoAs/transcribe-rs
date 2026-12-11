@@ -397,7 +397,7 @@ fn load_linear<B: Backend>(
         Some(bn) => Some(load_1d::<B>(gguf, bn, out_dim, device)?),
         None => None,
     };
-    Ok(Linear { w_t: w.transpose(), b })
+    Ok(Linear { w_t: crate::transpose_contiguous(w), b })
 }
 
 fn load_ln<B: Backend>(
@@ -500,7 +500,7 @@ impl<B: Backend> WhisperWeights<B> {
         }
 
         let dec_token_embd = load_2d::<B>(gguf, "dec.token_embd.weight", vocab, d, device)?;
-        let dec_token_embd_t = dec_token_embd.clone().transpose();
+        let dec_token_embd_t = crate::transpose_contiguous(dec_token_embd.clone());
         let dec_pos_emb = load_2d::<B>(gguf, "dec.pos_emb.weight", tgt_pos, d, device)?;
         let dec_final_norm = load_ln::<B>(gguf, "dec.final_norm.weight", "dec.final_norm.bias", d, device)?;
 

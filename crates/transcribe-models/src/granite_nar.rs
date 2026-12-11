@@ -204,7 +204,7 @@ impl<B: Backend> Linear<B> {
                 w_vec.len()
             )));
         }
-        let w_t = Tensor::<B, 2>::from_data(TensorData::new(w_vec, [out_dim, in_dim]), device).transpose();
+        let w_t = crate::tensor_from_row_major_t(&w_vec, out_dim, in_dim, device);
         let b = match b_name {
             Some(bn) => {
                 let b_vec = gguf.load_f32(bn)?;

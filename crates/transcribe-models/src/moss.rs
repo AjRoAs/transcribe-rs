@@ -473,7 +473,7 @@ fn load_linear_w<B: Backend>(
         )));
     }
     let t: Tensor<B, 2> = Tensor::from_data(TensorData::new(data, [out_dim, in_dim]), device);
-    Ok(t.transpose())
+    Ok(crate::transpose_contiguous(t))
 }
 
 struct EncBlock<B: Backend> {
@@ -587,7 +587,7 @@ impl<B: Backend> MossWeights<B> {
             TensorData::new(token_embd_host.clone(), [hp.dec_vocab_size, dh]),
             device,
         );
-        let lm_head_w = lm_head_t.transpose();
+        let lm_head_w = crate::transpose_contiguous(lm_head_t);
 
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
         for i in 0..hp.dec_n_layers {

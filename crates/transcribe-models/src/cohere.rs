@@ -186,8 +186,7 @@ fn load_linear_t<B: Backend>(gguf: &GgufFile, name: &str, in_dim: usize, out_dim
     if v.len() != out_dim * in_dim {
         return Err(SessionError::Other(format!("cohere: {name} len {} != {out_dim}*{in_dim}", v.len())));
     }
-    let t = Tensor::<B, 2>::from_data(TensorData::new(v, [out_dim, in_dim]), dev);
-    Ok(t.transpose())
+    Ok(crate::tensor_from_row_major_t(&v, out_dim, in_dim, dev))
 }
 
 fn load_conv2d<B: Backend>(gguf: &GgufFile, name: &str, shape: [usize; 4], dev: &B::Device) -> Result<Tensor<B, 4>, SessionError> {
@@ -417,7 +416,7 @@ fn load_weights<B: Backend>(gguf: &GgufFile, hp: &CohereHParams, dev: &B::Device
     let tok_v = gguf.load_f32("dec.embed.token.weight")?;
     let vocab_size = tok_v.len() / dh;
     let dec_token_w = Tensor::<B, 2>::from_data(TensorData::new(tok_v, [vocab_size, dh]), dev);
-    let dec_token_w_t = dec_token_w.clone().transpose();
+    let dec_token_w_t = crate::transpose_contiguous(dec_token_w.clone());
 
     let pos_v = gguf.load_f32("dec.embed.pos_enc")?;
     let dec_pos_enc = Tensor::<B, 2>::from_data(TensorData::new(pos_v, [hp.dec_max_seq, dh]), dev);

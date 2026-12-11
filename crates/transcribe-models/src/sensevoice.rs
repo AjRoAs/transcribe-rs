@@ -77,7 +77,7 @@ pub(crate) fn load_linear_t<B: Backend>(
         )));
     }
     let w = Tensor::<B, 2>::from_data(TensorData::new(data, [d_out, d_in]), device);
-    Ok(w.transpose())
+    Ok(crate::transpose_contiguous(w))
 }
 
 pub(crate) fn load_sanm_block<B: Backend>(

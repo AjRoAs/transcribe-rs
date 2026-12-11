@@ -358,7 +358,7 @@ fn load_linear<B: Backend>(
         Some(bn) => Some(load_1d::<B>(gguf, bn, out_dim, device)?),
         None => None,
     };
-    Ok(Linear { w_t: w.transpose(), b })
+    Ok(Linear { w_t: crate::transpose_contiguous(w), b })
 }
 
 fn load_ln<B: Backend>(

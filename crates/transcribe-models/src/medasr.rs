@@ -160,7 +160,7 @@ fn load_lin<B: Backend>(
             v.len()
         )));
     }
-    Ok(Tensor::from_data(TensorData::new(v, [out_dim, in_dim]), device).transpose())
+    Ok(crate::tensor_from_row_major_t(&v, out_dim, in_dim, device))
 }
 
 fn load_conv1d<B: Backend>(

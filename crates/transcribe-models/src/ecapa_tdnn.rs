@@ -500,7 +500,7 @@ fn load_linear_2d<B: Backend>(
     check_tensor_dims(gguf, name, &[ic, oc])?;
     let data = gguf.load_f32(name)?;
     let t: Tensor<B, 2> = Tensor::from_data(TensorData::new(data, [oc, ic]), device);
-    Ok(t.transpose())
+    Ok(crate::transpose_contiguous(t))
 }
 
 /// Load a tap-major 3-D conv weight `ne = [ic, oc, k]` (row-major `[k, oc, ic]`)
@@ -520,7 +520,7 @@ fn load_conv_taps<B: Backend>(
     for tap in 0..k {
         let slice = data[tap * tap_elems..(tap + 1) * tap_elems].to_vec();
         let t: Tensor<B, 2> = Tensor::from_data(TensorData::new(slice, [oc, ic]), device);
-        taps.push(t.transpose());
+        taps.push(crate::transpose_contiguous(t));
     }
     Ok(taps)
 }

@@ -179,7 +179,7 @@ fn load_linear_w<B: Backend>(
         )));
     }
     let t: Tensor<B, 2> = Tensor::from_data(TensorData::new(data, [out_dim, in_dim]), device);
-    Ok(t.transpose())
+    Ok(crate::transpose_contiguous(t))
 }
 
 /// Load a 4D Conv2d weight stored in GGUF as ne=[KW, KH, IC, OC] (row-major [OC, IC, KH, KW]).

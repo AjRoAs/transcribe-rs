@@ -1114,7 +1114,7 @@ fn load_linear_t<B: Backend>(g: &GgufFile, name: &str, in_dim: usize, out_dim: u
     if v.len() != out_dim * in_dim {
         return Err(SessionError::Other(format!("cohere_v2: {name} len {} != {out_dim}*{in_dim}", v.len())));
     }
-    Ok(Tensor::<B, 2>::from_data(TensorData::new(v, [out_dim, in_dim]), dev).transpose())
+    Ok(crate::tensor_from_row_major_t(&v, out_dim, in_dim, dev))
 }
 
 fn load_conv2d<B: Backend>(g: &GgufFile, name: &str, shape: [usize; 4], dev: &B::Device) -> Result<Tensor<B, 4>, SessionError> {
@@ -1346,7 +1346,7 @@ fn load_weights<B: Backend>(g: &GgufFile, hp: &HParams, dev: &B::Device) -> Resu
 
     let emb_v = g.load_f32("dec.embed.token.weight")?;
     let dec_embed = Tensor::<B, 2>::from_data(TensorData::new(emb_v, [v, dm]), dev);
-    let dec_embed_t = dec_embed.clone().transpose();
+    let dec_embed_t = crate::transpose_contiguous(dec_embed.clone());
 
     let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
     for i in 0..hp.dec_n_layers {

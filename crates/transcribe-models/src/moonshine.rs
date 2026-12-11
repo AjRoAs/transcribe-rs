@@ -344,7 +344,7 @@ fn load_linear_t<B: Backend>(
         )));
     }
     let w = Tensor::<B, 2>::from_data(TensorData::new(data, [out_dim, in_dim]), device);
-    Ok(w.transpose())
+    Ok(crate::transpose_contiguous(w))
 }
 
 /// Load a 3D Conv1d weight stored in GGUF as `[K, in_ch, out_ch]` (row-major `[out_ch, in_ch, K]`).
@@ -484,7 +484,7 @@ impl<B: Backend> MoonshineWeights<B> {
         }
         let token_embd_w =
             Tensor::<B, 2>::from_data(TensorData::new(emb_data, [vocab, dec_h]), device);
-        let lm_head_t = token_embd_w.clone().transpose();
+        let lm_head_t = crate::transpose_contiguous(token_embd_w.clone());
         let dec_final_norm_w = load_1d(gguf, "dec.final_norm.weight", dec_h, device)?;
 
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);

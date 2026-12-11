@@ -388,7 +388,7 @@ fn load_linear_t<B: Backend>(
         )));
     }
     let w = Tensor::<B, 2>::from_data(TensorData::new(data, [out_dim, in_dim]), device);
-    Ok(w.transpose())
+    Ok(crate::transpose_contiguous(w))
 }
 
 fn load_conv1d<B: Backend>(

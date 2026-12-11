@@ -9,7 +9,7 @@ use burn::tensor::activation::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv2d;
 use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Int, Tensor, TensorData};
+use burn::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::{GgufError, GgufFile};
 use std::time::Instant;
@@ -55,8 +55,10 @@ pub(crate) struct Qwen3DecBlock<B: Backend> {
 
 pub(crate) struct Qwen3Decoder<B: Backend> {
     pub cfg: Qwen3DecConfig,
-    /// `[vocab_size, hidden]`, tied to `lm_head`.
-    pub token_embd: Tensor<B, 2>,
+    /// Host copy `[vocab_size, hidden]` for O(1) token embedding lookup without duplicating VRAM.
+    pub token_embd_cpu: Vec<f32>,
+    /// Contiguous `[hidden, vocab_size]` tied LM head on device.
+    pub token_embd_t: Tensor<B, 2>,
     pub blocks: Vec<Qwen3DecBlock<B>>,
     pub final_norm_w: Tensor<B, 1>,
 }
@@ -87,31 +89,44 @@ pub(crate) fn rms_norm_3d<B: Backend>(x: Tensor<B, 3>, w: &Tensor<B, 1>, eps: f3
 }
 
 /// NeoX (`rotate_half`) RoPE on `[n_heads, T, head_dim]` starting at `pos_start`.
-pub(crate) fn apply_rope_neox<B: Backend>(
-    x: Tensor<B, 3>,
+pub(crate) fn build_rope_tables<B: Backend>(
+    t: usize,
+    head_dim: usize,
     pos_start: usize,
     rope_theta: f32,
     device: &B::Device,
-) -> Tensor<B, 3> {
-    let [n_heads, t, head_dim] = x.dims();
+) -> (Tensor<B, 3>, Tensor<B, 3>) {
     let half = head_dim / 2;
+    let inv_freq: Vec<f64> = (0..half)
+        .map(|k| 1.0 / (rope_theta as f64).powf((2 * k) as f64 / head_dim as f64))
+        .collect();
     let mut cos_v = Vec::with_capacity(t * half);
     let mut sin_v = Vec::with_capacity(t * half);
     for p in 0..t {
         let pos = (pos_start + p) as f64;
-        for k in 0..half {
-            let freq = 1.0 / (rope_theta as f64).powf((2 * k) as f64 / head_dim as f64);
+        for &freq in &inv_freq {
             let ang = pos * freq;
             cos_v.push(ang.cos() as f32);
             sin_v.push(ang.sin() as f32);
         }
     }
-    let cos = Tensor::<B, 3>::from_data(TensorData::new(cos_v, [1, t, half]), device);
-    let sin = Tensor::<B, 3>::from_data(TensorData::new(sin_v, [1, t, half]), device);
+    (
+        Tensor::<B, 3>::from_data(TensorData::new(cos_v, [1, t, half]), device),
+        Tensor::<B, 3>::from_data(TensorData::new(sin_v, [1, t, half]), device),
+    )
+}
+
+fn apply_rope_neox<B: Backend>(
+    x: Tensor<B, 3>,
+    cos: &Tensor<B, 3>,
+    sin: &Tensor<B, 3>,
+) -> Tensor<B, 3> {
+    let [n_heads, t, head_dim] = x.dims();
+    let half = head_dim / 2;
     let x1 = x.clone().slice([0..n_heads, 0..t, 0..half]);
     let x2 = x.slice([0..n_heads, 0..t, half..head_dim]);
     let o1 = x1.clone() * cos.clone() - x2.clone() * sin.clone();
-    let o2 = x2 * cos + x1 * sin;
+    let o2 = x2 * cos.clone() + x1 * sin.clone();
     Tensor::cat(vec![o1, o2], 2)
 }
 
@@ -149,7 +164,8 @@ impl<B: Backend> Qwen3Decoder<B> {
                 cfg.hidden, cfg.vocab_size
             )));
         }
-        let token_embd = Tensor::from_data(TensorData::new(emb_data, [cfg.vocab_size, cfg.hidden]), device);
+        let token_embd_t = crate::tensor_from_row_major_t(&emb_data, cfg.vocab_size, cfg.hidden, device);
+        let token_embd_cpu = emb_data;
 
         let q_out = cfg.n_heads * cfg.head_dim;
         let kv_out = cfg.n_kv_heads * cfg.head_dim;
@@ -172,15 +188,21 @@ impl<B: Backend> Qwen3Decoder<B> {
         let final_norm_w = load_1d(gguf, "dec.output_norm.weight", cfg.hidden, device)?;
         Ok(Qwen3Decoder {
             cfg,
-            token_embd,
+            token_embd_cpu,
+            token_embd_t,
             blocks,
             final_norm_w,
         })
     }
 
     pub fn embed_ids(&self, ids: &[i32], device: &B::Device) -> Tensor<B, 2> {
-        let idx = Tensor::<B, 1, Int>::from_data(TensorData::new(ids.to_vec(), [ids.len()]), device);
-        self.token_embd.clone().select(0, idx)
+        let h = self.cfg.hidden;
+        let mut buf = Vec::with_capacity(ids.len() * h);
+        for &id in ids {
+            let row = (id.max(0) as usize).min(self.cfg.vocab_size - 1);
+            buf.extend_from_slice(&self.token_embd_cpu[row * h..(row + 1) * h]);
+        }
+        Tensor::from_data(TensorData::new(buf, [ids.len(), h]), device)
     }
 
     /// Forward a sequence `[T, hidden]` starting at `pos_start`, updating `kv`.
@@ -204,6 +226,7 @@ impl<B: Backend> Qwen3Decoder<B> {
         } else {
             None
         };
+        let (rope_cos, rope_sin) = build_rope_tables::<B>(t, hd, pos_start, self.cfg.rope_theta, device);
 
         for (il, blk) in self.blocks.iter().enumerate() {
             let h = rms_norm_2d(x.clone(), &blk.norm_attn_w, eps);
@@ -219,8 +242,8 @@ impl<B: Backend> Qwen3Decoder<B> {
 
             let q = rms_norm_3d(q, &blk.attn_q_norm, eps);
             let k = rms_norm_3d(k, &blk.attn_k_norm, eps);
-            let q = apply_rope_neox(q, pos_start, self.cfg.rope_theta, device);
-            let k = apply_rope_neox(k, pos_start, self.cfg.rope_theta, device);
+            let q = apply_rope_neox(q, &rope_cos, &rope_sin);
+            let k = apply_rope_neox(k, &rope_cos, &rope_sin);
 
             let (k_all, v_all) = match kv.layers[il].take() {
                 Some((kp, vp)) => (Tensor::cat(vec![kp, k], 1), Tensor::cat(vec![vp, v], 1)),
@@ -251,7 +274,7 @@ impl<B: Backend> Qwen3Decoder<B> {
 
         let last = x.slice([(t - 1)..t, 0..self.cfg.hidden]);
         let last = rms_norm_2d(last, &self.final_norm_w, eps);
-        let logits = last.matmul(self.token_embd.clone().transpose());
+        let logits = last.matmul(self.token_embd_t.clone());
         logits
             .into_data()
             .to_vec()

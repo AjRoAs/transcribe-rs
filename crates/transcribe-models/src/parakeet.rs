@@ -524,7 +524,7 @@ fn load_linear_t<B: Backend>(
             data.len()
         )));
     }
-    Ok(Tensor::<B, 2>::from_data(TensorData::new(data, [out_dim, in_dim]), device).transpose())
+    Ok(crate::tensor_from_row_major_t(&data, out_dim, in_dim, device))
 }
 
 fn load_conv2d<B: Backend>(
@@ -881,6 +881,16 @@ fn rel_shift<B: Backend>(
     device: &B::Device,
 ) -> Tensor<B, 3> {
     let [n_heads, _, _] = bd_raw.dims();
+    // Fast device-side path for full-context self-attention (avoids GPU<->CPU sync per layer).
+    if q_offset == 0 && t_q == t_kv && pos_len == 2 * t_kv - 1 && zero_index == (t_kv - 1) as i32 {
+        let zeros = Tensor::<B, 3>::zeros([n_heads, t_q, 1], device);
+        let y = Tensor::cat(vec![zeros, bd_raw], 2)
+            .reshape([n_heads, pos_len + 1, t_q])
+            .slice([0..n_heads, 1..(pos_len + 1), 0..t_q])
+            .reshape([n_heads, t_q, pos_len])
+            .slice([0..n_heads, 0..t_q, 0..t_kv]);
+        return y;
+    }
     let raw = bd_raw.to_data().to_vec::<f32>().unwrap();
     let mut out = vec![0.0f32; n_heads * t_q * t_kv];
     for h in 0..n_heads {

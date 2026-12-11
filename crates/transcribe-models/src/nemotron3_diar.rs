@@ -242,7 +242,7 @@ fn load_linear_w<B: Backend>(
         )));
     }
     let t: Tensor<B, 2> = Tensor::from_data(TensorData::new(data, [out_dim, in_dim]), device);
-    Ok(t.transpose())
+    Ok(crate::transpose_contiguous(t))
 }
 
 struct BlockWeights<B: Backend> {

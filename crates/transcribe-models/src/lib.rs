@@ -33,7 +33,7 @@ pub mod whisper;
 use std::path::Path;
 
 use burn::tensor::backend::Backend;
-use burn::tensor::{ops::ConvOptions, Tensor};
+use burn::tensor::{ops::ConvOptions, Tensor, TensorData};
 use transcribe_core::backend::{BackendKind, Cpu, Gpu};
 use transcribe_core::gguf::{GgufError, GgufFile};
 use transcribe_core::session::{Session, SessionError};
@@ -64,6 +64,43 @@ pub(crate) fn conv2d<B: Backend>(
     let y = burn::tensor::module::conv2d(x, weight, bias, options);
     let dims = y.dims();
     y.reshape(dims)
+}
+
+/// Transpose a row-major `[out_dim, in_dim]` weight slice into a contiguous
+/// `[in_dim, out_dim]` tensor on `device`. Avoids the per-matmul contiguous
+/// copy that `burn-ndarray` and `burn-wgpu` incur on lazy `.transpose()` views.
+pub(crate) fn tensor_from_row_major_t<B: Backend>(
+    v: &[f32],
+    out_dim: usize,
+    in_dim: usize,
+    device: &B::Device,
+) -> Tensor<B, 2> {
+    let mut t = vec![0.0f32; out_dim * in_dim];
+    const BLK: usize = 32;
+    let mut r0 = 0;
+    while r0 < out_dim {
+        let r1 = (r0 + BLK).min(out_dim);
+        let mut c0 = 0;
+        while c0 < in_dim {
+            let c1 = (c0 + BLK).min(in_dim);
+            for r in r0..r1 {
+                let src = r * in_dim;
+                for c in c0..c1 {
+                    t[c * out_dim + r] = v[src + c];
+                }
+            }
+            c0 = c1;
+        }
+        r0 = r1;
+    }
+    Tensor::from_data(TensorData::new(t, [in_dim, out_dim]), device)
+}
+
+/// Materialize a contiguous `[cols, rows]` transpose from a `[rows, cols]` tensor.
+#[inline]
+pub(crate) fn transpose_contiguous<B: Backend>(t: Tensor<B, 2>) -> Tensor<B, 2> {
+    let [r, c] = t.dims();
+    t.transpose().reshape([c, r])
 }
 
 pub use transcribe_core::{

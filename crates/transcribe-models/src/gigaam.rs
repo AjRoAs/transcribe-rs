@@ -422,7 +422,7 @@ fn load_lin<B: Backend>(
             v.len()
         )));
     }
-    Ok(Tensor::from_data(TensorData::new(v, [out_dim, in_dim]), device).transpose())
+    Ok(crate::tensor_from_row_major_t(&v, out_dim, in_dim, device))
 }
 
 fn load_conv1d<B: Backend>(
@@ -655,28 +655,36 @@ fn zap_act_4d<B: Backend>(x: Tensor<B, 4>, swish: bool, left: bool) -> Tensor<B,
     silu(x.clone() * scale + shift) + x * slope + offset
 }
 
-fn apply_zap_rope_pairs<B: Backend>(x: Tensor<B, 3>, base: f32, device: &B::Device) -> Tensor<B, 3> {
-    let [t, h, qdim] = x.dims();
+fn build_zap_rope_tables<B: Backend>(t: usize, qdim: usize, base: f32, device: &B::Device) -> (Tensor<B, 4>, Tensor<B, 4>) {
     let half = qdim / 2;
-    let mut data: Vec<f32> = x.to_data().to_vec().unwrap();
+    let mut cos_v = Vec::with_capacity(t * half);
+    let mut sin_v = Vec::with_capacity(t * half);
     let inv_freq: Vec<f32> = (0..half)
         .map(|i| 1.0f32 / base.powf((2 * i) as f32 / qdim as f32))
         .collect();
     for ti in 0..t {
-        for hi in 0..h {
-            let off = (ti * h + hi) * qdim;
-            for i in 0..half {
-                let ang = (ti as f32) * inv_freq[i];
-                let c = ang.cos();
-                let s = ang.sin();
-                let x0 = data[off + 2 * i];
-                let x1 = data[off + 2 * i + 1];
-                data[off + 2 * i] = x0 * c - x1 * s;
-                data[off + 2 * i + 1] = x0 * s + x1 * c;
-            }
+        let tf = ti as f32;
+        for &f in &inv_freq {
+            let ang = tf * f;
+            cos_v.push(ang.cos());
+            sin_v.push(ang.sin());
         }
     }
-    Tensor::from_data(TensorData::new(data, [t, h, qdim]), device)
+    (
+        Tensor::<B, 4>::from_data(TensorData::new(cos_v, [t, 1, half, 1]), device),
+        Tensor::<B, 4>::from_data(TensorData::new(sin_v, [t, 1, half, 1]), device),
+    )
+}
+
+fn apply_zap_rope_pairs<B: Backend>(x: Tensor<B, 3>, cos: &Tensor<B, 4>, sin: &Tensor<B, 4>) -> Tensor<B, 3> {
+    let [t, h, qdim] = x.dims();
+    let half = qdim / 2;
+    let pairs = x.reshape([t, h, half, 2]);
+    let x0 = pairs.clone().slice([0..t, 0..h, 0..half, 0..1]);
+    let x1 = pairs.slice([0..t, 0..h, 0..half, 1..2]);
+    let r0 = x0.clone() * cos.clone() - x1.clone() * sin.clone();
+    let r1 = x0 * sin.clone() + x1 * cos.clone();
+    Tensor::cat(vec![r0, r1], 3).reshape([t, h, qdim])
 }
 
 enum Encoder<B: Backend> {
@@ -1269,6 +1277,7 @@ impl<B: Backend> Gigaam<B> {
             let vdim = shp.vdim;
             let dv = h_cnt * vdim;
             let scale = (qdim as f32).sqrt().recip();
+            let (rope_cos, rope_sin) = build_zap_rope_tables(t_s, qdim, self.hp.zap_rope_base, &self.device);
 
             for (l, lw) in sw.layers.iter().enumerate() {
                 let residual = x.clone();
@@ -1287,7 +1296,7 @@ impl<B: Backend> Gigaam<B> {
                 // Attention
                 let qk_norm = zap_rms_norm(qk_in, &lw.attn_in_norm_w);
                 let qk = qk_norm.matmul(lw.attn_qk_in_w_t.clone()) + lw.attn_qk_in_b.clone().unsqueeze_dim::<2>(0);
-                let qk_rot = apply_zap_rope_pairs(qk.reshape([t_s, 2 * h_cnt, qdim]), self.hp.zap_rope_base, &self.device);
+                let qk_rot = apply_zap_rope_pairs(qk.reshape([t_s, 2 * h_cnt, qdim]), &rope_cos, &rope_sin);
                 let q = qk_rot.clone().slice([0..t_s, 0..h_cnt, 0..qdim]).swap_dims(0, 1);
                 let k_t = qk_rot.slice([0..t_s, h_cnt..2 * h_cnt, 0..qdim]).swap_dims(0, 1).swap_dims(1, 2);
                 let vg = x.clone().matmul(lw.attn_vg_in_w_t.clone()) + lw.attn_vg_in_b.clone().unsqueeze_dim::<2>(0);
