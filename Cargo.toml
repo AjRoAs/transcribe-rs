@@ -13,7 +13,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-burn = { version = "0.18", features = ["ndarray", "wgpu"] }
+burn = { version = "0.18", default-features = false, features = ["std", "ndarray", "wgpu"] }
 memmap2 = "0.9"
 half = "2"
 symphonia = { version = "0.5", features = ["wav", "mp3", "ogg", "flac", "aac", "isomp4"] }

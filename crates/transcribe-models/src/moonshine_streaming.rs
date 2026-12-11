@@ -14,7 +14,7 @@
 
 use burn::tensor::activation::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
-use burn::tensor::module::conv1d;
+use crate::conv1d;
 use burn::tensor::ops::ConvOptions;
 use burn::tensor::{Int, Tensor, TensorData};
 use transcribe_core::gguf::GgufFile;

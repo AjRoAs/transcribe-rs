@@ -9,7 +9,7 @@
 
 use burn::tensor::activation::{relu, sigmoid, silu, softmax};
 use burn::tensor::backend::Backend;
-use burn::tensor::module::{conv1d, conv2d};
+use crate::{conv1d, conv2d};
 use burn::tensor::ops::ConvOptions;
 use burn::tensor::{Tensor, TensorData};
 use transcribe_core::gguf::GgufFile;

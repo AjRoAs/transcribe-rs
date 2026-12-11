@@ -455,7 +455,7 @@ impl GgufFile {
             GgmlType::Bf16 => {
                 for chunk in bytes.chunks_exact(2) {
                     let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                    out.push(f32::from_bits(bits as u32));
+                    out.push(f32::from_bits((bits as u32) << 16));
                 }
             }
             GgmlType::Q4_0 => dequant_q4_0(bytes, &mut out),
@@ -821,6 +821,15 @@ mod tests {
     fn f16_roundtrip() {
         let x = f16::from_f32(1.5);
         assert_eq!(x.to_f32(), 1.5);
+    }
+
+    #[test]
+    fn bf16_bits_decode() {
+        // 1.5f32 = 0x3fc0_0000 -> bf16 = 0x3fc0; -2.25f32 = 0xc010_0000 -> bf16 = 0xc010
+        for &(val, bf16_u16) in &[(1.5f32, 0x3fc0u16), (-2.25f32, 0xc010u16), (0.0f32, 0x0000u16)] {
+            let decoded = f32::from_bits((bf16_u16 as u32) << 16);
+            assert_eq!(decoded, val);
+        }
     }
 
     #[test]

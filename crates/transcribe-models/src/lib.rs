@@ -33,9 +33,38 @@ pub mod whisper;
 use std::path::Path;
 
 use burn::tensor::backend::Backend;
+use burn::tensor::{ops::ConvOptions, Tensor};
 use transcribe_core::backend::{BackendKind, Cpu, Gpu};
 use transcribe_core::gguf::{GgufError, GgufFile};
 use transcribe_core::session::{Session, SessionError};
+
+/// Contiguous `conv1d` wrapper working around a `burn-cubecl 0.18` bug where
+/// `conv_direct` returns a non-contiguous NHWC->NCHW view that corrupts
+/// subsequent unary ops (e.g. `gelu`, `tanh`, `relu`) on `wgpu`.
+#[inline]
+pub(crate) fn conv1d<B: Backend>(
+    x: Tensor<B, 3>,
+    weight: Tensor<B, 3>,
+    bias: Option<Tensor<B, 1>>,
+    options: ConvOptions<1>,
+) -> Tensor<B, 3> {
+    let y = burn::tensor::module::conv1d(x, weight, bias, options);
+    let dims = y.dims();
+    y.reshape(dims)
+}
+
+/// Contiguous `conv2d` wrapper (same `burn-cubecl 0.18` workaround as [`conv1d`]).
+#[inline]
+pub(crate) fn conv2d<B: Backend>(
+    x: Tensor<B, 4>,
+    weight: Tensor<B, 4>,
+    bias: Option<Tensor<B, 1>>,
+    options: ConvOptions<2>,
+) -> Tensor<B, 4> {
+    let y = burn::tensor::module::conv2d(x, weight, bias, options);
+    let dims = y.dims();
+    y.reshape(dims)
+}
 
 pub use transcribe_core::{
     audio, backend, fbank, gguf, session, tokenizer, Feature, RunParams, Segment, Session as _,
