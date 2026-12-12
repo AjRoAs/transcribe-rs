@@ -42,6 +42,13 @@ struct Cfg {
 /// Radeon 880M (RADV), on linear-layer and encoder shapes.
 const CFG: Cfg = Cfg { rows: 4, vecs: 2, wg_x: 8, wg_y: 8 };
 
+/// For long encoders (`m >= BIG_ROWS`): a larger register tile and workgroups
+/// laid along the columns. On `[1500,1280]x[1280,{1280,5120}]` it reached
+/// 840 / 740 G multiply-adds per second against 650 / 550 for [`CFG`], which
+/// in turn is 25-45% faster on 133-438 rows.
+const CFG_BIG: Cfg = Cfg { rows: 8, vecs: 4, wg_x: 32, wg_y: 1 };
+const BIG_ROWS: usize = 512;
+
 /// Below this many left-hand rows burn's kernel is faster (single-row decoder
 /// steps: 0.09 ms against 0.17 ms).
 const MIN_ROWS: usize = 32;
@@ -214,7 +221,7 @@ fn launch(lhs: CubeTensor<WgpuRuntime>, rhs: CubeTensor<WgpuRuntime>, out_shape:
         out.clone(),
         DType::F32,
     );
-    let c = CFG;
+    let c = if m >= BIG_ROWS { CFG_BIG } else { CFG };
     let count = CubeCount::Static(
         (n as u32).div_ceil(4 * c.vecs * c.wg_x),
         (m as u32).div_ceil(c.rows * c.wg_y),
