@@ -1118,6 +1118,59 @@ impl<B: Backend> Gigaam<B> {
         })
     }
 
+    /// One encoder pass over a mel slice.
+    fn encode_mel_slice(&self, mel: Vec<f32>, n_frames: usize, language: Option<&str>) -> (Vec<f32>, usize) {
+        match &self.encoder {
+            Encoder::Conformer(c) => self.encode_conformer(c, mel, n_frames),
+            Encoder::Zapformer(z) => self.encode_zapformer(z, mel, n_frames, language),
+        }
+    }
+
+    /// Encode `mel` (`[n_mels, n_frames]`), in windows when it is longer than
+    /// the 25 s the encoders were trained on: attention over a whole long
+    /// utterance degrades accuracy and its workspace grows with the input.
+    /// Each window also encodes `WINDOW_CTX_FRAMES` on both sides of the
+    /// frames it keeps, so every kept frame sees real audio around it; the
+    /// kept spans are stitched into one sequence the greedy decoder reads in
+    /// a single pass (the RNN-T state stays continuous across windows).
+    fn encode_windowed(&self, mel: Vec<f32>, n_frames: usize, language: Option<&str>) -> (Vec<f32>, usize) {
+        // Two stride-2 convs with symmetric padding.
+        let t_total = ((n_frames - 1) / 2) / 2 + 1;
+        // Zapformer stages group frames from the start of a window, so a
+        // window starts on a multiple of the largest downsampling factor.
+        let align = match &self.encoder {
+            Encoder::Zapformer(_) => self.hp.zap_max_downsampling.max(1),
+            Encoder::Conformer(_) => 1,
+        };
+        let max_stride = WINDOW_FRAMES.saturating_sub(2 * WINDOW_CTX_FRAMES + (align - 1));
+        if t_total <= WINDOW_FRAMES || max_stride == 0 {
+            return self.encode_mel_slice(mel, n_frames, language);
+        }
+        // Equal spans (no short tail window), each at most `max_stride`.
+        let n = t_total.div_ceil(max_stride);
+        let bound = |i: usize| t_total * i / n;
+        let n_mels = self.hp.fe_num_mels;
+        let d = self.hp.enc_d_model;
+        let mut stitched = vec![0.0f32; t_total * d];
+        for w in 0..n {
+            let (a, b) = (bound(w), bound(w + 1));
+            let ws_ctx = a.saturating_sub(WINDOW_CTX_FRAMES);
+            let ws = ws_ctx - ws_ctx % align;
+            let we = (b + WINDOW_CTX_FRAMES).min(t_total);
+            // Encoder frame g is centred on mel frame 4g.
+            let m0 = 4 * ws;
+            let m_len = if we == t_total { n_frames - m0 } else { 4 * (we - ws) };
+            let mut win = Vec::with_capacity(n_mels * m_len);
+            for m in 0..n_mels {
+                win.extend_from_slice(&mel[m * n_frames + m0..m * n_frames + m0 + m_len]);
+            }
+            let (out, t_win) = self.encode_mel_slice(win, m_len, language);
+            assert_eq!(t_win, we - ws, "gigaam: window {w} produced {t_win} frames, expected {}", we - ws);
+            stitched[a * d..b * d].copy_from_slice(&out[(a - ws) * d..(b - ws) * d]);
+        }
+        (stitched, t_total)
+    }
+
     fn encode_conformer(&self, enc: &ConformerEncoder<B>, mel: Vec<f32>, n_frames: usize) -> (Vec<f32>, usize) {
         let d = self.hp.enc_d_model;
         let n_heads = self.hp.enc_n_heads;
@@ -1370,6 +1423,11 @@ impl<B: Backend> Gigaam<B> {
     }
 }
 
+/// Longest span encoded at once: 25 s of 40 ms frames.
+const WINDOW_FRAMES: usize = 625;
+/// Context encoded on each side of a window's kept frames and discarded (2 s).
+const WINDOW_CTX_FRAMES: usize = 50;
+
 impl<B: Backend> Session for Gigaam<B> {
     fn arch(&self) -> &'static str {
         "gigaam"
@@ -1390,12 +1448,7 @@ impl<B: Backend> Session for Gigaam<B> {
                 if n_frames == 0 {
                     return Ok(Transcript::new(String::new()));
                 }
-                let (encoded, t_enc) = match &self.encoder {
-                    Encoder::Conformer(c) => self.encode_conformer(c, mel_buf, n_frames),
-                    Encoder::Zapformer(z) => {
-                        self.encode_zapformer(z, mel_buf, n_frames, params.language.as_deref())
-                    }
-                };
+                let (encoded, t_enc) = self.encode_windowed(mel_buf, n_frames, params.language.as_deref());
                 let (tokens, frames) = match &self.decoder {
                     Decoder::Rnnt(r) => decode_rnnt_greedy(r, &self.hp, &encoded, t_enc),
                     Decoder::Ctc(c) => decode_ctc_greedy_gigaam(
