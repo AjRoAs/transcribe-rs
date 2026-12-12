@@ -13,6 +13,7 @@
 use crate::fast_ops::Mm;
 use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
+use transcribe_core::backend::Cpu;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;
 use burn::tensor::{Int, Tensor, TensorData};
@@ -415,23 +416,26 @@ struct DecBlock<B: Backend> {
     ffn_fc2: crate::fast_linear::FastLinear<B>,
 }
 
-struct MoonshineWeights<B: Backend> {
+/// Encoder weights live on `B`; decoder weights on `D` (the host backend in
+/// practice, see [`crate::to_backend`]).
+struct MoonshineWeights<B: Backend, D: Backend> {
     enc_stem: EncStem<B>,
     enc_blocks: Vec<EncBlock<B>>,
     enc_final_norm_w: Tensor<B, 1>,
     /// `[vocab_size, d_model]`
-    token_embd_w: Tensor<B, 2>,
+    token_embd_w: Tensor<D, 2>,
     /// Tied lm_head (`FastLinear`)
-    lm_head_t: crate::fast_linear::FastLinear<B>,
-    dec_blocks: Vec<DecBlock<B>>,
-    dec_final_norm_w: Tensor<B, 1>,
+    lm_head_t: crate::fast_linear::FastLinear<D>,
+    dec_blocks: Vec<DecBlock<D>>,
+    dec_final_norm_w: Tensor<D, 1>,
 }
 
-impl<B: Backend> MoonshineWeights<B> {
+impl<B: Backend, D: Backend> MoonshineWeights<B, D> {
     fn load(
         gguf: &GgufFile,
         hp: &MoonshineHParams,
         device: &B::Device,
+        dec_device: &D::Device,
     ) -> Result<Self, SessionError> {
         let d = hp.enc_d_model;
         let enc_ff = hp.enc_ffn_dim;
@@ -481,27 +485,27 @@ impl<B: Backend> MoonshineWeights<B> {
                 emb_data.len()
             )));
         }
-        let lm_head_t = crate::fast_linear::FastLinear::from_row_major(&emb_data, None, dec_h, vocab, device);
+        let lm_head_t = crate::fast_linear::FastLinear::from_row_major(&emb_data, None, dec_h, vocab, dec_device);
         let token_embd_w =
-            Tensor::<B, 2>::from_data(TensorData::new(emb_data, [vocab, dec_h]), device);
-        let dec_final_norm_w = load_1d(gguf, "dec.final_norm.weight", dec_h, device)?;
+            Tensor::<D, 2>::from_data(TensorData::new(emb_data, [vocab, dec_h]), dec_device);
+        let dec_final_norm_w = load_1d(gguf, "dec.final_norm.weight", dec_h, dec_device)?;
 
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
         for i in 0..hp.dec_n_layers {
             dec_blocks.push(DecBlock {
-                norm_self_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_self.weight"), dec_h, device)?,
-                self_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.q.weight"), None, dec_h, dec_h, device)?,
-                self_k: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.k.weight"), None, dec_h, dec_h, device)?,
-                self_v: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.v.weight"), None, dec_h, dec_h, device)?,
-                self_out: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.out.weight"), None, dec_h, dec_h, device)?,
-                norm_cross_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_cross.weight"), dec_h, device)?,
-                cross_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.cross_attn.q.weight"), None, dec_h, dec_h, device)?,
-                cross_k_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.k.weight"), dec_h, dec_h, device)?,
-                cross_v_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.v.weight"), dec_h, dec_h, device)?,
-                cross_out: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.cross_attn.out.weight"), None, dec_h, dec_h, device)?,
-                norm_ffn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_ffn.weight"), dec_h, device)?,
-                ffn_fc1: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.fc1.weight"), Some(&format!("dec.blocks.{i}.ffn.fc1.bias")), dec_h, 2 * dec_ff, device)?,
-                ffn_fc2: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.fc2.weight"), Some(&format!("dec.blocks.{i}.ffn.fc2.bias")), dec_ff, dec_h, device)?,
+                norm_self_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_self.weight"), dec_h, dec_device)?,
+                self_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.q.weight"), None, dec_h, dec_h, dec_device)?,
+                self_k: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.k.weight"), None, dec_h, dec_h, dec_device)?,
+                self_v: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.v.weight"), None, dec_h, dec_h, dec_device)?,
+                self_out: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.out.weight"), None, dec_h, dec_h, dec_device)?,
+                norm_cross_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_cross.weight"), dec_h, dec_device)?,
+                cross_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.cross_attn.q.weight"), None, dec_h, dec_h, dec_device)?,
+                cross_k_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.k.weight"), dec_h, dec_h, dec_device)?,
+                cross_v_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.v.weight"), dec_h, dec_h, dec_device)?,
+                cross_out: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.cross_attn.out.weight"), None, dec_h, dec_h, dec_device)?,
+                norm_ffn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_ffn.weight"), dec_h, dec_device)?,
+                ffn_fc1: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.fc1.weight"), Some(&format!("dec.blocks.{i}.ffn.fc1.bias")), dec_h, 2 * dec_ff, dec_device)?,
+                ffn_fc2: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.fc2.weight"), Some(&format!("dec.blocks.{i}.ffn.fc2.bias")), dec_ff, dec_h, dec_device)?,
             });
         }
 
@@ -697,7 +701,8 @@ pub(crate) fn trim_repetition_at_budget_stop(ids: &mut Vec<i32>) {
 
 pub struct Moonshine<B: Backend> {
     hp: MoonshineHParams,
-    weights: MoonshineWeights<B>,
+    weights: MoonshineWeights<B, Cpu>,
+    dec_device: <Cpu as Backend>::Device,
     tok: Tokenizer,
     device: B::Device,
 }
@@ -705,11 +710,13 @@ pub struct Moonshine<B: Backend> {
 impl<B: Backend> Moonshine<B> {
     pub fn load(gguf: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
         let hp = MoonshineHParams::from_gguf(gguf)?;
-        let weights = MoonshineWeights::load(gguf, &hp, device)?;
+        let dec_device = <Cpu as Backend>::Device::default();
+        let weights = MoonshineWeights::load(gguf, &hp, device, &dec_device)?;
         let tok = Tokenizer::from_gguf(gguf)?;
         Ok(Self {
             hp,
             weights,
+            dec_device,
             tok,
             device: device.clone(),
         })
@@ -814,6 +821,7 @@ impl<B: Backend> Moonshine<B> {
         enc_out: Tensor<B, 2>,
         max_tokens_override: Option<usize>,
     ) -> Result<Vec<i32>, SessionError> {
+        let enc_out = crate::to_backend::<2, B, Cpu>(enc_out, &self.dec_device);
         let [t_enc, _] = enc_out.dims();
         let n_layers = self.hp.dec_n_layers;
         let d_model = self.hp.dec_d_model;
@@ -841,8 +849,8 @@ impl<B: Backend> Moonshine<B> {
             cross_v_cache.push(crate::contiguous(cv));
         }
 
-        let mut self_k_cache: Vec<Option<Tensor<B, 3>>> = vec![None; n_layers];
-        let mut self_v_cache: Vec<Option<Tensor<B, 3>>> = vec![None; n_layers];
+        let mut self_k_cache: Vec<Option<Tensor<Cpu, 3>>> = vec![None; n_layers];
+        let mut self_v_cache: Vec<Option<Tensor<Cpu, 3>>> = vec![None; n_layers];
 
         let max_pos = match max_tokens_override {
             Some(m) if m > 0 => m.min(self.hp.dec_max_position_embeddings),
@@ -854,7 +862,7 @@ impl<B: Backend> Moonshine<B> {
         let mut repeating = false;
 
         for pos in 0..max_pos {
-            let idx = Tensor::<B, 1, Int>::from_data(TensorData::new(vec![cur_token], [1]), &self.device);
+            let idx = Tensor::<Cpu, 1, Int>::from_data(TensorData::new(vec![cur_token], [1]), &self.dec_device);
             let mut h = self.weights.token_embd_w.clone().select(0, idx);
 
             for (il, blk) in self.weights.dec_blocks.iter().enumerate() {
@@ -870,8 +878,8 @@ impl<B: Backend> Moonshine<B> {
                     .reshape([1, n_heads, head_dim])
                     .swap_dims(0, 1);
 
-                let q = apply_partial_rope(q, pos, rot_dim, self.hp.rope_theta, &self.device);
-                let k_new = apply_partial_rope(k_new, pos, rot_dim, self.hp.rope_theta, &self.device);
+                let q = apply_partial_rope(q, pos, rot_dim, self.hp.rope_theta, &self.dec_device);
+                let k_new = apply_partial_rope(k_new, pos, rot_dim, self.hp.rope_theta, &self.dec_device);
 
                 let k_all = match self_k_cache[il].take() {
                     Some(prev) => Tensor::cat(vec![prev, k_new], 1),

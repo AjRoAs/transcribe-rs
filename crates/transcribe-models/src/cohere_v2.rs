@@ -15,6 +15,7 @@ use std::time::Instant;
 use burn::tensor::activation::sigmoid;
 use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
+use transcribe_core::backend::Cpu;
 use crate::{conv1d, conv2d};
 use burn::tensor::ops::ConvOptions;
 use burn::tensor::{Int, Tensor, TensorData};
@@ -1217,15 +1218,17 @@ struct BoundaryBlockV2<B: Backend> {
     pw_b: Tensor<B, 1>,
 }
 
-struct WeightsV2<B: Backend> {
+/// Encoder-side weights live on `B`; decoder weights on `D` (the host backend
+/// in practice, see [`crate::to_backend`]).
+struct WeightsV2<B: Backend, D: Backend> {
     pre_encode: PreEncodeV2<B>,
     enc_blocks: Vec<EncBlockV2<B>>,
     enc_final_norm: Tensor<B, 1>,
     enc_dec_proj_t: Tensor<B, 2>,
-    dec_embed: Tensor<B, 2>,                           // [V, D]
-    dec_embed_t: crate::fast_linear::FastLinear<B>,    // [D, V]
-    dec_blocks: Vec<DecBlockV2<B>>,
-    dec_final_norm: Tensor<B, 1>,
+    dec_embed: Tensor<D, 2>,                           // [V, D]
+    dec_embed_t: crate::fast_linear::FastLinear<D>,    // [D, V]
+    dec_blocks: Vec<DecBlockV2<D>>,
+    dec_final_norm: Tensor<D, 1>,
 
     ctc_w_t: Tensor<B, 2>,
     ctc_b: Tensor<B, 1>,
@@ -1247,7 +1250,12 @@ fn subsample_stage(l: usize, hp: &HParams) -> usize {
     (q + 1).max(0) as usize
 }
 
-fn load_weights<B: Backend>(g: &GgufFile, hp: &HParams, dev: &B::Device) -> Result<WeightsV2<B>, SessionError> {
+fn load_weights<B: Backend, D: Backend>(
+    g: &GgufFile,
+    hp: &HParams,
+    dev: &B::Device,
+    dec_dev: &D::Device,
+) -> Result<WeightsV2<B, D>, SessionError> {
     let c = hp.sub_channels;
     let k = hp.sub_kernel;
     let d = hp.enc_d_model;
@@ -1347,35 +1355,35 @@ fn load_weights<B: Backend>(g: &GgufFile, hp: &HParams, dev: &B::Device) -> Resu
     let enc_dec_proj_t = load_linear_t(g, "enc_dec_proj.weight", d, dm, dev)?;
 
     let emb_v = g.load_f32("dec.embed.token.weight")?;
-    let dec_embed_t = crate::fast_linear::FastLinear::from_row_major(&emb_v, None, dm, v, dev);
-    let dec_embed = Tensor::<B, 2>::from_data(TensorData::new(emb_v, [v, dm]), dev);
+    let dec_embed_t = crate::fast_linear::FastLinear::from_row_major(&emb_v, None, dm, v, dec_dev);
+    let dec_embed = Tensor::<D, 2>::from_data(TensorData::new(emb_v, [v, dm]), dec_dev);
 
     let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
     for i in 0..hp.dec_n_layers {
         dec_blocks.push(DecBlockV2 {
-            norm_self_w: load_1d(g, &format!("dec.blocks.{i}.norm_self.weight"), dm, dev)?,
-            self_q: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.self_attn.q.weight"), None, dm, qd, dev)?,
-            self_k: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.self_attn.k.weight"), None, dm, kvd, dev)?,
-            self_v: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.self_attn.v.weight"), None, dm, kvd, dev)?,
-            self_o: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.self_attn.out.weight"), None, qd, dm, dev)?,
-            self_q_norm: load_1d(g, &format!("dec.blocks.{i}.self_attn.q_norm.weight"), dhd, dev)?,
-            self_k_norm: load_1d(g, &format!("dec.blocks.{i}.self_attn.k_norm.weight"), dhd, dev)?,
+            norm_self_w: load_1d(g, &format!("dec.blocks.{i}.norm_self.weight"), dm, dec_dev)?,
+            self_q: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.self_attn.q.weight"), None, dm, qd, dec_dev)?,
+            self_k: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.self_attn.k.weight"), None, dm, kvd, dec_dev)?,
+            self_v: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.self_attn.v.weight"), None, dm, kvd, dec_dev)?,
+            self_o: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.self_attn.out.weight"), None, qd, dm, dec_dev)?,
+            self_q_norm: load_1d(g, &format!("dec.blocks.{i}.self_attn.q_norm.weight"), dhd, dec_dev)?,
+            self_k_norm: load_1d(g, &format!("dec.blocks.{i}.self_attn.k_norm.weight"), dhd, dec_dev)?,
 
-            norm_cross_w: load_1d(g, &format!("dec.blocks.{i}.norm_cross.weight"), dm, dev)?,
-            cross_q: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.cross_attn.q.weight"), None, dm, qd, dev)?,
-            cross_k_w_t: load_linear_t(g, &format!("dec.blocks.{i}.cross_attn.k.weight"), dm, qd, dev)?,
-            cross_v_w_t: load_linear_t(g, &format!("dec.blocks.{i}.cross_attn.v.weight"), dm, qd, dev)?,
-            cross_o: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.cross_attn.out.weight"), None, qd, dm, dev)?,
-            cross_q_norm: load_1d(g, &format!("dec.blocks.{i}.cross_attn.q_norm.weight"), dhd, dev)?,
-            cross_k_norm: load_1d(g, &format!("dec.blocks.{i}.cross_attn.k_norm.weight"), dhd, dev)?,
+            norm_cross_w: load_1d(g, &format!("dec.blocks.{i}.norm_cross.weight"), dm, dec_dev)?,
+            cross_q: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.cross_attn.q.weight"), None, dm, qd, dec_dev)?,
+            cross_k_w_t: load_linear_t(g, &format!("dec.blocks.{i}.cross_attn.k.weight"), dm, qd, dec_dev)?,
+            cross_v_w_t: load_linear_t(g, &format!("dec.blocks.{i}.cross_attn.v.weight"), dm, qd, dec_dev)?,
+            cross_o: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.cross_attn.out.weight"), None, qd, dm, dec_dev)?,
+            cross_q_norm: load_1d(g, &format!("dec.blocks.{i}.cross_attn.q_norm.weight"), dhd, dec_dev)?,
+            cross_k_norm: load_1d(g, &format!("dec.blocks.{i}.cross_attn.k_norm.weight"), dhd, dec_dev)?,
 
-            norm_ff_w: load_1d(g, &format!("dec.blocks.{i}.norm_ff.weight"), dm, dev)?,
-            ff_gate: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.ffn.gate_proj.weight"), None, dm, dff, dev)?,
-            ff_up: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.ffn.up_proj.weight"), None, dm, dff, dev)?,
-            ff_down: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.ffn.down_proj.weight"), None, dff, dm, dev)?,
+            norm_ff_w: load_1d(g, &format!("dec.blocks.{i}.norm_ff.weight"), dm, dec_dev)?,
+            ff_gate: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.ffn.gate_proj.weight"), None, dm, dff, dec_dev)?,
+            ff_up: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.ffn.up_proj.weight"), None, dm, dff, dec_dev)?,
+            ff_down: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.ffn.down_proj.weight"), None, dff, dm, dec_dev)?,
         });
     }
-    let dec_final_norm = load_1d(g, "dec.final_norm.weight", dm, dev)?;
+    let dec_final_norm = load_1d(g, "dec.final_norm.weight", dm, dec_dev)?;
 
     let ctc_w_t = load_linear_t(g, "ts.ctc.weight", d, hp.ctc_n_classes, dev)?;
     let ctc_b = load_1d(g, "ts.ctc.bias", hp.ctc_n_classes, dev)?;
@@ -1498,8 +1506,8 @@ struct EncoderOut<B: Backend> {
     t_full: usize,
 }
 
-fn run_encoder<B: Backend>(
-    w: &WeightsV2<B>,
+fn run_encoder<B: Backend, D: Backend>(
+    w: &WeightsV2<B, D>,
     hp: &HParams,
     mel: &[f32],
     n_frames: usize,
@@ -1722,7 +1730,11 @@ fn repeat_kv<B: Backend>(x: Tensor<B, 3>, n_rep: usize) -> Tensor<B, 3> {
     x.unsqueeze_dim::<4>(1).repeat_dim(1, n_rep).reshape([h_kv * n_rep, t, hd])
 }
 
-fn precompute_cross_kv<B: Backend>(enc_out: &Tensor<B, 2>, w: &WeightsV2<B>, hp: &HParams) -> Vec<CrossKvV2<B>> {
+fn precompute_cross_kv<B: Backend, D: Backend>(
+    enc_out: &Tensor<D, 2>,
+    w: &WeightsV2<B, D>,
+    hp: &HParams,
+) -> Vec<CrossKvV2<D>> {
     let t_enc = enc_out.dims()[0];
     let nh = hp.dec_n_heads;
     let hd = hp.dec_head_dim;
@@ -1737,15 +1749,15 @@ fn precompute_cross_kv<B: Backend>(enc_out: &Tensor<B, 2>, w: &WeightsV2<B>, hp:
         .collect()
 }
 
-fn decoder_step<B: Backend>(
+fn decoder_step<B: Backend, D: Backend>(
     tokens: &[i32],
     n_past: usize,
-    w: &WeightsV2<B>,
+    w: &WeightsV2<B, D>,
     hp: &HParams,
-    self_kv: &mut [SelfKvV2<B>],
-    cross_kv: &[CrossKvV2<B>],
-    dev: &B::Device,
-) -> Tensor<B, 2> {
+    self_kv: &mut [SelfKvV2<D>],
+    cross_kv: &[CrossKvV2<D>],
+    dev: &D::Device,
+) -> Tensor<D, 2> {
     let n_tok = tokens.len();
     let nh = hp.dec_n_heads;
     let nh_kv = hp.dec_n_kv_heads;
@@ -1753,12 +1765,12 @@ fn decoder_step<B: Backend>(
     let hd = hp.dec_head_dim;
     let scale = (hd as f32).powf(-0.5);
 
-    let tok_idx = Tensor::<B, 1, Int>::from_data(TensorData::new(tokens.to_vec(), [n_tok]), dev);
+    let tok_idx = Tensor::<D, 1, Int>::from_data(TensorData::new(tokens.to_vec(), [n_tok]), dev);
     let mut x = w.dec_embed.clone().select(0, tok_idx);
 
     let (cos_v, sin_v) = rope_tables(hp.dec_rope_theta, hd, n_past, n_tok);
-    let cos = Tensor::<B, 3>::from_data(TensorData::new(cos_v, [1, n_tok, hd]), dev);
-    let sin = Tensor::<B, 3>::from_data(TensorData::new(sin_v, [1, n_tok, hd]), dev);
+    let cos = Tensor::<D, 3>::from_data(TensorData::new(cos_v, [1, n_tok, hd]), dev);
+    let sin = Tensor::<D, 3>::from_data(TensorData::new(sin_v, [1, n_tok, hd]), dev);
 
     let causal_mask = if n_tok > 1 {
         let n_kv = n_past + n_tok;
@@ -1770,7 +1782,7 @@ fn decoder_step<B: Backend>(
                 }
             }
         }
-        Some(Tensor::<B, 3>::from_data(TensorData::new(m, [1, n_tok, n_kv]), dev))
+        Some(Tensor::<D, 3>::from_data(TensorData::new(m, [1, n_tok, n_kv]), dev))
     } else {
         None
     };
@@ -1850,15 +1862,17 @@ pub struct CohereV2<B: Backend> {
     hp: HParams,
     text: TextProcessor,
     mel: MelFrontend,
-    weights: WeightsV2<B>,
+    weights: WeightsV2<B, Cpu>,
     device: B::Device,
+    dec_device: <Cpu as Backend>::Device,
 }
 
 impl<B: Backend> CohereV2<B> {
     pub fn load(gguf: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
         let hp = read_hparams(gguf)?;
         let text = TextProcessor::load(gguf)?;
-        let weights = load_weights(gguf, &hp, device)?;
+        let dec_device = <Cpu as Backend>::Device::default();
+        let weights = load_weights(gguf, &hp, device, &dec_device)?;
 
         let mut mel_cfg = MelConfig {
             sample_rate: hp.fe_sample_rate,
@@ -1888,6 +1902,7 @@ impl<B: Backend> CohereV2<B> {
             mel,
             weights,
             device: device.clone(),
+            dec_device,
         })
     }
 
@@ -1982,8 +1997,9 @@ impl<B: Backend> Session for CohereV2<B> {
                 &self.device,
             );
 
-            let cross_kv = precompute_cross_kv(&enc.enc_dec_valid, &self.weights, &self.hp);
-            let mut self_kv: Vec<SelfKvV2<B>> = (0..self.hp.dec_n_layers)
+            let enc_dec = crate::to_backend::<2, B, Cpu>(enc.enc_dec_valid.clone(), &self.dec_device);
+            let cross_kv = precompute_cross_kv(&enc_dec, &self.weights, &self.hp);
+            let mut self_kv: Vec<SelfKvV2<Cpu>> = (0..self.hp.dec_n_layers)
                 .map(|_| SelfKvV2 { k: None, v: None })
                 .collect();
 
@@ -1994,7 +2010,7 @@ impl<B: Backend> Session for CohereV2<B> {
                 &self.hp,
                 &mut self_kv,
                 &cross_kv,
-                &self.device,
+                &self.dec_device,
             );
             let mut next_tok = argmax_last_row(logits);
             let mut generated = Vec::new();
@@ -2010,7 +2026,7 @@ impl<B: Backend> Session for CohereV2<B> {
                     &self.hp,
                     &mut self_kv,
                     &cross_kv,
-                    &self.device,
+                    &self.dec_device,
                 );
                 n_past += 1;
                 next_tok = argmax_last_row(logits);

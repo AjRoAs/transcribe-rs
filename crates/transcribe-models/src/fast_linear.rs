@@ -306,6 +306,25 @@ pub(crate) fn matmul_f32_f16_cpu(
     out
 }
 
+/// `y = x @ W^T + bias` with full-precision weights `w: [n, k]` (row-major).
+pub(crate) fn matmul_f32_f32_cpu(
+    x: &[f32],
+    m: usize,
+    k: usize,
+    w: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+) -> Vec<f32> {
+    if m > 16 {
+        return gemm_cpu(x, m, k, WRef::F32(w), n, bias);
+    }
+    let mut out = vec![0.0f32; m * n];
+    for (xr, yr) in x.chunks(k).zip(out.chunks_mut(n)) {
+        matvec_add(w, bias, xr, n, k, yr);
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Cache-blocked multi-row GEMM (encoders, prefill, im2col convolutions)
 // ---------------------------------------------------------------------------
@@ -524,9 +543,18 @@ pub(crate) fn gemm_cpu(
     out
 }
 
+/// Host weight storage for [`FastLinear`], row-major `[out_dim, in_dim]`.
+pub(crate) enum HostW {
+    /// Every weight is exactly representable in half precision (F16 GGUFs):
+    /// half the memory traffic, identical results.
+    F16(Vec<f16>),
+    /// Anything else (F32, dequantized Q4/Q5/Q8...) keeps full precision.
+    F32(Vec<f32>),
+}
+
 pub(crate) enum FastLinear<B: Backend> {
     Cpu {
-        w_f16: Vec<f16>,
+        w: HostW,
         bias: Option<Vec<f32>>,
         in_dim: usize,
         out_dim: usize,
@@ -547,9 +575,14 @@ impl<B: Backend> FastLinear<B> {
         device: &B::Device,
     ) -> Self {
         if is_cpu_backend::<B>() {
-            let w_f16: Vec<f16> = w.par_iter().map(|&v| f16::from_f32(v)).collect();
+            let exact = w.par_iter().all(|&v| f16::from_f32(v).to_f32() == v);
+            let w = if exact {
+                HostW::F16(w.par_iter().map(|&v| f16::from_f32(v)).collect())
+            } else {
+                HostW::F32(w.to_vec())
+            };
             Self::Cpu {
-                w_f16,
+                w,
                 bias,
                 in_dim,
                 out_dim,
@@ -598,7 +631,7 @@ impl<B: Backend> FastLinear<B> {
     pub(crate) fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
         match self {
             Self::Cpu {
-                w_f16,
+                w,
                 bias,
                 in_dim,
                 out_dim,
@@ -606,8 +639,9 @@ impl<B: Backend> FastLinear<B> {
                 let [m, k] = x.dims();
                 debug_assert_eq!(k, *in_dim);
                 let device = x.device();
-                let y = with_host_slice(&x, |xs| {
-                    matmul_f32_f16_cpu(xs, m, k, w_f16, *out_dim, bias.as_deref())
+                let y = with_host_slice(&x, |xs| match w {
+                    HostW::F16(w) => matmul_f32_f16_cpu(xs, m, k, w, *out_dim, bias.as_deref()),
+                    HostW::F32(w) => matmul_f32_f32_cpu(xs, m, k, w, *out_dim, bias.as_deref()),
                 });
                 Tensor::from_data(TensorData::new(y, [m, *out_dim]), &device)
             }
@@ -618,6 +652,41 @@ impl<B: Backend> FastLinear<B> {
                     None => y,
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_is_f16_only_when_exact() {
+        let dev = Default::default();
+        let exact = [0.5f32, -1.25, 3.0, 0.0, 2.0, -0.75];
+        let inexact = [0.1f32, -1.25, 3.0, 0.0, 2.0, -0.75];
+        let a = FastLinear::<Cpu>::from_row_major(&exact, None, 3, 2, &dev);
+        let b = FastLinear::<Cpu>::from_row_major(&inexact, None, 3, 2, &dev);
+        assert!(matches!(a, FastLinear::Cpu { w: HostW::F16(_), .. }));
+        assert!(matches!(b, FastLinear::Cpu { w: HostW::F32(_), .. }));
+        // Full-precision path: y = x @ W^T as computed in f32.
+        let x = Tensor::<Cpu, 2>::from_data(TensorData::new(vec![1.0f32, 2.0, 3.0], [1, 3]), &dev);
+        let y: Vec<f32> = b.forward(x).into_data().into_vec().unwrap();
+        let want = [0.1f32 - 2.5 + 9.0, 4.0 - 2.25];
+        assert!((y[0] - want[0]).abs() < 1e-6 && (y[1] - want[1]).abs() < 1e-6, "{y:?}");
+    }
+
+    #[test]
+    fn f32_and_f16_paths_agree_on_exact_weights() {
+        let (k, n) = (40usize, 70usize);
+        let w: Vec<f32> = (0..n * k).map(|i| ((i * 37 % 64) as f32 - 32.0) / 16.0).collect();
+        let w16: Vec<f16> = w.iter().map(|&v| f16::from_f32(v)).collect();
+        for m in [1usize, 5, 40] {
+            let x: Vec<f32> = (0..m * k).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05).collect();
+            let a = matmul_f32_f16_cpu(&x, m, k, &w16, n, None);
+            let b = matmul_f32_f32_cpu(&x, m, k, &w, n, None);
+            let d = a.iter().zip(&b).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
+            assert!(d < 1e-3, "m={m} max diff {d}");
         }
     }
 }

@@ -304,8 +304,55 @@ pub(crate) fn conv_fast_path<B: Backend>(
         // Narrow patches (e.g. a 3x3 stem over one channel) stay faster in burn's direct loop.
         c * kh * kw >= 32 && work >= (1 << 20)
     } else {
+        // Narrow-patch stems (one input channel) crawl in cubecl's direct
+        // kernel: 48 ms for a 1->256 3x3 stride-2 stem over 1056x80, against
+        // a few ms on the host including the upload of the result.
         work >= GPU_HOST_CONV_MADS
+            || (gpu_conv_rewrites() && c * kh * kw < 32 && out_positions * o >= (1 << 20))
     }
+}
+
+/// Whether GPU convolutions may be rewritten (narrow stems on the host,
+/// pointwise convs as matmul). `TRANSCRIBE_GPU_CONV=direct` keeps cubecl's
+/// direct kernel for A/B runs.
+pub(crate) fn gpu_conv_rewrites() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TRANSCRIBE_GPU_CONV").as_deref() != Ok("direct"))
+}
+
+/// Whether a dense pointwise (1x1, stride 1, no padding) convolution should
+/// run as a matmul: on device backends the matmul kernel is several times
+/// faster than the direct convolution for the same arithmetic.
+pub(crate) fn pointwise_as_matmul<B: Backend>(
+    kernel: [usize; 2],
+    stride: [usize; 2],
+    padding: [usize; 2],
+    groups: usize,
+) -> bool {
+    !is_cpu_backend::<B>()
+        && gpu_conv_rewrites()
+        && groups == 1
+        && kernel == [1, 1]
+        && stride == [1, 1]
+        && padding == [0, 0]
+}
+
+/// Pointwise convolution as `[N*H*W, C] @ W^T`.
+/// `x: [N, C, H, W]`, `weight: [O, C, 1, 1]` -> `[N, O, H, W]`.
+pub(crate) fn pointwise_conv2d<B: Backend>(
+    x: Tensor<B, 4>,
+    weight: Tensor<B, 4>,
+    bias: Option<Tensor<B, 1>>,
+) -> Tensor<B, 4> {
+    let [n, c, h, w] = x.dims();
+    let o = weight.dims()[0];
+    let rows = x.permute([0, 2, 3, 1]).reshape([n * h * w, c]);
+    let w_t = weight.reshape([o, c]).transpose().reshape([c, o]);
+    let mut y = rows.matmul(w_t);
+    if let Some(b) = bias {
+        y = y + b.unsqueeze_dim::<2>(0);
+    }
+    y.reshape([n, h, w, o]).permute([0, 3, 1, 2]).reshape([n, o, h, w])
 }
 
 /// Dense 2-D convolution on the host: tiled im2col + cache-blocked GEMM.
@@ -509,6 +556,34 @@ mod tests {
             .reshape([nb, nh, ctx, pos_len])
             .slice([0..nb, 0..nh, 0..ctx, 0..ctx]);
         assert_eq!(max_diff(shaw_rel_shift(bd, ctx), want), 0.0);
+    }
+
+    /// Needs a GPU adapter: `cargo test -- --ignored gpu_conv_rewrites_match_direct`.
+    #[test]
+    #[ignore]
+    fn gpu_conv_rewrites_match_direct() {
+        use transcribe_core::backend::Gpu;
+        transcribe_core::backend::init_gpu();
+        let dev = Default::default();
+        let g = |v: Tensor<Cpu, 4>| Tensor::<Gpu, 4>::from_data(v.into_data(), &dev);
+        let diff = |a: Tensor<Gpu, 4>, b: Tensor<Gpu, 4>| {
+            let av: Vec<f32> = a.into_data().into_vec().unwrap();
+            let bv: Vec<f32> = b.into_data().into_vec().unwrap();
+            av.iter().zip(&bv).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+        };
+        // Pointwise conv as matmul.
+        let (x, w) = (g(t([1, 24, 30, 11], 51)), g(t([40, 24, 1, 1], 52)));
+        let b = Tensor::<Gpu, 1>::from_data(t([40], 53).into_data(), &dev);
+        let want = burn::tensor::module::conv2d(x.clone(), w.clone(), Some(b.clone()), ConvOptions::new([1, 1], [0, 0], [1, 1], 1));
+        let d = diff(pointwise_conv2d(x, w, Some(b)), want);
+        assert!(d < 1e-3, "pointwise max diff {d}");
+        // Narrow stem on the host.
+        let (x, w) = (g(t([1, 1, 300, 80], 54)), g(t([64, 1, 3, 3], 55)));
+        let opt = ConvOptions::new([2, 2], [1, 1], [1, 1], 1);
+        assert!(conv_fast_path::<Gpu>(150 * 40, [64, 1, 3, 3], [1, 1], 1) == false);
+        let want = burn::tensor::module::conv2d(x.clone(), w.clone(), None, opt.clone());
+        let d = diff(conv2d_host(x, w, None, &opt), want);
+        assert!(d < 1e-3, "stem max diff {d}");
     }
 
     #[test]

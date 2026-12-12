@@ -67,6 +67,11 @@ pub(crate) fn conv1d<B: Backend>(
         let [n, o, _, t_out] = y.dims();
         return y.reshape([n, o, t_out]);
     }
+    if fast_ops::pointwise_as_matmul::<B>([1, k], [1, options.stride[0]], [0, options.padding[0]], options.groups) {
+        let y = fast_ops::pointwise_conv2d(x.unsqueeze_dim::<4>(2), weight.unsqueeze_dim::<4>(2), bias);
+        let [n, o, _, t_out] = y.dims();
+        return y.reshape([n, o, t_out]);
+    }
     let y = burn::tensor::module::conv1d(x, weight, bias, options);
     let dims = y.dims();
     y.reshape(dims)
@@ -90,6 +95,9 @@ pub(crate) fn conv2d<B: Backend>(
         + 1;
     if fast_ops::conv_fast_path::<B>(n * oh * ow, wd, options.dilation, options.groups) {
         return fast_ops::conv2d_host(x, weight, bias, &options);
+    }
+    if fast_ops::pointwise_as_matmul::<B>([wd[2], wd[3]], options.stride, options.padding, options.groups) {
+        return fast_ops::pointwise_conv2d(x, weight, bias);
     }
     let y = burn::tensor::module::conv2d(x, weight, bias, options);
     let dims = y.dims();
