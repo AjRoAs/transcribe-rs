@@ -26,4 +26,4 @@ Leaderboard entries that are API-only (yoob, Zoom scribe, ElevenLabs scribe, Ott
 
 ## How to add one
 
-Follow `skills/port-cpp-ml-lib-to-rust` workflow in reverse: write a PyTorch/NeMo reference that dumps per-layer activations for a fixed clip, port layer by layer comparing against those dumps (the way `gigaam` and `voxtral` were brought to parity), then add a converter that writes the GGUF keys the loader reads.
+Write a PyTorch/NeMo reference that dumps per-layer activations for a fixed clip, port layer by layer comparing against those dumps (the way `gigaam` and `voxtral` were brought to parity), then add a converter that writes the GGUF keys the loader reads.
