@@ -1102,14 +1102,7 @@ pub mod longform {
 
 #[inline]
 fn matvec_add(w: &[f32], x: &[f32], b: &[f32], rows: usize, cols: usize, out: &mut [f32]) {
-    for r in 0..rows {
-        let row = &w[r * cols..(r + 1) * cols];
-        let mut acc = b[r];
-        for c in 0..cols {
-            acc += row[c] * x[c];
-        }
-        out[r] = acc;
-    }
+    crate::fast_linear::matvec_add(w, Some(b), x, rows, cols, out);
 }
 
 fn predictor_step(
@@ -1132,11 +1125,9 @@ fn predictor_step(
         for r in 0..4 * h_dim {
             let wx_r = &layer.wx[r * h_dim..(r + 1) * h_dim];
             let wh_r = &layer.wh[r * h_dim..(r + 1) * h_dim];
-            let mut acc = layer.b[r];
-            for c in 0..h_dim {
-                acc += wx_r[c] * x[c] + wh_r[c] * ph[c];
-            }
-            gates[r] = acc;
+            gates[r] = layer.b[r]
+                + crate::fast_linear::dot(wx_r, &x)
+                + crate::fast_linear::dot(wh_r, ph);
         }
         for j in 0..h_dim {
             let i_g = 1.0 / (1.0 + (-gates[j]).exp());
@@ -1154,12 +1145,12 @@ fn predictor_step(
 }
 
 fn precompute_enc_proj(joint: &HostJoint, enc_out: &[f32], t_enc: usize) -> Vec<f32> {
+    use rayon::prelude::*;
     let mut out = vec![0.0f32; t_enc * joint.joint_h];
-    for t in 0..t_enc {
+    out.par_chunks_mut(joint.joint_h).enumerate().for_each(|(t, dst)| {
         let frame = &enc_out[t * joint.d_enc..(t + 1) * joint.d_enc];
-        let dst = &mut out[t * joint.joint_h..(t + 1) * joint.joint_h];
         matvec_add(&joint.enc_w, frame, &joint.enc_b, joint.joint_h, joint.d_enc, dst);
-    }
+    });
     out
 }
 

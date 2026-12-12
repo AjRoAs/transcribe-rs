@@ -434,20 +434,11 @@ impl<B: Backend> EncBlock<B> {
         let e_sub = self.attn_rel_pos_emb.clone().select(0, pos_rows.clone());
         let e_sub_t = e_sub.transpose().unsqueeze_dim::<3>(0).unsqueeze_dim::<4>(0);
         let bd = q.mm(e_sub_t);
-        let pos_len = 2 * ctx - 1;
-        let zeros = Tensor::<B, 4>::zeros([n_blocks, n_heads, ctx, 1], device);
-        let pos_attn = Tensor::cat(vec![zeros, bd], 3)
-            .reshape([n_blocks, n_heads, pos_len + 1, ctx])
-            .slice([0..n_blocks, 0..n_heads, 1..(pos_len + 1), 0..ctx])
-            .reshape([n_blocks, n_heads, ctx, pos_len])
-            .slice([0..n_blocks, 0..n_heads, 0..ctx, 0..ctx]);
+        let pos_attn = crate::fast_ops::shaw_rel_shift(bd, ctx);
 
         let scores = (kq + pos_attn) * scale + pad_mask.clone();
         let attn = softmax(scores, 3);
-        let out = attn
-            .mm(v)
-            .swap_dims(1, 2)
-            .reshape([t_pad, inner_dim]);
+        let out = crate::contiguous(attn.mm(v).swap_dims(1, 2)).reshape([t_pad, inner_dim]);
         let out = if t_pad > t_enc {
             out.slice([0..t_enc, 0..inner_dim])
         } else {
@@ -467,7 +458,7 @@ impl<B: Backend> EncBlock<B> {
         let val = h.slice([0..t_in, inner_dim..2 * inner_dim]);
         let h = gate * sigmoid(val);
 
-        let h = h.transpose().unsqueeze_dim::<3>(0);
+        let h = crate::contiguous(h.transpose()).unsqueeze_dim::<3>(0);
         let h = conv1d(
             h,
             self.conv_dw_w.clone(),

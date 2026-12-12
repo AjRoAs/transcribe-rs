@@ -422,6 +422,33 @@ fn dot_f32_f32(x: &[f32], w: &[f32], use_avx2: bool) -> f32 {
     x.iter().zip(w.iter()).map(|(a, b)| a * b).sum()
 }
 
+/// Dot product with runtime AVX2/FMA dispatch (scalar `sum()` cannot be
+/// vectorized by the compiler: float addition is not associative).
+#[inline]
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    dot_f32_f32(a, b, has_avx2_fma())
+}
+
+/// `y = W x + bias` for a host-side row-major `w: [rows, cols]`.
+/// Rows are spread over the Rayon pool once the product is large enough to
+/// pay for the fork.
+pub(crate) fn matvec_add(w: &[f32], bias: Option<&[f32]>, x: &[f32], rows: usize, cols: usize, y: &mut [f32]) {
+    let use_avx2 = has_avx2_fma();
+    let row = |r: usize| bias.map_or(0.0, |b| b[r]) + dot_f32_f32(&w[r * cols..(r + 1) * cols], &x[..cols], use_avx2);
+    if rows * cols >= (1 << 19) {
+        y[..rows].par_chunks_mut(64).enumerate().for_each(|(ci, ys)| {
+            for (j, o) in ys.iter_mut().enumerate() {
+                *o = row(ci * 64 + j);
+            }
+        });
+    } else {
+        for (r, o) in y[..rows].iter_mut().enumerate() {
+            *o = row(r);
+        }
+    }
+}
+
 /// Serial `out_blk[rows, n] = x_blk[rows, k] @ W^T + bias` for one row block
 /// small enough to stay in cache while every weight row streams past once.
 pub(crate) fn gemm_block_serial(

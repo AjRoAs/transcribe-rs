@@ -126,25 +126,34 @@ pub(crate) fn tensor_from_row_major_t<B: Backend>(
     Tensor::from_data(TensorData::new(t, [in_dim, out_dim]), device)
 }
 
-/// Materialize a contiguous `[cols, rows]` transpose from a `[rows, cols]` tensor.
-#[inline]
 /// Materialize a (possibly lazily permuted) tensor in standard layout on the
-/// CPU backend. `burn-ndarray` re-packs a strided operand on every `matmul`,
-/// so a view reused across decode steps should be compacted once. No-op on
-/// other backends.
+/// CPU backend. burn-ndarray compacts strided arrays through ndarray's
+/// dynamic-dimension iterator (several ns per element) whenever one is
+/// reshaped or concatenated; this does the same copy with raw strides and all
+/// cores. No-op for tensors already in standard layout and on other backends.
 pub(crate) fn contiguous<const D: usize, B: Backend>(t: Tensor<B, D>) -> Tensor<B, D> {
     if !fast_linear::is_cpu_backend::<B>() {
         return t;
     }
     let dims = t.dims();
     let device = t.device();
-    let data = fast_linear::with_host_slice(&t, <[f32]>::to_vec);
-    Tensor::from_data(burn::tensor::TensorData::new(data, dims), &device)
+    let data = fast_linear::with_host_array(&t, |v| {
+        if v.is_standard_layout() {
+            None
+        } else {
+            Some(fast_ops::strided_to_vec(v))
+        }
+    });
+    match data {
+        Some(d) => Tensor::from_data(burn::tensor::TensorData::new(d, dims), &device),
+        None => t,
+    }
 }
 
+/// Materialize a contiguous `[cols, rows]` transpose from a `[rows, cols]` tensor.
+#[inline]
 pub(crate) fn transpose_contiguous<B: Backend>(t: Tensor<B, 2>) -> Tensor<B, 2> {
-    let [r, c] = t.dims();
-    t.transpose().reshape([c, r])
+    contiguous(t.transpose())
 }
 
 pub use transcribe_core::{

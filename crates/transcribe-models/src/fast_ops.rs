@@ -123,11 +123,20 @@ fn collect_mats(v: ndarray::ArrayViewD<'_, f32>, out: &mut Vec<MatRef>) {
 /// burn.
 pub(crate) fn matmul<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tensor<B, D>) -> Tensor<B, D> {
     let (ad, bd) = (a.dims(), b.dims());
-    if D < 2 || !is_cpu_backend::<B>() || ad[..D - 2] != bd[..D - 2] || ad[D - 1] != bd[D - 2] {
+    if D < 2 || !is_cpu_backend::<B>() || ad[D - 1] != bd[D - 2] {
         return a.matmul(b);
     }
+    // Batch dims must match, or one side must be a single matrix shared by all.
+    let (na, nb): (usize, usize) = (ad[..D - 2].iter().product(), bd[..D - 2].iter().product());
+    let lead = if ad[..D - 2] == bd[..D - 2] || nb == 1 {
+        ad
+    } else if na == 1 {
+        bd
+    } else {
+        return a.matmul(b);
+    };
     let (m, k, n) = (ad[D - 2], ad[D - 1], bd[D - 1]);
-    let batches: usize = ad[..D - 2].iter().product();
+    let batches = na.max(nb);
     if batches * m * k * n == 0 {
         return a.matmul(b);
     }
@@ -135,9 +144,11 @@ pub(crate) fn matmul<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tensor<B, D
     let mut out = vec![0.0f32; batches * m * n];
     with_host_array(&a, |av| {
         with_host_array(&b, |bv| {
-            let (mut am, mut bm) = (Vec::with_capacity(batches), Vec::with_capacity(batches));
+            let (mut am, mut bm) = (Vec::with_capacity(na), Vec::with_capacity(nb));
             collect_mats(av, &mut am);
             collect_mats(bv, &mut bm);
+            let am = |i: usize| am[if na == 1 { 0 } else { i }];
+            let bm = |i: usize| bm[if nb == 1 { 0 } else { i }];
             let one = |dst: &mut [f32], x: MatRef, y: MatRef, par: gemm::Parallelism| {
                 // SAFETY: `dst` holds m*n elements; `x`/`y` describe live m*k and
                 // k*n matrices with the strides ndarray reported for them.
@@ -157,7 +168,7 @@ pub(crate) fn matmul<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tensor<B, D
             if batches >= 4 && batches * work >= (1 << 16) {
                 out.par_chunks_mut(m * n)
                     .enumerate()
-                    .for_each(|(i, dst)| one(dst, am[i], bm[i], gemm::Parallelism::None));
+                    .for_each(|(i, dst)| one(dst, am(i), bm(i), gemm::Parallelism::None));
             } else {
                 let par = if work >= (1 << 16) {
                     gemm::Parallelism::Rayon(0)
@@ -165,14 +176,95 @@ pub(crate) fn matmul<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tensor<B, D
                     gemm::Parallelism::None
                 };
                 for (i, dst) in out.chunks_mut(m * n).enumerate() {
-                    one(dst, am[i], bm[i], par);
+                    one(dst, am(i), bm(i), par);
                 }
             }
         })
     });
-    let mut dims = ad;
+    let mut dims = lead;
+    dims[D - 2] = m;
     dims[D - 1] = n;
     Tensor::from_data(TensorData::new(out, dims), &device)
+}
+
+/// Copy a strided ndarray view into a row-major `Vec`, in parallel over the
+/// outermost axis.
+pub(crate) fn strided_to_vec(v: ndarray::ArrayViewD<'_, f32>) -> Vec<f32> {
+    unsafe fn copy_rec(p: *const f32, shape: &[usize], strides: &[isize], dst: &mut [f32]) {
+        if shape.len() == 1 {
+            let s = strides[0];
+            if s == 1 {
+                std::ptr::copy_nonoverlapping(p, dst.as_mut_ptr(), shape[0]);
+            } else {
+                for (j, d) in dst.iter_mut().enumerate() {
+                    *d = *p.offset(j as isize * s);
+                }
+            }
+        } else {
+            let inner: usize = shape[1..].iter().product();
+            for (i, d) in dst.chunks_mut(inner.max(1)).enumerate() {
+                copy_rec(p.offset(i as isize * strides[0]), &shape[1..], &strides[1..], d);
+            }
+        }
+    }
+    let shape = v.shape().to_vec();
+    let strides = v.strides().to_vec();
+    let total: usize = shape.iter().product();
+    let mut out = vec![0.0f32; total];
+    if total == 0 || shape.is_empty() {
+        if let Some(x) = v.iter().next() {
+            out[0] = *x;
+        }
+        return out;
+    }
+    let base = v.as_ptr() as usize;
+    if shape.len() == 1 || total < MIN_PAR_ELEMS {
+        // SAFETY: shape/strides describe `v`, and `out` has `total` elements.
+        unsafe { copy_rec(base as *const f32, &shape, &strides, &mut out) };
+    } else {
+        let inner: usize = shape[1..].iter().product();
+        out.par_chunks_mut(inner).enumerate().for_each(|(i, d)| {
+            // SAFETY: as above; each task writes a disjoint outer slice.
+            unsafe {
+                let p = (base as *const f32).offset(i as isize * strides[0]);
+                copy_rec(p, &shape[1..], &strides[1..], d);
+            }
+        });
+    }
+    out
+}
+
+/// Shaw relative-position shift for block attention: from
+/// `bd: [n_blocks, n_heads, ctx, 2*ctx - 1]` (query x relative embeddings)
+/// to `[n_blocks, n_heads, ctx, ctx]` with `out[i][j] = bd[i][ctx - 1 - i + j]`.
+///
+/// The CPU backend gathers directly; elsewhere the classic
+/// pad / reshape / slice sequence computes the same thing in tensor ops.
+pub(crate) fn shaw_rel_shift<B: Backend>(bd: Tensor<B, 4>, ctx: usize) -> Tensor<B, 4> {
+    let [n_blocks, n_heads, _, pos_len] = bd.dims();
+    debug_assert_eq!(pos_len, 2 * ctx - 1);
+    let device = bd.device();
+    if !is_cpu_backend::<B>() {
+        let zeros = Tensor::<B, 4>::zeros([n_blocks, n_heads, ctx, 1], &device);
+        return Tensor::cat(vec![zeros, bd], 3)
+            .reshape([n_blocks, n_heads, pos_len + 1, ctx])
+            .slice([0..n_blocks, 0..n_heads, 1..(pos_len + 1), 0..ctx])
+            .reshape([n_blocks, n_heads, ctx, pos_len])
+            .slice([0..n_blocks, 0..n_heads, 0..ctx, 0..ctx]);
+    }
+    let out = with_host_slice(&bd, |src| {
+        let mut out = vec![0.0f32; n_blocks * n_heads * ctx * ctx];
+        out.par_chunks_mut(ctx * ctx)
+            .zip(src.par_chunks(ctx * pos_len))
+            .for_each(|(o, s)| {
+                for i in 0..ctx {
+                    let off = i * pos_len + ctx - 1 - i;
+                    o[i * ctx..(i + 1) * ctx].copy_from_slice(&s[off..off + ctx]);
+                }
+            });
+        out
+    });
+    Tensor::from_data(TensorData::new(out, [n_blocks, n_heads, ctx, ctx]), &device)
 }
 
 /// `a.mm(b)`: [`matmul`] as a method, so model code keeps its chaining style.
@@ -380,6 +472,43 @@ mod tests {
         let want = x.clone().matmul(y.clone());
         let d = max_diff(matmul(x, y), want);
         assert!(d < 1e-3, "4d max diff {d}");
+    }
+
+    #[test]
+    fn matmul_broadcasts_single_matrix() {
+        let q = t([3, 4, 20, 16], 21);
+        let e = t([1, 1, 16, 39], 22);
+        let want = q.clone().matmul(e.clone());
+        let got = matmul(q, e);
+        assert_eq!(got.dims(), [3, 4, 20, 39]);
+        assert!(max_diff(got, want) < 1e-3);
+    }
+
+    #[test]
+    fn contiguous_matches_permuted_view() {
+        let x = t([5, 7, 9, 11], 31).permute([2, 0, 3, 1]);
+        let want: Vec<f32> = x.clone().into_data().into_vec().unwrap();
+        let got = crate::contiguous(x);
+        assert_eq!(got.dims(), [9, 5, 11, 7]);
+        assert_eq!(got.into_data().into_vec::<f32>().unwrap(), want);
+        // Large enough for the parallel path.
+        let y = t([64, 700], 32).transpose();
+        let want: Vec<f32> = y.clone().into_data().into_vec().unwrap();
+        assert_eq!(crate::contiguous(y).into_data().into_vec::<f32>().unwrap(), want);
+    }
+
+    #[test]
+    fn shaw_rel_shift_matches_reshape_trick() {
+        let (nb, nh, ctx) = (3, 2, 7);
+        let pos_len = 2 * ctx - 1;
+        let bd = t([nb, nh, ctx, pos_len], 41);
+        let zeros = Tensor::<Cpu, 4>::zeros([nb, nh, ctx, 1], &Default::default());
+        let want = Tensor::cat(vec![zeros, bd.clone()], 3)
+            .reshape([nb, nh, pos_len + 1, ctx])
+            .slice([0..nb, 0..nh, 1..(pos_len + 1), 0..ctx])
+            .reshape([nb, nh, ctx, pos_len])
+            .slice([0..nb, 0..nh, 0..ctx, 0..ctx]);
+        assert_eq!(max_diff(shaw_rel_shift(bd, ctx), want), 0.0);
     }
 
     #[test]

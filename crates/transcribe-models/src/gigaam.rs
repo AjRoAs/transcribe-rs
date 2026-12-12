@@ -721,16 +721,10 @@ enum Decoder {
     Ctc(CtcDecoder),
 }
 
-#[inline]
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
-}
+use crate::fast_linear::dot as dot_f32;
 
 fn matvec_add(w: &[f32], b: Option<&[f32]>, x: &[f32], out_dim: usize, in_dim: usize, y: &mut [f32]) {
-    for i in 0..out_dim {
-        let row = &w[i * in_dim..(i + 1) * in_dim];
-        y[i] = b.map_or(0.0, |bv| bv[i]) + dot_f32(row, x);
-    }
+    crate::fast_linear::matvec_add(w, b, x, out_dim, in_dim, y);
 }
 
 fn lstm_step(
