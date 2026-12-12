@@ -747,15 +747,18 @@ impl<B: Backend> Voxtral<B> {
             let mut attn = vec![0.0f32; t * n_heads * hd];
             if t == 1 {
                 let mut scores = vec![0.0f32; seq];
+                let mut probs = vec![0.0f32; seq];
                 for h in 0..n_heads {
                     let (kg, vg) = (&cache.k[h / n_rep], &cache.v[h / n_rep]);
                     let qh = &q[h * hd..(h + 1) * hd];
-                    for (sc, kr) in scores.iter_mut().zip(kg.chunks_exact(hd)) {
-                        *sc = crate::fast_linear::dot(qh, kr) * scale;
-                    }
-                    softmax_row(&mut scores);
+                    crate::fast_linear::matvec_add(kg, None, qh, seq, hd, &mut scores);
+                    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    // exp(scale * (s - max)): the scale folds into the shift.
+                    scores.iter_mut().for_each(|s| *s *= scale);
+                    let inv = 1.0 / crate::fast_ops::exp_shifted(&mut probs, &scores, max * scale);
                     let out = &mut attn[h * hd..(h + 1) * hd];
-                    for (&pj, vr) in scores.iter().zip(vg.chunks_exact(hd)) {
+                    for (&pj, vr) in probs.iter().zip(vg.chunks_exact(hd)) {
+                        let pj = pj * inv;
                         for (o, &vv) in out.iter_mut().zip(vr) {
                             *o += pj * vv;
                         }

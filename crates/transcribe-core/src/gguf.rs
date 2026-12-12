@@ -582,6 +582,11 @@ pub struct Q4Blocks {
     pub codes: Vec<u8>,
     pub scale: Vec<f32>,
     pub offset: Vec<f32>,
+    /// Q4_K only (empty otherwise): the factorization
+    /// `scale[b] = k_d[b / 8] * k_sc[b]` with 6-bit integer `k_sc`, which lets
+    /// a kernel stay in integers across a 256-element superblock.
+    pub k_d: Vec<f32>,
+    pub k_sc: Vec<u8>,
 }
 
 impl Q4Blocks {
@@ -627,6 +632,7 @@ fn q4_blocks_from_bytes(dtype: GgmlType, bytes: &[u8]) -> Option<Q4Blocks> {
                 let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
                 let scales = &b[4..16];
                 let qs = &b[16..144];
+                q.k_d.push(d);
                 for j in 0..4 {
                     // 32 bytes: low nibbles are sub-block 2j, high nibbles 2j+1.
                     let pair = &qs[j * 32..j * 32 + 32];
@@ -634,6 +640,7 @@ fn q4_blocks_from_bytes(dtype: GgmlType, bytes: &[u8]) -> Option<Q4Blocks> {
                         let (sc, m) = get_scale_min_k4(2 * j + half, scales);
                         q.scale.push(d * sc as f32);
                         q.offset.push(dmin * m as f32);
+                        q.k_sc.push(sc);
                         for t in 0..16 {
                             let lo = (pair[t] >> shift) & 0x0F;
                             let hi = (pair[t + 16] >> shift) & 0x0F;
@@ -949,6 +956,12 @@ mod tests {
             }
             assert_eq!(want.len(), per * 5);
             let q = q4_blocks_from_bytes(dtype, &bytes).expect("4-bit type");
+            if dtype == GgmlType::Q4K {
+                assert_eq!((q.k_d.len(), q.k_sc.len()), (5, 40));
+                assert!(q.scale.iter().enumerate().all(|(b, &s)| s == q.k_d[b / 8] * q.k_sc[b] as f32));
+            } else {
+                assert!(q.k_d.is_empty() && q.k_sc.is_empty());
+            }
             let mut got = vec![0.0f32; want.len()];
             q.dequantize_into(0, &mut got);
             for (i, (g, w)) in got.iter().zip(&want).enumerate() {

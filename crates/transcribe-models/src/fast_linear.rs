@@ -319,27 +319,36 @@ struct QuantRows {
     sum: Vec<f32>,
 }
 
-fn quantize_rows(x: &[f32]) -> QuantRows {
-    let nb = x.len() / 32;
-    let mut q = vec![0i8; nb * 32];
-    let mut dx = vec![0.0f32; nb];
-    let mut sum = vec![0.0f32; nb];
-    let block = |((xb, qb), (d, s)): ((&[f32], &mut [i8]), (&mut f32, &mut f32))| {
-        let amax = xb.iter().fold(0.0f32, |a, v| a.max(v.abs()));
-        *s = xb.iter().sum();
+/// Quantize activations in groups of `per` elements (a multiple of 32) that
+/// share one scale; `sum` is always per 32-element block.
+fn quantize_rows(x: &[f32], per: usize) -> QuantRows {
+    let groups = x.len() / per;
+    let mut q = vec![0i8; groups * per];
+    let mut dx = vec![0.0f32; groups];
+    let mut sum = vec![0.0f32; groups * (per / 32)];
+    let group = |((xg, qg), (d, sg)): ((&[f32], &mut [i8]), (&mut f32, &mut [f32]))| {
+        let amax = xg.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        for (s, xb) in sg.iter_mut().zip(xg.chunks_exact(32)) {
+            *s = xb.iter().sum();
+        }
         if amax > 0.0 && amax.is_finite() {
             let inv = 127.0 / amax;
             *d = amax / 127.0;
-            for (o, &v) in qb.iter_mut().zip(xb) {
+            for (o, &v) in qg.iter_mut().zip(xg) {
                 *o = (v * inv).round() as i8;
             }
         }
     };
-    let it = x.par_chunks_exact(32).zip(q.par_chunks_exact_mut(32)).zip(dx.par_iter_mut().zip(sum.par_iter_mut()));
-    if nb >= 4096 {
-        it.for_each(block);
+    if x.len() >= (1 << 17) {
+        x.par_chunks_exact(per)
+            .zip(q.par_chunks_exact_mut(per))
+            .zip(dx.par_iter_mut().zip(sum.par_chunks_exact_mut(per / 32)))
+            .for_each(group);
     } else {
-        x.chunks_exact(32).zip(q.chunks_exact_mut(32)).zip(dx.iter_mut().zip(sum.iter_mut())).for_each(block);
+        x.chunks_exact(per)
+            .zip(q.chunks_exact_mut(per))
+            .zip(dx.iter_mut().zip(sum.chunks_exact_mut(per / 32)))
+            .for_each(group);
     }
     QuantRows { q, dx, sum }
 }
@@ -455,6 +464,154 @@ unsafe fn dot4_q4_i8_avx512(codes: &[u8], nb: usize, q: [*const i8; 4], fac: [*c
     out
 }
 
+pub(crate) fn has_avx512_bw() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *OK.get_or_init(|| {
+            std::env::var_os("TRANSCRIBE_NO_AVX512").is_none()
+                && is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// One Q4_K weight row against `R` activation rows quantized per
+/// 256-element superblock: `sum_sb d[sb] * dx_row[sb] * sum_b sc[b] * <codes_b, q_b>`.
+///
+/// The 6-bit block scales multiply in integers (`maddubs` + `madd`, two
+/// blocks per instruction) and the sum stays integer for a whole superblock,
+/// so the floating-point work is two operations per 256 elements: the scheme
+/// of ggml's `vec_dot_q4_K_q8_K`, with the nibble unpacking shared by the
+/// `R` rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn dot_q4k_avx512<const R: usize>(
+    codes: *const u8,
+    sc: *const u8,
+    d: *const f32,
+    n_sb: usize,
+    q: [*const i8; R],
+    dx: [*const f32; R],
+) -> [f32; R] {
+    use std::arch::x86_64::*;
+    let mask = _mm256_set1_epi8(0x0F);
+    let mut acc = [_mm512_setzero_ps(); R];
+    for sb in 0..n_sb {
+        let mut sums = [_mm512_setzero_si512(); R];
+        for p in 0..4 {
+            let v = _mm256_loadu_si256(codes.add(sb * 128 + p * 32) as *const __m256i);
+            let lo = _mm256_and_si256(v, mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+            // [lo_a, lo_b, hi_a, hi_b] -> [lo_a, hi_a, lo_b, hi_b]: block a, block b.
+            let z = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+            let c = _mm512_shuffle_i64x2(z, z, 0xD8);
+            let sa = _mm256_set1_epi16(*sc.add(sb * 8 + p * 2) as i16);
+            let sb_ = _mm256_set1_epi16(*sc.add(sb * 8 + p * 2 + 1) as i16);
+            let scv = _mm512_inserti64x4(_mm512_castsi256_si512(sa), sb_, 1);
+            for r in 0..R {
+                let xq = _mm512_loadu_si512(q[r].add(sb * 256 + p * 64) as *const __m512i);
+                // Pairs: <= 2*15*127 (fits i16); scaled pairs: <= 2*3810*63 per
+                // lane, four times per superblock (fits i32).
+                let prod = _mm512_madd_epi16(_mm512_maddubs_epi16(c, xq), scv);
+                sums[r] = _mm512_add_epi32(sums[r], prod);
+            }
+        }
+        let dw = *d.add(sb);
+        for r in 0..R {
+            let f = _mm512_set1_ps(dw * *dx[r].add(sb));
+            acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sums[r]), f, acc[r]);
+        }
+    }
+    let mut out = [0.0f32; R];
+    for r in 0..R {
+        out[r] = _mm512_reduce_add_ps(acc[r]);
+    }
+    out
+}
+
+/// [`matmul_f32_q4_cpu`] for Q4_K weights on AVX-512: eight activation rows
+/// per weight row where there are that many (encoders, LLM prefill), one
+/// otherwise (decoder steps).
+#[cfg(target_arch = "x86_64")]
+fn matmul_f32_q4k_avx512(x: &[f32], m: usize, k: usize, w: &Q4Blocks, n: usize, bias: Option<&[f32]>) -> Vec<f32> {
+    // Weight rows per task: ~2^17 multiply-adds, at least 16 rows.
+    let w_rows = ((1usize << 17) / (k * m)).clamp(16, 256);
+    let serial = m * n * k < SERIAL_MAX_WORK;
+    let (nb, n_sb) = (k / 32, k / 256);
+    let xq = quantize_rows(&x[..m * k], 256);
+    // Activation rows per tile (1 byte per element, re-read for every weight
+    // row): keep it around L1 size.
+    let x_rows = ((32usize << 10) / k).clamp(8, 32).next_multiple_of(8);
+    // The offset term, `-sum_b offset[r][b] * xsum[i][b]`, is a small dense
+    // product (k / 32 terms per output): with many rows, one GEMM instead of
+    // a dot per output; with few, the dots run inside the tasks.
+    let mut out = vec![0.0f32; m * n];
+    let offsets_by_gemm = m >= 8;
+    if offsets_by_gemm {
+        // SAFETY: `out` is `[m, n]`, `xq.sum` is `[m, nb]` and `w.offset`
+        // holds `[n, nb]`, read here as its transpose.
+        unsafe {
+            gemm::gemm(
+                m, n, nb,
+                out.as_mut_ptr(), 1, n as isize, false,
+                xq.sum.as_ptr(), 1, nb as isize,
+                w.offset.as_ptr(), nb as isize, 1,
+                0.0f32, -1.0f32,
+                false, false, false,
+                gemm::Parallelism::Rayon(0),
+            );
+        }
+    }
+    let optr = SendPtr(out.as_mut_ptr());
+    let task = |ci: usize| {
+        let (r0, r1) = (ci * w_rows, ((ci + 1) * w_rows).min(n));
+        for m0 in (0..m).step_by(x_rows) {
+            let m1 = (m0 + x_rows).min(m);
+            for r in r0..r1 {
+                let b = bias.map_or(0.0, |b| b[r]);
+                let (codes, sc, d) = (w.codes[r * nb * 16..].as_ptr(), w.k_sc[r * nb..].as_ptr(), w.k_d[r * n_sb..].as_ptr());
+                let qp = |i: usize| xq.q[i * k..].as_ptr();
+                let dp = |i: usize| xq.dx[i * n_sb..].as_ptr();
+                let mut mi = m0;
+                // SAFETY (all three blocks): AVX-512 BW was detected by the
+                // caller, every pointer addresses a full row of `k` elements,
+                // and this task alone writes columns `r0..r1` of `out`.
+                while mi + 8 <= m1 {
+                    let dots = unsafe {
+                        dot_q4k_avx512::<8>(codes, sc, d, n_sb, std::array::from_fn(|j| qp(mi + j)), std::array::from_fn(|j| dp(mi + j)))
+                    };
+                    for (j, &dj) in dots.iter().enumerate() {
+                        unsafe { *optr.get().add((mi + j) * n + r) += b + dj };
+                    }
+                    mi += 8;
+                }
+                while mi < m1 {
+                    let [dj] = unsafe { dot_q4k_avx512::<1>(codes, sc, d, n_sb, [qp(mi)], [dp(mi)]) };
+                    let off = if offsets_by_gemm {
+                        0.0
+                    } else {
+                        dot(&w.offset[r * nb..(r + 1) * nb], &xq.sum[mi * nb..(mi + 1) * nb])
+                    };
+                    unsafe { *optr.get().add(mi * n + r) += b + dj - off };
+                    mi += 1;
+                }
+            }
+        }
+    };
+    let tasks = n.div_ceil(w_rows);
+    if serial {
+        (0..tasks).for_each(task);
+    } else {
+        (0..tasks).into_par_iter().for_each(task);
+    }
+    out
+}
+
 /// `y = x @ W^T + bias` with `W: [n, k]` kept as 4-bit blocks (`k % 32 == 0`).
 ///
 /// Activations are quantized to 8 bits per 32-element block (the scheme ggml
@@ -468,6 +625,10 @@ pub(crate) fn matmul_f32_q4_cpu(
     n: usize,
     bias: Option<&[f32]>,
 ) -> Vec<f32> {
+    #[cfg(target_arch = "x86_64")]
+    if k % 256 == 0 && w.k_sc.len() * 32 == n * k && has_avx512_bw() {
+        return matmul_f32_q4k_avx512(x, m, k, w, n, bias);
+    }
     // Weight rows per task: ~2^17 multiply-adds.
     let w_rows = ((1usize << 17) / (k * m)).clamp(8, 256);
     // Activation rows per tile: the tile (1 byte per element) is re-read for
@@ -475,7 +636,7 @@ pub(crate) fn matmul_f32_q4_cpu(
     let x_rows = ((24usize << 10) / k).clamp(1, 16).next_multiple_of(4);
     let use_avx2 = has_avx2_fma();
     let nb = k / 32;
-    let xq = quantize_rows(&x[..m * k]);
+    let xq = quantize_rows(&x[..m * k], 32);
     // [n, m]: each task owns the outputs of its weight rows.
     let mut cols = vec![0.0f32; n * m];
     let wide = m >= 4 && has_avx512_vnni();
@@ -814,6 +975,11 @@ struct SendPtr(*mut f32);
 // SAFETY: tasks write disjoint elements through this pointer (see `gemm_cpu`).
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
+impl SendPtr {
+    fn get(self) -> *mut f32 {
+        self.0
+    }
+}
 
 /// Host weight storage for [`FastLinear`], row-major `[out_dim, in_dim]`.
 pub(crate) enum HostW {
@@ -1031,6 +1197,34 @@ mod tests {
         }
     }
 
+    /// Q4_K layout (integer block scales): the superblock kernel, where the
+    /// CPU has it, and the per-block kernel otherwise.
+    #[test]
+    fn q4k_path_matches_dequantized_weights() {
+        let (k, n) = (512usize, 37usize);
+        let nb = n * k / 32;
+        let k_d: Vec<f32> = (0..nb / 8).map(|i| 0.002 + (i % 5) as f32 * 0.0007).collect();
+        let k_sc: Vec<u8> = (0..nb).map(|i| (i * 11 % 64) as u8).collect();
+        let q = Q4Blocks {
+            codes: (0..nb * 16).map(|i| (i * 37 % 251) as u8).collect(),
+            scale: (0..nb).map(|b| k_d[b / 8] * k_sc[b] as f32).collect(),
+            offset: (0..nb).map(|i| (i % 5) as f32 * 0.02 - 0.03).collect(),
+            k_d,
+            k_sc,
+        };
+        let mut w = vec![0.0f32; n * k];
+        q.dequantize_into(0, &mut w);
+        let b: Vec<f32> = (0..n).map(|i| i as f32 * 0.01).collect();
+        for m in [1usize, 8, 13, 40] {
+            let x: Vec<f32> = (0..m * k).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05).collect();
+            let want = matmul_f32_f32_cpu(&x, m, k, &w, n, Some(&b));
+            let got = matmul_f32_q4_cpu(&x, m, k, &q, n, Some(&b));
+            let d = got.iter().zip(&want).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
+            let peak = want.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            assert!(d < 0.01 * peak, "m={m} max diff {d} (peak {peak})");
+        }
+    }
+
     #[test]
     fn q4_path_matches_dequantized_weights() {
         let (k, n) = (96usize, 70usize); // 3 blocks per row: exercises the odd-block tail
@@ -1039,6 +1233,7 @@ mod tests {
             codes: (0..nb * 16).map(|i| (i * 37 % 251) as u8).collect(),
             scale: (0..nb).map(|i| 0.01 + (i % 7) as f32 * 0.003).collect(),
             offset: (0..nb).map(|i| (i % 5) as f32 * 0.02 - 0.03).collect(),
+            ..Default::default()
         };
         let mut w = vec![0.0f32; n * k];
         q.dequantize_into(0, &mut w);
