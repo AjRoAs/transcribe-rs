@@ -15,7 +15,7 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use transcribe_core::audio::Audio;
 use transcribe_core::backend::{self, BackendKind};
-use transcribe_core::session::{RunParams, Session, TimestampKind, VadParams};
+use transcribe_core::session::{Feature, RunParams, Session, Task, TimestampKind, VadParams};
 use transcribe_core::stream::{StreamConfig, Streamer};
 use transcribe_models::{load_model_with, LoadOptions};
 
@@ -88,6 +88,27 @@ struct Cli {
     /// Number of top candidates to print for `langid` (0 = all).
     #[arg(long, global = true, default_value_t = 5)]
     top: usize,
+
+    /// Custom vocabulary: terms in priority order, comma separated
+    /// (repeatable). How they are used depends on the model.
+    #[arg(long, global = true, value_delimiter = ',')]
+    vocabulary: Vec<String>,
+
+    /// Custom vocabulary from a file, one term per line.
+    #[arg(long, global = true)]
+    vocabulary_file: Option<PathBuf>,
+
+    /// Transcript text the model continues from.
+    #[arg(long, global = true)]
+    prefix: Option<String>,
+
+    /// transcribe, translate or instruct (`--prompt` is then the instruction).
+    #[arg(long, global = true, default_value = "transcribe")]
+    task: String,
+
+    /// Long-form whisper: condition each window on the previous text.
+    #[arg(long, global = true)]
+    condition_on_prev: bool,
 
     /// LoRA adapter to merge at load: PATH or PATH:STRENGTH (repeatable).
     /// GGUF adapters, or PEFT `adapter_model.safetensors` for whisper.
@@ -370,9 +391,54 @@ fn main() {
         if backend_kind == BackendKind::Gpu { "gpu" } else { "cpu" }
     );
 
+    let task = match cli.task.to_lowercase().as_str() {
+        "transcribe" => Task::Transcribe,
+        "translate" => Task::Translate,
+        "instruct" => Task::Instruct,
+        other => {
+            eprintln!("error: --task {other}: usa transcribe, translate o instruct");
+            std::process::exit(2);
+        }
+    };
+    let mut vocabulary: Vec<String> = cli.vocabulary.iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+    if let Some(path) = &cli.vocabulary_file {
+        match std::fs::read_to_string(path) {
+            Ok(text) => vocabulary.extend(text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#'))),
+            Err(e) => {
+                eprintln!("error: {}: {e}", path.display());
+                std::process::exit(2);
+            }
+        }
+    }
+    // What the model cannot honor: an error where the request would change
+    // the meaning of the run, a warning where it is only a hint.
+    let has_prompt = cli.prompt.as_deref().is_some_and(|p| !p.is_empty());
+    if task == Task::Instruct && !session.supports(Feature::Instruct) {
+        eprintln!("error: {} no admite --task instruct", session.arch());
+        std::process::exit(2);
+    }
+    if task == Task::Instruct && !has_prompt {
+        eprintln!("error: --task instruct necesita --prompt con la instrucción");
+        std::process::exit(2);
+    }
+    if cli.prefix.as_deref().is_some_and(|p| !p.trim().is_empty()) && !session.supports(Feature::Prefix) {
+        eprintln!("error: {} no admite --prefix", session.arch());
+        std::process::exit(2);
+    }
+    if !vocabulary.is_empty() && !session.supports(Feature::Vocabulary) {
+        eprintln!("aviso: {} no admite vocabulario; se ignoran {} término(s)", session.arch(), vocabulary.len());
+        vocabulary.clear();
+    }
+    if has_prompt && task != Task::Instruct && !session.supports(Feature::Prompting) && !session.supports(Feature::Instruct) {
+        eprintln!("aviso: {} no admite --prompt; se ignora", session.arch());
+    }
     let mut params = RunParams {
         language: cli.language.clone(),
         prompt: cli.prompt.clone(),
+        prefix: cli.prefix.clone(),
+        condition_on_prev: cli.condition_on_prev,
+        phrases: vocabulary,
+        task,
         timestamps: if cli.no_timestamps {
             TimestampKind::None
         } else if cli.words {

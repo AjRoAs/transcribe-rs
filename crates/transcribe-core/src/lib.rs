@@ -19,6 +19,8 @@ pub mod backend;
 pub mod fbank;
 pub mod gguf;
 pub mod lora;
+pub mod phrase_boost;
+pub mod prompting;
 pub mod session;
 pub mod stream;
 pub mod tokenizer;

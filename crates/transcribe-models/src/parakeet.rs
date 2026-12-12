@@ -25,6 +25,7 @@ use transcribe_core::session::{
     Feature, RunParams, Segment, Session, SessionError, StreamSession, TimestampKind, Transcript,
     Word,
 };
+use transcribe_core::phrase_boost::{self, PhraseBoost};
 use transcribe_core::tokenizer::Tokenizer;
 
 const K_LONGFORM_ATT_CONTEXT: i32 = 256;
@@ -1188,7 +1189,9 @@ fn argmax(slice: &[f32]) -> usize {
     best_i
 }
 
-fn decode_tdt_greedy(w: &HostDecoderWeights, enc_out: &[f32], t_enc: usize) -> Result<Vec<TdtToken>, SessionError> {
+fn decode_tdt_greedy(w: &HostDecoderWeights, enc_out: &[f32], t_enc: usize, boost: Option<&PhraseBoost>) -> Result<Vec<TdtToken>, SessionError> {
+    let mut boost_state = phrase_boost::ROOT;
+    let mut boosted = Vec::new();
     let pred = w.predictor.as_ref().ok_or_else(|| SessionError::Other("missing predictor".into()))?;
     let joint = w.joint.as_ref().ok_or_else(|| SessionError::Other("missing joint".into()))?;
     let n_token_cls = pred.pred_vocab;
@@ -1222,7 +1225,10 @@ fn decode_tdt_greedy(w: &HostDecoderWeights, enc_out: &[f32], t_enc: usize) -> R
         let enc_proj = &enc_proj_all[step * joint.joint_h..(step + 1) * joint.joint_h];
         joint_step(joint, enc_proj, &decoder_out, &mut pred_proj_buf, &mut logits);
 
-        let pred_token = argmax(&logits[..n_token_cls]);
+        let pred_token = match boost {
+            Some(b) => b.biased_argmax(boost_state, &logits[..n_token_cls], blank_id, &mut boosted),
+            None => argmax(&logits[..n_token_cls]),
+        };
         let decision = argmax(&logits[n_token_cls..n_token_cls + n_dur]);
         let duration = w.tdt_durations[decision].max(0) as usize;
         let is_blank = pred_token == blank_id;
@@ -1236,6 +1242,9 @@ fn decode_tdt_greedy(w: &HostDecoderWeights, enc_out: &[f32], t_enc: usize) -> R
             last_token = pred_token as i32;
             std::mem::swap(&mut state, &mut next_state);
             predictor_dirty = true;
+            if let Some(b) = boost {
+                boost_state = b.next(boost_state, pred_token as i32);
+            }
         }
 
         if global_budget {
@@ -1271,7 +1280,10 @@ fn decode_rnnt_greedy_impl(
     last_token_io: &mut i32,
     frame_offset: usize,
     out_tokens: &mut Vec<TdtToken>,
+    boost: Option<&PhraseBoost>,
 ) -> Result<(), SessionError> {
+    let mut boost_state = phrase_boost::ROOT;
+    let mut boosted = Vec::new();
     let pred = w.predictor.as_ref().ok_or_else(|| SessionError::Other("missing predictor".into()))?;
     let joint = w.joint.as_ref().ok_or_else(|| SessionError::Other("missing joint".into()))?;
     let n_token_cls = pred.pred_vocab;
@@ -1298,7 +1310,10 @@ fn decode_rnnt_greedy_impl(
         let enc_proj = &enc_proj_all[step * joint.joint_h..(step + 1) * joint.joint_h];
         joint_step(joint, enc_proj, &decoder_out, &mut pred_proj_buf, &mut logits);
 
-        let pred_token = argmax(&logits[..n_token_cls]);
+        let pred_token = match boost {
+            Some(b) => b.biased_argmax(boost_state, &logits[..n_token_cls], blank_id, &mut boosted),
+            None => argmax(&logits[..n_token_cls]),
+        };
         if pred_token == blank_id {
             step += 1;
             new_symbols = 0;
@@ -1311,6 +1326,9 @@ fn decode_rnnt_greedy_impl(
             *last_token_io = pred_token as i32;
             std::mem::swap(state_io, &mut next_state);
             predictor_dirty = true;
+            if let Some(b) = boost {
+                boost_state = b.next(boost_state, pred_token as i32);
+            }
             new_symbols += 1;
             if w.tdt_max_symbols > 0 && new_symbols >= w.tdt_max_symbols {
                 step += 1;
@@ -1943,18 +1961,59 @@ impl<B: Backend> Parakeet<B> {
         Ok((enc_vec, t_enc))
     }
 
-    fn decode_encoder_out(&self, enc_out: &[f32], t_enc: usize) -> Result<Vec<TdtToken>, SessionError> {
+    /// The phrase-boost automaton for a run's vocabulary, or `None` when it
+    /// has none (or the head is CTC, which does not take terms yet). Terms
+    /// are tokenized as the model writes them, with the word-boundary
+    /// marker, so a term matches only from the start of a word; each also
+    /// matches with the case of its first letter flipped, since sentence
+    /// position decides that letter's case in the transcript.
+    fn vocabulary_boost(&self, vocabulary: &[String]) -> Option<PhraseBoost> {
+        /// Lowest bonus that kept the term-recall gains upstream while
+        /// leaving transcripts of unrelated speech unchanged.
+        const VOCABULARY_BOOST: f32 = 3.0;
+        let terms = transcribe_core::prompting::terms(vocabulary);
+        if terms.is_empty() {
+            return None;
+        }
+        if self.decoder.head_kind == HeadKind::Ctc {
+            eprintln!("parakeet: CTC heads do not take vocabulary terms; ignoring {}", terms.len());
+            return None;
+        }
+        let encode = |t: &str| {
+            let ids = self.tok.encode_sentencepiece_bpe(t, 0, -1, true);
+            (!ids.is_empty() && !ids.iter().any(|&id| self.tok.is_unknown(id))).then_some(ids)
+        };
+        let mut phrases = Vec::new();
+        for term in &terms {
+            let Some(ids) = encode(term) else {
+                eprintln!("parakeet: vocabulary term '{term}' has characters the model cannot write; skipped");
+                continue;
+            };
+            phrases.push(ids);
+            let mut chars = term.chars();
+            let flipped = match chars.next() {
+                Some(c) if c.is_ascii_lowercase() => Some(format!("{}{}", c.to_ascii_uppercase(), chars.as_str())),
+                Some(c) if c.is_ascii_uppercase() => Some(format!("{}{}", c.to_ascii_lowercase(), chars.as_str())),
+                _ => None,
+            };
+            phrases.extend(flipped.and_then(|f| encode(&f)));
+        }
+        let boost = PhraseBoost::new(&phrases, VOCABULARY_BOOST);
+        (!boost.is_empty()).then_some(boost)
+    }
+
+    fn decode_encoder_out(&self, enc_out: &[f32], t_enc: usize, boost: Option<&PhraseBoost>) -> Result<Vec<TdtToken>, SessionError> {
         if t_enc == 0 {
             return Ok(Vec::new());
         }
         match self.decoder.head_kind {
-            HeadKind::Tdt => decode_tdt_greedy(&self.decoder, enc_out, t_enc),
+            HeadKind::Tdt => decode_tdt_greedy(&self.decoder, enc_out, t_enc, boost),
             HeadKind::Rnnt => {
                 let pred = self.decoder.predictor.as_ref().unwrap();
                 let mut state = LstmState::new(pred.lstm.len(), pred.pred_hidden);
                 let mut last_token = -1;
                 let mut out = Vec::new();
-                decode_rnnt_greedy_impl(&self.decoder, enc_out, t_enc, &mut state, &mut last_token, 0, &mut out)?;
+                decode_rnnt_greedy_impl(&self.decoder, enc_out, t_enc, &mut state, &mut last_token, 0, &mut out, boost)?;
                 Ok(out)
             }
             HeadKind::Ctc => decode_ctc_greedy(&self.decoder, enc_out, t_enc),
@@ -2110,9 +2169,10 @@ impl<B: Backend> Parakeet<B> {
                 &mut st.last_token,
                 st.frame_offset,
                 &mut st.emitted_tokens,
+                None,
             )?;
         } else {
-            let mut chunk_toks = self.decode_encoder_out(&enc_vec, t_q_new)?;
+            let mut chunk_toks = self.decode_encoder_out(&enc_vec, t_q_new, None)?;
             for t in &mut chunk_toks {
                 t.step_at_emit += st.frame_offset;
             }
@@ -2145,6 +2205,8 @@ impl<B: Backend> Session for Parakeet<B> {
             Feature::Diarization => self.hp.has_spk_kernel || self.hp.cap_diarizer_embedded,
             Feature::Pnc => self.hp.cap_pnc,
             Feature::Itn => self.hp.cap_itn,
+            Feature::Vocabulary => self.decoder.head_kind != HeadKind::Ctc,
+            Feature::Instruct | Feature::Prefix => false,
         }
     }
 
@@ -2152,6 +2214,7 @@ impl<B: Backend> Session for Parakeet<B> {
         if audio.is_empty() {
             return Ok(Transcript::new(String::new()));
         }
+        let boost = self.vocabulary_boost(&params.phrases);
 
         if self.hp.has_vad_head {
             let lf_params = longform::Params {
@@ -2182,7 +2245,7 @@ impl<B: Backend> Session for Parakeet<B> {
                 for sg in segs {
                     let slice = &audio[sg.start..sg.start + sg.n_samples];
                     let (enc_out, t_enc) = self.encode_offline(slice, params.language.as_deref())?;
-                    let toks = self.decode_encoder_out(&enc_out, t_enc)?;
+                    let toks = self.decode_encoder_out(&enc_out, t_enc, boost.as_ref())?;
                     total_tokens += toks.len();
                     let offset_s = sg.start as f64 / self.hp.fe_sample_rate as f64;
                     let tr = self.build_transcript(&toks, params, offset_s);
@@ -2208,7 +2271,7 @@ impl<B: Backend> Session for Parakeet<B> {
 
         let t0 = std::time::Instant::now();
         let (enc_out, t_enc) = self.encode_offline(audio, params.language.as_deref())?;
-        let toks = self.decode_encoder_out(&enc_out, t_enc)?;
+        let toks = self.decode_encoder_out(&enc_out, t_enc, boost.as_ref())?;
         let mut tr = self.build_transcript(&toks, params, 0.0);
         tr.decode_secs = t0.elapsed().as_secs_f64();
         if tr.decode_secs > 0.0 {

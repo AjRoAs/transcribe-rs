@@ -859,7 +859,7 @@ impl<B: Backend> Session for Voxtral<B> {
     }
 
     fn supports(&self, feature: Feature) -> bool {
-        matches!(feature, Feature::Prompting)
+        matches!(feature, Feature::Instruct)
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {

@@ -861,6 +861,24 @@ impl<B: Backend> Granite<B> {
         } else {
             " can you transcribe the speech into a written format?".to_string()
         };
+        // Vocabulary as IBM's keyword-list biasing: " Keywords: a, b" after
+        // the instruction, for plain transcription (and translation on 4.1).
+        let terms = transcribe_core::prompting::terms(&params.phrases);
+        let plain_asr = params.prompt.is_none() && params.task != Task::Translate && !matches!(params.timestamps, TimestampKind::Word);
+        let translate_ok = params.prompt.is_none() && params.task == Task::Translate && self.hparams.variant == "granite-speech-4.1-2b";
+        let instruction = if terms.is_empty() {
+            instruction
+        } else if !(plain_asr || translate_ok) {
+            eprintln!("granite: vocabulary applies to plain transcription only; ignoring {} term(s)", terms.len());
+            instruction
+        } else {
+            for t in &terms {
+                transcribe_core::prompting::check_plain_text(&self.tok, t, "vocabulary")?;
+            }
+            // The documented keyword form of the -plus instruction is capitalized.
+            let base = if is_plus && plain_asr { " Can you transcribe the speech into a written format?".to_string() } else { instruction };
+            format!("{base} Keywords: {}", terms.join(", "))
+        };
 
         let use_granite4_chat = self.hparams.chat_template.contains("<|start_of_role|>")
             && self.start_of_role.is_some()
@@ -920,7 +938,8 @@ impl<B: Backend> Session for Granite<B> {
         match feature {
             Feature::Timestamps => self.hparams.cap_word_timestamps,
             Feature::Diarization => self.hparams.cap_diarization,
-            Feature::Prompting => true,
+            // `prompt` replaces the instruction sent to the model.
+            Feature::Instruct | Feature::Vocabulary => true,
             _ => false,
         }
     }

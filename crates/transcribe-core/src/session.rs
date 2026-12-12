@@ -37,8 +37,13 @@ pub struct RunParams {
     pub task: Task,
     /// Whisper language hint (e.g. "es"); None = auto-detect.
     pub language: Option<String>,
-    /// Initial decoder prompt (whisper/parakeet prompting).
+    /// Context text for the model's conditioning slot; under
+    /// [`Task::Instruct`], the instruction that replaces the transcription
+    /// request.
     pub prompt: Option<String>,
+    /// Transcript text the model continues from (the audio must contain its
+    /// speech). An error on models without [`Feature::Prefix`].
+    pub prefix: Option<String>,
     pub timestamps: TimestampKind,
     pub max_tokens: Option<usize>,
     pub temperature: f32,
@@ -49,7 +54,12 @@ pub struct RunParams {
     pub suppress_blank: bool,
     /// Log-mel padding: pad audio to this many seconds (whisper: 30).
     pub pad_to_seconds: Option<f32>,
-    /// Extra: phrase boosting hints (families that support it).
+    /// Long-form: feed each window the text of the previous ones (whisper).
+    /// Off by default, as upstream: it helps consistency but lets one bad
+    /// window derail the following ones.
+    pub condition_on_prev: bool,
+    /// Custom vocabulary: terms in priority order, rendered the way each
+    /// family takes them (prompt text, hotword block, phrase boosting).
     pub phrases: Vec<String>,
 }
 
@@ -59,6 +69,8 @@ impl Default for RunParams {
             task: Task::default(),
             language: None,
             prompt: None,
+            prefix: None,
+            condition_on_prev: false,
             timestamps: TimestampKind::Auto,
             max_tokens: None,
             temperature: 0.0,
@@ -216,8 +228,15 @@ pub enum Feature {
     Itn,
     Diarization,
     Timestamps,
+    /// `RunParams::prompt` as context text.
     Prompting,
     Streaming,
+    /// `RunParams::phrases` (custom vocabulary).
+    Vocabulary,
+    /// `Task::Instruct` with `RunParams::prompt` as the instruction.
+    Instruct,
+    /// `RunParams::prefix`.
+    Prefix,
 }
 
 /// Streaming session trait (moonshine_streaming, voxtral_realtime,

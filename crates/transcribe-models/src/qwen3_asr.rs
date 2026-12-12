@@ -756,7 +756,7 @@ impl<B: Backend> Session for Qwen3Asr<B> {
     }
 
     fn supports(&self, feature: Feature) -> bool {
-        matches!(feature, Feature::Prompting)
+        matches!(feature, Feature::Prompting | Feature::Vocabulary)
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {

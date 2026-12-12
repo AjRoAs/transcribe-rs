@@ -1038,7 +1038,7 @@ impl<B: Backend> Canary<B> {
             ids.push(self.hp.noitn_id);
             ids.push(self.hp.notimestamp_id);
             ids.push(self.hp.nodiarize_id);
-            if let Some(prefix) = params.prompt.as_deref() {
+            if let Some(prefix) = params.prefix.as_deref().map(str::trim) {
                 if !prefix.is_empty() {
                     let (lo, hi) = if self.hp.tokenizer_single_sp {
                         (0, -1)
@@ -1208,7 +1208,8 @@ impl<B: Backend> Session for Canary<B> {
     fn supports(&self, feature: Feature) -> bool {
         match feature {
             Feature::Pnc => true,
-            Feature::Prompting => {
+            // canary2's user_prefix turn: transcript text to continue from.
+            Feature::Prefix => {
                 self.hp.prompt_format == "canary2"
                     && (self.hp.tokenizer_single_sp || !self.hp.tok_lang_codes.is_empty())
             }

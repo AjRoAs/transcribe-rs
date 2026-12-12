@@ -400,7 +400,7 @@ impl<B: Backend> Session for FunasrNano<B> {
     }
 
     fn supports(&self, feature: Feature) -> bool {
-        matches!(feature, Feature::Itn | Feature::Prompting)
+        matches!(feature, Feature::Itn | Feature::Vocabulary)
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {

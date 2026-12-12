@@ -1378,8 +1378,8 @@ impl<B: Backend> Session for Whisper<B> {
     fn supports(&self, feature: Feature) -> bool {
         match feature {
             Feature::Timestamps => self.hp.cap_timestamps,
-            Feature::Prompting => true,
-            Feature::Pnc | Feature::Itn | Feature::Diarization | Feature::Streaming => false,
+            Feature::Prompting | Feature::Vocabulary | Feature::Prefix => true,
+            Feature::Pnc | Feature::Itn | Feature::Diarization | Feature::Streaming | Feature::Instruct => false,
         }
     }
 
@@ -1426,10 +1426,15 @@ impl<B: Backend> Session for Whisper<B> {
         };
         let timestamp_begin = self.hp.no_timestamps_token_id + 1;
         let max_new_tokens = params.max_tokens.unwrap_or(K_MAX_NEW_TOKENS);
-        let want_segment_timestamps = matches!(
-            params.timestamps,
-            TimestampKind::Auto | TimestampKind::Segment
-        );
+        // A transcript prefix turns AUTO timestamps off: the timestamp rules
+        // would force an initial timestamp near 0 s while the prefix's speech
+        // is still playing, which derails the continuation.
+        let has_prefix = params.prefix.as_deref().is_some_and(|p| !p.trim().is_empty());
+        if has_prefix && params.timestamps == TimestampKind::Segment {
+            return Err(SessionError::Unsupported("whisper: a transcript prefix cannot be combined with segment timestamps".into()));
+        }
+        let want_segment_timestamps =
+            (params.timestamps == TimestampKind::Auto && !has_prefix) || params.timestamps == TimestampKind::Segment;
         let is_multilingual = self.hp.cap_lang_detect;
 
         let task_token = if is_multilingual {
@@ -1487,20 +1492,43 @@ impl<B: Backend> Session for Whisper<B> {
         } else {
             self.tok.find("<|startofprev|>").unwrap_or(-1)
         };
-        let combined_prompt = match (&params.prompt, params.phrases.is_empty()) {
-            (Some(p), true) => Some(p.clone()),
-            (None, false) => Some(params.phrases.join(", ")),
-            (Some(p), false) => Some(format!("{p}, {}", params.phrases.join(", "))),
-            (None, true) => None,
-        };
-        let mut prompt_text_ids = match combined_prompt {
-            Some(ref p) => self.encode_prompt_text(p, eos_id)?,
+        // Transcript prefix (openai DecodingOptions.prefix): " " + text, right
+        // after the SOT sequence of the first window. It sits in the prompt,
+        // so the result text holds only the continuation.
+        let prefix_ids = match params.prefix.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => self.encode_prompt_text(p, eos_id)?,
             None => Vec::new(),
         };
-        if prompt_text_ids.len() > K_DEFAULT_MAX_PREV_CONTEXT {
-            let start = prompt_text_ids.len() - K_DEFAULT_MAX_PREV_CONTEXT;
-            prompt_text_ids = prompt_text_ids[start..].to_vec();
-        }
+        // Vocabulary and context share the <|startofprev|> slot: the terms
+        // ", "-joined, then the context. Whisper would natively keep the LAST
+        // tokens of an overlong prompt, dropping the highest-priority terms,
+        // so the fit trims the context first and then terms from the end.
+        let terms = transcribe_core::prompting::terms(&params.phrases);
+        let ctx = params.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(|p| format!(" {p}")).unwrap_or_default();
+        let prompt_text_ids = if terms.is_empty() && ctx.is_empty() {
+            Vec::new()
+        } else {
+            if prev_sot_id < 0 {
+                return Err(SessionError::Unsupported("whisper: model has no <|startofprev|> token; prompting unavailable".into()));
+            }
+            let fit = transcribe_core::prompting::fit_terms_and_context(
+                &self.tok,
+                &terms,
+                &transcribe_core::prompting::TermsFormat { lead: " ", sep: ", ", trail: "" },
+                &ctx,
+                K_DEFAULT_MAX_PREV_CONTEXT.saturating_sub(prefix_ids.len()),
+                &|t| Ok(self.tok.encode(t)?),
+            )?;
+            if let Some(w) = &fit.warning {
+                eprintln!("whisper: {w}");
+            }
+            let mut ids = fit.term_ids;
+            ids.extend(fit.ctx_ids);
+            if let Some(&id) = ids.iter().find(|&&id| id >= eos_id) {
+                return Err(SessionError::Other(format!("whisper: prompting text encodes to special token id {id}")));
+            }
+            ids
+        };
 
         let mut rng = SimpleRng::new(0x5748_4953_5045_5201);
         let mut all_text_ids: Vec<i32> = Vec::new();
@@ -1600,6 +1628,9 @@ impl<B: Backend> Session for Whisper<B> {
             }
             if !want_segment_timestamps {
                 prompt_ids.push(self.hp.no_timestamps_token_id);
+            }
+            if is_first_chunk {
+                prompt_ids.extend_from_slice(&prefix_ids);
             }
             if prompt_ids.len() + 1 > n_ctx_decoder {
                 return Err(SessionError::Other(
@@ -1756,7 +1787,8 @@ impl<B: Backend> Session for Whisper<B> {
                 accepted_generated_text_ids.clear();
             }
 
-            do_condition_on_prev = accepted_t < 0.5;
+            // HF: no conditioning on a hot decode (presumed hallucinated).
+            do_condition_on_prev = params.condition_on_prev && accepted_t < 0.5;
 
             let seg_res = whisper_retrieve_segment(
                 &accepted_generated_ids,
