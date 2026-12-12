@@ -205,16 +205,7 @@ fn launch(lhs: CubeTensor<WgpuRuntime>, rhs: CubeTensor<WgpuRuntime>, out_shape:
         if na == 1 { 0 } else { (m * k) as u32 },
         if nb == 1 { 0 } else { (k * n) as u32 },
     ];
-    // Uploading a buffer ends the current compute pass, so the parameter
-    // block of each distinct shape is created once and reused.
-    static INFO: Mutex<Option<HashMap<[u32; 5], cubecl::server::Handle>>> = Mutex::new(None);
-    let info = INFO
-        .lock()
-        .expect("gpu_mm info cache")
-        .get_or_insert_with(HashMap::new)
-        .entry(info)
-        .or_insert_with(|| client.create(bytemuck::cast_slice(&info)))
-        .clone();
+    let info = param_buffer(info, |b| client.create(b));
     let out = client.empty(batches * m * n * core::mem::size_of::<f32>());
     let res = CubeTensor::new_contiguous(
         client.clone(),
@@ -240,6 +231,177 @@ fn launch(lhs: CubeTensor<WgpuRuntime>, rhs: CubeTensor<WgpuRuntime>, out_shape:
         ]),
     );
     res
+}
+
+/// Small uniform block for a kernel. Uploading a buffer ends the current
+/// compute pass, so each distinct block is created once and reused.
+fn param_buffer(info: [u32; 5], create: impl FnOnce(&[u8]) -> cubecl::server::Handle) -> cubecl::server::Handle {
+    static INFO: Mutex<Option<HashMap<[u32; 5], cubecl::server::Handle>>> = Mutex::new(None);
+    INFO.lock()
+        .expect("gpu_mm info cache")
+        .get_or_insert_with(HashMap::new)
+        .entry(info)
+        .or_insert_with(|| create(bytemuck::cast_slice(&info)))
+        .clone()
+}
+
+// ---------------------------------------------------------------------------
+// Fused multi-head attention
+// ---------------------------------------------------------------------------
+
+/// Queries per workgroup of the attention kernel.
+const ATT_WG: u32 = 32;
+
+/// WGSL for unmasked multi-head attention over `[T, heads * 4 * hd4]` rows.
+///
+/// One invocation owns one (query, head): it walks the keys once, keeping a
+/// running maximum and rescaling the partial sums when it grows (the online
+/// softmax of flash attention), so the `[heads, Tq, Tk]` score and
+/// probability tensors are never written to memory.
+fn attention_wgsl(hd4: u32) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        "@group(0) @binding(0) var<storage, read_write> q: array<vec4<f32>>;\n\
+         @group(0) @binding(1) var<storage, read_write> k: array<vec4<f32>>;\n\
+         @group(0) @binding(2) var<storage, read_write> v: array<vec4<f32>>;\n\
+         @group(0) @binding(3) var<storage, read_write> o: array<vec4<f32>>;\n\
+         // tq, tk, row length in vec4s, bits of the score scale\n\
+         @group(0) @binding(4) var<storage, read_write> info: array<u32>;\n\
+         @compute @workgroup_size({ATT_WG}, 1, 1)\n\
+         fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{\n\
+         let tq = info[0]; let tk = info[1]; let d4 = info[2];\n\
+         let scale = bitcast<f32>(info[3]);\n\
+         if (gid.x >= tq) {{ return; }}\n\
+         let hb = gid.y * {hd4}u;\n\
+         let qb = gid.x * d4 + hb;\n"
+    );
+    for d in 0..hd4 {
+        let _ = writeln!(s, "let q{d} = q[qb + {d}u] * scale;\nvar a{d} = vec4<f32>(0.0);");
+    }
+    s.push_str("var m = -3.0e38;\nvar l = 0.0;\nvar kb = hb;\nfor (var j = 0u; j < tk; j = j + 1u) {\n");
+    // Four partial sums keep the dependency chain of the dot product short.
+    for c in 0..4.min(hd4) {
+        let _ = writeln!(s, "var s{c} = q{c} * k[kb + {c}u];");
+    }
+    for d in 4..hd4 {
+        let _ = writeln!(s, "s{} = s{} + q{d} * k[kb + {d}u];", d % 4, d % 4);
+    }
+    let parts: Vec<String> = (0..4.min(hd4)).map(|c| format!("s{c}")).collect();
+    let _ = writeln!(s, "let sv = {};\nlet sc = sv.x + sv.y + sv.z + sv.w;", parts.join(" + "));
+    s.push_str("if (sc > m) {\nlet c = exp(m - sc);\nl = l * c;\n");
+    for d in 0..hd4 {
+        let _ = writeln!(s, "a{d} = a{d} * c;");
+    }
+    s.push_str("m = sc;\n}\nlet p = exp(sc - m);\nl = l + p;\n");
+    for d in 0..hd4 {
+        let _ = writeln!(s, "a{d} = a{d} + p * v[kb + {d}u];");
+    }
+    s.push_str("kb = kb + d4;\n}\nlet inv = 1.0 / l;\n");
+    for d in 0..hd4 {
+        let _ = writeln!(s, "o[qb + {d}u] = a{d} * inv;");
+    }
+    s.push_str("}\n");
+    s
+}
+
+struct AttKernel(u32);
+
+impl KernelSource for AttKernel {
+    fn source(&self) -> SourceTemplate {
+        SourceTemplate::new(attention_wgsl(self.0))
+    }
+
+    fn id(&self) -> KernelId {
+        KernelId::new::<Self>().info(self.0)
+    }
+}
+
+/// Whether [`attention`] should handle this head size. The kernel keeps the
+/// query and the output of a head in registers: at 128 dims (64 vec4s) it
+/// measured 9% slower than the separate ops, at 64 dims 1.1-1.5x faster.
+pub(crate) fn attention_supported(head_dim: usize) -> bool {
+    use_custom() && head_dim % 4 == 0 && (4..=64).contains(&head_dim)
+}
+
+/// `softmax(Q_h K_h^T * scale) V_h` for every head, with `q: [Tq, d]`,
+/// `k`, `v: [Tk, d]` holding the heads side by side; returns `[Tq, d]`.
+pub(crate) fn attention(
+    q: Tensor<Gpu, 2>,
+    k: Tensor<Gpu, 2>,
+    v: Tensor<Gpu, 2>,
+    n_heads: usize,
+    scale: f32,
+) -> Tensor<Gpu, 2> {
+    let [tq, d] = q.dims();
+    debug_assert!(attention_supported(d / n_heads) && k.dims() == v.dims() && k.dims()[1] == d);
+    let prim = |t: Tensor<Gpu, 2>| match t.into_primitive() {
+        TensorPrimitive::Float(t) => t,
+        _ => unreachable!("float tensor"),
+    };
+    let (q, k, v) = (prim(q), prim(k), prim(v));
+    let mut streams = OperationStreams::default();
+    streams.tensor(&q);
+    streams.tensor(&k);
+    streams.tensor(&v);
+    let out = q.client.tensor_uninitialized(vec![tq, d], DType::F32);
+    let desc = CustomOpIr::new(
+        "transcribe_attention",
+        &[q.into_ir(), k.into_ir(), v.into_ir()],
+        &[out.to_ir_out()],
+    );
+    out.client.register(streams, OperationIr::Custom(desc.clone()), AttOp { desc, n_heads, scale });
+    Tensor::from_primitive(TensorPrimitive::Float(out))
+}
+
+#[derive(Debug)]
+struct AttOp {
+    desc: CustomOpIr,
+    n_heads: usize,
+    scale: f32,
+}
+
+impl Operation<Rt> for AttOp {
+    fn execute(&self, handles: &mut HandleContainer<Handle>) {
+        let ([q, k, v], [out]) = self.desc.as_fixed();
+        let q = into_contiguous(handles.get_float_tensor::<Inner>(q));
+        let k = into_contiguous(handles.get_float_tensor::<Inner>(k));
+        let v = into_contiguous(handles.get_float_tensor::<Inner>(v));
+        let (tq, d) = (out.shape[0], out.shape[1]);
+        let tk = k.shape.dims[0];
+        let hd4 = (d / self.n_heads / 4) as u32;
+        let client = q.client.clone();
+        let info = param_buffer([tq as u32, tk as u32, (d / 4) as u32, self.scale.to_bits(), 0], |b| client.create(b));
+        let buf = client.empty(tq * d * core::mem::size_of::<f32>());
+        let res = CubeTensor::new_contiguous(
+            client.clone(),
+            q.device.clone(),
+            Shape::from(vec![tq, d]),
+            buf.clone(),
+            DType::F32,
+        );
+        client.execute(
+            Box::new(SourceKernel::new(AttKernel(hd4), CubeDim::new(ATT_WG, 1, 1))),
+            CubeCount::Static((tq as u32).div_ceil(ATT_WG), self.n_heads as u32, 1),
+            Bindings::new().with_buffers(vec![
+                q.handle.binding(),
+                k.handle.binding(),
+                v.handle.binding(),
+                buf.binding(),
+                info.binding(),
+            ]),
+        );
+        handles.register_float_tensor::<Inner>(&out.id, res);
+    }
+}
+
+/// Move a tensor of a backend known to be [`Gpu`] only at run time.
+pub(crate) fn cast<const D: usize, A: burn::tensor::backend::Backend, B: burn::tensor::backend::Backend>(
+    t: Tensor<A, D>,
+) -> Tensor<B, D> {
+    let t: Box<dyn Any> = Box::new(t);
+    *t.downcast::<Tensor<B, D>>().expect("gpu_mm::cast: same backend")
 }
 
 /// [`matmul`] for a tensor whose backend is known to be [`Gpu`] only at run time.

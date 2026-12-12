@@ -787,8 +787,7 @@ impl<B: Backend> Moss<B> {
             let v = linear(h, &blk.attn_v_w, &blk.attn_v_b)
                 .reshape([t_enc, nh, hd])
                 .swap_dims(0, 1);
-            let attn = softmax(q.mm_scaled(k.swap_dims(1, 2), scale), 2);
-            let o = attn.mm(v).swap_dims(0, 1).reshape([t_enc, ed]);
+            let o = crate::fast_ops::attention_heads(q, k, v, scale);
             x = x + linear(o, &blk.attn_out_w, &blk.attn_out_b);
 
             let f = layer_norm(x.clone(), &blk.norm_ffn_w, &blk.norm_ffn_b, WHISPER_LN_EPS);

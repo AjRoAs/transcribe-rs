@@ -6,7 +6,7 @@
 use crate::fast_ops::Mm;
 use std::time::Instant;
 
-use crate::fast_ops::{gelu, softmax};
+use crate::fast_ops::{attention, gelu};
 use burn::tensor::backend::Backend;
 use transcribe_core::backend::Cpu;
 use crate::conv1d;
@@ -661,15 +661,7 @@ impl<B: Backend> Voxtral<B> {
             let k = b.attn_k.forward(y.clone());
             let v = b.attn_v.forward(y);
 
-            let q = q.reshape([t_enc, n_heads, head_dim]).swap_dims(0, 1);
-            let k = k.reshape([t_enc, n_heads, head_dim]).swap_dims(0, 1);
-            let v = v.reshape([t_enc, n_heads, head_dim]).swap_dims(0, 1);
-
-            let scores = q.mm_scaled(k.swap_dims(1, 2), scale);
-            let probs = softmax(scores, 2);
-            let o = b
-                .attn_out
-                .forward(crate::contiguous(probs.mm(v).swap_dims(0, 1)).reshape([t_enc, d_model]));
+            let o = b.attn_out.forward(attention(q, k, v, n_heads, scale));
             x = x + o;
 
             let y = layer_norm_2d(x.clone(), &b.norm_ffn_w, &b.norm_ffn_b, K_ENC_LN_EPS);

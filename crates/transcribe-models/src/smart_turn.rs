@@ -559,12 +559,7 @@ fn mha_encoder<B: Backend>(
     v: Tensor<B, 3>, // [n_heads, T, head_dim]
     head_dim: usize,
 ) -> Tensor<B, 2> {
-    let [n_heads, t, _] = q.dims();
-    let scale = 1.0 / (head_dim as f32).sqrt();
-    let scores = q.mm_scaled(k.swap_dims(1, 2), scale);
-    let attn = softmax(scores, 2);
-    let out = attn.mm(v); // [n_heads, T, head_dim]
-    out.swap_dims(0, 1).reshape([t, n_heads * head_dim])
+    crate::fast_ops::attention_heads(q, k, v, 1.0 / (head_dim as f32).sqrt())
 }
 
 fn encode_mel<B: Backend>(

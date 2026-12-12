@@ -646,10 +646,10 @@ fn mha_attend<B: Backend>(
 ) -> Tensor<B, 2> {
     let [n_heads, t_q, _] = q.dims();
     let scale = 1.0 / (head_dim as f32).sqrt();
-    let mut scores = q.mm_scaled(k.swap_dims(1, 2), scale);
-    if let Some(m) = mask {
-        scores = scores + m;
-    }
+    let Some(mask) = mask else {
+        return crate::fast_ops::attention_heads(q, k, v, scale);
+    };
+    let scores = q.mm_scaled(k.swap_dims(1, 2), scale) + mask;
     let attn = softmax(scores, 2);
     let out = attn.mm(v); // [n_heads, T_q, head_dim]
     out.swap_dims(0, 1).reshape([t_q, n_heads * head_dim])

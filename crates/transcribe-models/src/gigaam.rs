@@ -1156,8 +1156,7 @@ impl<B: Backend> Gigaam<B> {
             let v = (y.mm(b.attn_v_t.clone()) + b.attn_v_b.clone().unsqueeze_dim::<2>(0))
                 .reshape([t_enc, n_heads, hd])
                 .swap_dims(0, 1);
-            let scores = softmax(q.mm_scaled(k_t, scale), 2);
-            let o = scores.mm(v).swap_dims(0, 1).reshape([t_enc, d]);
+            let o = crate::fast_ops::attention_heads(q, k_t.swap_dims(1, 2), v, scale);
             let o = o.mm(b.attn_out_t.clone()) + b.attn_out_b.clone().unsqueeze_dim::<2>(0);
             x = x + o;
 

@@ -8,7 +8,7 @@
 
 use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
-use crate::fast_ops::{silu, softmax};
+use crate::fast_ops::silu;
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;
@@ -448,8 +448,7 @@ impl<B: Backend> MedAsr<B> {
         let q = q.swap_dims(0, 1);
         let k_t = k.swap_dims(0, 1).swap_dims(1, 2); // [H, hd, T]
         let v = v.swap_dims(0, 1);
-        let scores = softmax(q.mm_scaled(k_t, scale), 2);
-        let o = scores.mm(v).swap_dims(0, 1).reshape([t, d]);
+        let o = crate::fast_ops::attention_heads(q, k_t.swap_dims(1, 2), v, scale);
         x = x + o.mm(b.attn_o_t.clone());
 
         // Conv module (GLU + asymmetric-pad depthwise conv + fused BN + SiLU + pw2)

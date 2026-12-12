@@ -712,11 +712,7 @@ impl<B: Backend> Qwen3Asr<B> {
             let v = (xn.mm(blk.attn_v_w_t.clone()) + blk.attn_v_b.clone().unsqueeze::<2>())
                 .reshape([t_enc, nh, hd])
                 .swap_dims(0, 1);
-            let attn = softmax(q.mm_scaled(k.swap_dims(1, 2), scale), 2);
-            let o = attn
-                .mm(v)
-                .swap_dims(0, 1)
-                .reshape([t_enc, dm])
+            let o = crate::fast_ops::attention_heads(q, k, v, scale)
                 .mm(blk.attn_out_w_t.clone())
                 + blk.attn_out_b.clone().unsqueeze::<2>();
             x = x + o;

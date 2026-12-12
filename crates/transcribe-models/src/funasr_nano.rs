@@ -7,7 +7,6 @@
 
 use crate::fast_ops::Mm;
 use burn::tensor::activation::relu;
-use crate::fast_ops::softmax;
 use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{KaldiFbankFrontend, KaldiFbankParams};
@@ -357,7 +356,6 @@ impl<B: Backend> FunasrNano<B> {
 
     fn run_adaptor(&self, enc_out: Tensor<B, 2>) -> Tensor<B, 2> {
         let [t, _] = enc_out.dims();
-        let llm = self.hp.adaptor_llm_dim;
         let nh = self.hp.adaptor_n_heads;
         let hd = self.hp.adaptor_d_head;
         let eps = self.hp.adaptor_layer_norm_eps;
@@ -381,11 +379,7 @@ impl<B: Backend> FunasrNano<B> {
             let v = (y.mm(blk.attn_v_w_t.clone()) + blk.attn_v_b.clone().unsqueeze::<2>())
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
-            let attn = softmax(q.mm_scaled(k.swap_dims(1, 2), scale), 2);
-            let o = attn
-                .mm(v)
-                .swap_dims(0, 1)
-                .reshape([t, llm])
+            let o = crate::fast_ops::attention_heads(q, k, v, scale)
                 .mm(blk.attn_out_w_t.clone())
                 + blk.attn_out_b.clone().unsqueeze::<2>();
             x = x + o;

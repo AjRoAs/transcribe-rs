@@ -9,7 +9,7 @@
 
 use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
-use crate::fast_ops::{gelu, softmax};
+use crate::fast_ops::gelu;
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;
@@ -415,8 +415,7 @@ fn run_block<B: Backend>(
     let q = apply_rope_neox(q, hp.enc_rope_base);
     let k = apply_rope_neox(k, hp.enc_rope_base);
 
-    let attn = softmax(q.mm_scaled(k.swap_dims(1, 2), scale), 2);
-    let o = attn.mm(v).swap_dims(0, 1).reshape([t, d]);
+    let o = crate::fast_ops::attention_heads(q, k, v, scale);
     let x = x + linear(o, &b.attn_out_w, &b.attn_out_b);
 
     let f = layer_norm(x.clone(), &b.norm2_w, &b.norm2_b, hp.enc_ln_eps);

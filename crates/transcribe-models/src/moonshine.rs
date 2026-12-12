@@ -797,12 +797,7 @@ impl<B: Backend> Moonshine<B> {
             let q = apply_partial_rope(q, 0, rot_dim, self.hp.rope_theta, &self.device);
             let k = apply_partial_rope(k, 0, rot_dim, self.hp.rope_theta, &self.device);
 
-            let scores = q.mm_scaled(k.swap_dims(1, 2), scale);
-            let attn = softmax(scores, 2);
-            let ctx = attn
-                .mm(v)
-                .swap_dims(0, 1)
-                .reshape([t, d_model])
+            let ctx = crate::fast_ops::attention_heads(q, k, v, scale)
                 .mm(blk.attn_out_t.clone());
             h = h + ctx;
 

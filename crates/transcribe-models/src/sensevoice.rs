@@ -6,7 +6,6 @@
 
 use crate::fast_ops::Mm;
 use burn::tensor::activation::relu;
-use crate::fast_ops::softmax;
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;
@@ -200,10 +199,7 @@ pub(crate) fn sanm_attention<B: Backend>(
     let kh = k.reshape([t, n_heads, head_dim]).swap_dims(0, 1); // [H, T, D_h]
     let vh = v.reshape([t, n_heads, head_dim]).swap_dims(0, 1); // [H, T, D_h]
 
-    let scores = qh.mm_scaled(kh.swap_dims(1, 2), scale); // [H, T, T]
-    let attn = softmax(scores, 2);
-    let o = attn.mm(vh); // [H, T, D_h]
-    let o = o.swap_dims(0, 1).reshape([t, d_model]);
+    let o = crate::fast_ops::attention_heads(qh, kh, vh, scale); // [T, d_model]
     let o = o.mm(b.attn_out_w_t.clone()) + b.attn_out_b.clone().unsqueeze::<2>();
 
     o + fsmn

@@ -335,6 +335,113 @@ pub(crate) fn shaw_rel_shift<B: Backend>(bd: Tensor<B, 4>, ctx: usize) -> Tensor
     Tensor::from_data(TensorData::new(out, [n_blocks, n_heads, ctx, ctx]), &device)
 }
 
+struct OutPtr(*mut f32);
+// SAFETY: tasks write disjoint regions of the buffer behind the pointer.
+unsafe impl Send for OutPtr {}
+unsafe impl Sync for OutPtr {}
+impl OutPtr {
+    fn get(&self) -> *mut f32 {
+        self.0
+    }
+}
+
+/// Unmasked multi-head attention: `softmax(Q_h K_h^T * scale) V_h` per head,
+/// with `q: [Tq, d]` and `k`, `v: [Tk, d]` holding the heads side by side
+/// (the layout linear layers produce); returns `[Tq, d]`.
+///
+/// Both fast paths avoid materializing the `[heads, Tq, Tk]` scores and
+/// probabilities, which for a 1500-frame encoder is 2 x 180 MB per layer and
+/// made attention memory-bound: the host works in tiles of queries that stay
+/// in L2, the GPU kernel uses an online softmax.
+pub(crate) fn attention<B: Backend>(
+    q: Tensor<B, 2>,
+    k: Tensor<B, 2>,
+    v: Tensor<B, 2>,
+    n_heads: usize,
+    scale: f32,
+) -> Tensor<B, 2> {
+    let [tq, d] = q.dims();
+    let [tk, _] = k.dims();
+    let hd = d / n_heads;
+    // `TRANSCRIBE_ATTENTION=split` keeps the three separate ops for A/B runs.
+    static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fused = *FUSED.get_or_init(|| std::env::var("TRANSCRIBE_ATTENTION").as_deref() != Ok("split"));
+    if fused
+        && std::any::TypeId::of::<B>() == std::any::TypeId::of::<transcribe_core::backend::Gpu>()
+        && crate::gpu_mm::attention_supported(hd)
+    {
+        use crate::gpu_mm::{attention, cast};
+        return cast(attention(cast(q), cast(k), cast(v), n_heads, scale));
+    }
+    if fused && is_cpu_backend::<B>() && tq * tk * d >= SERIAL_MAX_WORK {
+        let device = q.device();
+        let out = with_host_slice(&q, |qs| {
+            with_host_slice(&k, |ks| with_host_slice(&v, |vs| attention_host(qs, ks, vs, tq, tk, d, n_heads, scale)))
+        });
+        return Tensor::from_data(TensorData::new(out, [tq, d]), &device);
+    }
+    let heads = |t: Tensor<B, 2>, len: usize| t.reshape([len, n_heads, hd]).swap_dims(0, 1);
+    let probs = softmax(heads(q, tq).mm_scaled(heads(k, tk).swap_dims(1, 2), scale), 2);
+    crate::contiguous(probs.mm(heads(v, tk)).swap_dims(0, 1)).reshape([tq, d])
+}
+
+/// [`attention`] for operands already split as `[heads, T, head_dim]`
+/// (typically lazy permutes of `[T, heads, head_dim]`, which fold back for free).
+pub(crate) fn attention_heads<B: Backend>(q: Tensor<B, 3>, k: Tensor<B, 3>, v: Tensor<B, 3>, scale: f32) -> Tensor<B, 2> {
+    let [h, tq, hd] = q.dims();
+    let [_, tk, _] = k.dims();
+    let flat = |t: Tensor<B, 3>, len: usize| crate::contiguous(t.swap_dims(0, 1)).reshape([len, h * hd]);
+    attention(flat(q, tq), flat(k, tk), flat(v, tk), h, scale)
+}
+
+fn attention_host(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, d: usize, n_heads: usize, scale: f32) -> Vec<f32> {
+    /// Queries per task: scores and probabilities of a tile fit in L2.
+    const TILE: usize = 32;
+    let hd = d / n_heads;
+    let tiles = tq.div_ceil(TILE);
+    let mut out = vec![0.0f32; tq * d];
+    let optr = OutPtr(out.as_mut_ptr());
+    (0..n_heads * tiles).into_par_iter().for_each_init(
+        || (vec![0.0f32; TILE * tk], vec![0.0f32; TILE * tk]),
+        |(scores, probs), task| {
+            let (h, r0) = (task / tiles, (task % tiles) * TILE);
+            let rows = TILE.min(tq - r0);
+            // SAFETY: the operands are `[T, d]` slices; head `h` of row `r`
+            // starts at `r * d + h * hd`, which the strides below describe.
+            unsafe {
+                gemm::gemm(
+                    rows, tk, hd,
+                    scores.as_mut_ptr(), 1, tk as isize, false,
+                    q.as_ptr().add(r0 * d + h * hd), 1, d as isize,
+                    k.as_ptr().add(h * hd), d as isize, 1,
+                    0.0f32, scale,
+                    false, false, false,
+                    gemm::Parallelism::None,
+                );
+            }
+            for (s, p) in scores[..rows * tk].chunks(tk).zip(probs.chunks_mut(tk)) {
+                let max = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let inv = 1.0 / exp_shifted(p, s, max);
+                p.iter_mut().for_each(|x| *x *= inv);
+            }
+            // SAFETY: as above; this task alone writes rows `r0..r0 + rows`
+            // of head `h` in `out`.
+            unsafe {
+                gemm::gemm(
+                    rows, hd, tk,
+                    optr.get().add(r0 * d + h * hd), 1, d as isize, false,
+                    probs.as_ptr(), 1, tk as isize,
+                    v.as_ptr().add(h * hd), 1, d as isize,
+                    0.0f32, 1.0f32,
+                    false, false, false,
+                    gemm::Parallelism::None,
+                );
+            }
+        },
+    );
+    out
+}
+
 /// `a.mm(b)`: [`matmul`] as a method, so model code keeps its chaining style.
 pub(crate) trait Mm {
     fn mm(self, rhs: Self) -> Self;
@@ -710,6 +817,50 @@ mod tests {
         let mut m = [1.0f32; 8];
         exp_shifted(&mut m, &[0.0, -1.0e9, f32::NEG_INFINITY, -100.0, 0.0, 0.0, 0.0, 0.0], 0.0);
         assert_eq!(&m[..5], &[1.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+
+    fn attention_reference<B: Backend>(q: Tensor<B, 2>, k: Tensor<B, 2>, v: Tensor<B, 2>, h: usize, scale: f32) -> Vec<f32> {
+        let ([tq, d], [tk, _]) = (q.dims(), k.dims());
+        let heads = |t: Tensor<B, 2>, len: usize| t.reshape([len, h, d / h]).swap_dims(0, 1);
+        let scores = heads(q, tq).matmul(heads(k, tk).swap_dims(1, 2)) * scale;
+        let probs = burn::tensor::activation::softmax(scores, 2);
+        let o = probs.matmul(heads(v, tk)).swap_dims(0, 1).reshape([tq, d]);
+        o.into_data().into_vec().unwrap()
+    }
+
+    #[test]
+    fn attention_matches_reference() {
+        // 70 queries: two full tiles and a ragged one; 3 heads of 8.
+        let (q, k, v) = (t([70, 24], 91), t([53, 24], 92), t([53, 24], 93));
+        let want = attention_reference(q.clone(), k.clone(), v.clone(), 3, 0.35);
+        let got: Vec<f32> = attention(q, k, v, 3, 0.35).into_data().into_vec().unwrap();
+        let d = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(d < 1e-5, "max diff {d}");
+    }
+
+    #[test]
+    fn attention_host_matches_reference() {
+        let (q, k, v) = (t([70, 24], 94), t([53, 24], 95), t([53, 24], 96));
+        let want = attention_reference(q.clone(), k.clone(), v.clone(), 3, 0.35);
+        let host = |x: Tensor<Cpu, 2>| -> Vec<f32> { x.into_data().into_vec().unwrap() };
+        let got = attention_host(&host(q), &host(k), &host(v), 70, 53, 24, 3, 0.35);
+        let d = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(d < 1e-5, "max diff {d}");
+    }
+
+    /// Needs a GPU adapter: `cargo test -- --ignored gpu_attention_matches_reference`.
+    #[test]
+    #[ignore]
+    fn gpu_attention_matches_reference() {
+        use transcribe_core::backend::Gpu;
+        transcribe_core::backend::init_gpu();
+        let dev = Default::default();
+        let g = |v: Tensor<Cpu, 2>| Tensor::<Gpu, 2>::from_data(v.into_data(), &dev);
+        let (q, k, v) = (g(t([70, 24], 91)), g(t([53, 24], 92)), g(t([53, 24], 93)));
+        let want = attention_reference(q.clone(), k.clone(), v.clone(), 3, 0.35);
+        let got: Vec<f32> = attention(q, k, v, 3, 0.35).into_data().into_vec().unwrap();
+        let d = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(d < 1e-5, "max diff {d}");
     }
 
     #[test]
