@@ -153,6 +153,8 @@ pub enum GgufError {
     UnsupportedType(GgmlType, u32),
     #[error("truncated data section")]
     Truncated,
+    #[error("{0}")]
+    Other(String),
 }
 
 struct Reader<'a> {
@@ -213,6 +215,8 @@ pub struct GgufFile {
     pub kv: HashMap<String, MetaValue>,
     pub tensors: Vec<TensorInfo>,
     data_start: usize,
+    /// Tensors replaced in memory (LoRA merges): name -> F32 bytes.
+    overrides: HashMap<String, Vec<u8>>,
 }
 
 impl GgufFile {
@@ -259,7 +263,7 @@ impl GgufFile {
         // table (GGML_DEFAULT_ALIGNMENT).
         let data_start = (r.pos + 31) & !31usize;
 
-        Ok(GgufFile { mmap, version, kv, tensors, data_start })
+        Ok(GgufFile { mmap, version, kv, tensors, data_start, overrides: HashMap::new() })
     }
 
     // ---- metadata accessors -------------------------------------------
@@ -405,6 +409,9 @@ impl GgufFile {
         let t = self
             .tensor(name)
             .ok_or_else(|| GgufError::UnknownTensor(name.to_string()))?;
+        if let Some(bytes) = self.overrides.get(name) {
+            return Ok(bytes);
+        }
         let n = self.tensor_raw_bytes(t);
         let start = self.data_start + t.offset as usize;
         self.mmap
@@ -486,6 +493,31 @@ impl GgufFile {
             return Ok(None);
         }
         Ok(q4_blocks_from_bytes(t.dtype, self.tensor_bytes(name)?))
+    }
+
+    /// Replace a tensor's contents in memory with `data` (same element
+    /// count, stored as F32). Every later read sees the new values; the file
+    /// is untouched. Used to merge LoRA adapters at load time.
+    pub fn override_tensor_f32(&mut self, name: &str, data: &[f32]) -> Result<(), GgufError> {
+        let t = self
+            .tensors
+            .iter_mut()
+            .find(|t| t.name == name)
+            .ok_or_else(|| GgufError::UnknownTensor(name.to_string()))?;
+        if t.n_elements() != data.len() {
+            return Err(GgufError::WrongType {
+                key: name.to_string(),
+                expected: "same element count",
+                found: format!("{} vs {}", data.len(), t.n_elements()),
+            });
+        }
+        t.dtype = GgmlType::F32;
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.overrides.insert(name.to_string(), bytes);
+        Ok(())
     }
 
     /// Load a 2-D weight tensor as f32 with optional transpose semantics
@@ -998,5 +1030,125 @@ mod tests {
         dequant_q4_0(&b, &mut out);
         assert_eq!(out.len(), 32);
         assert!(out.iter().all(|v| *v == 0.0));
+    }
+}
+
+// ---- writer -----------------------------------------------------------------
+
+fn meta_type_id(v: &MetaValue) -> u32 {
+    match v {
+        MetaValue::U8(_) => 0,
+        MetaValue::I8(_) => 1,
+        MetaValue::U16(_) => 2,
+        MetaValue::I16(_) => 3,
+        MetaValue::U32(_) => 4,
+        MetaValue::I32(_) => 5,
+        MetaValue::F32(_) => 6,
+        MetaValue::Bool(_) => 7,
+        MetaValue::String(_) => 8,
+        MetaValue::Array(_) => 9,
+        MetaValue::U64(_) => 10,
+        MetaValue::I64(_) => 11,
+        MetaValue::F64(_) => 12,
+    }
+}
+
+fn write_meta_payload(out: &mut Vec<u8>, v: &MetaValue) {
+    match v {
+        MetaValue::U8(x) => out.push(*x),
+        MetaValue::I8(x) => out.push(*x as u8),
+        MetaValue::U16(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::I16(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::U32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::I32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::F32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::Bool(x) => out.push(*x as u8),
+        MetaValue::String(x) => {
+            out.extend_from_slice(&(x.len() as u64).to_le_bytes());
+            out.extend_from_slice(x.as_bytes());
+        }
+        MetaValue::Array(items) => {
+            let et = items.first().map(meta_type_id).unwrap_or(0);
+            out.extend_from_slice(&et.to_le_bytes());
+            out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for it in items {
+                write_meta_payload(out, it);
+            }
+        }
+        MetaValue::U64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::I64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        MetaValue::F64(x) => out.extend_from_slice(&x.to_le_bytes()),
+    }
+}
+
+/// Builds a GGUF v3 file: metadata in insertion order, then tensors.
+#[derive(Default)]
+pub struct GgufWriter {
+    kv: Vec<(String, MetaValue)>,
+    tensors: Vec<(String, Vec<usize>, GgmlType, Vec<u8>)>,
+}
+
+impl GgufWriter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn meta(&mut self, key: &str, value: MetaValue) -> &mut Self {
+        self.kv.push((key.to_string(), value));
+        self
+    }
+
+    /// Add a tensor whose `bytes` are already encoded as `dtype`. `dims` are
+    /// in GGUF order (fastest-varying first).
+    pub fn tensor(&mut self, name: &str, dims: &[usize], dtype: GgmlType, bytes: Vec<u8>) -> &mut Self {
+        self.tensors.push((name.to_string(), dims.to_vec(), dtype, bytes));
+        self
+    }
+
+    pub fn tensor_f32(&mut self, name: &str, dims: &[usize], data: &[f32]) -> &mut Self {
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.tensor(name, dims, GgmlType::F32, bytes)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(&0x46554747u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(self.kv.len() as u64).to_le_bytes());
+        for (k, v) in &self.kv {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&meta_type_id(v).to_le_bytes());
+            write_meta_payload(&mut out, v);
+        }
+        let mut offset = 0usize;
+        for (name, dims, dtype, bytes) in &self.tensors {
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                out.extend_from_slice(&(*d as u64).to_le_bytes());
+            }
+            out.extend_from_slice(&dtype.id().to_le_bytes());
+            out.extend_from_slice(&(offset as u64).to_le_bytes());
+            offset = (offset + bytes.len() + 31) & !31;
+        }
+        // Data starts at the next 32-byte boundary (GGML_DEFAULT_ALIGNMENT);
+        // every tensor is padded to one.
+        out.resize((out.len() + 31) & !31, 0);
+        for (_, _, _, bytes) in &self.tensors {
+            out.extend_from_slice(bytes);
+            out.resize((out.len() + 31) & !31, 0);
+        }
+        out
+    }
+
+    pub fn write(&self, path: &Path) -> Result<(), GgufError> {
+        std::fs::write(path, self.to_bytes())?;
+        Ok(())
     }
 }

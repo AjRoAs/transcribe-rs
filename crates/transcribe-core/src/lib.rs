@@ -8,6 +8,8 @@
 //! - [`fbank`]: log-mel frontends (NeMo/Whisper/Voxtral/SpeechBrain configs
 //!   + Kaldi fbank with LFR/CMVN).
 //! - [`tokenizer`]: GPT-2 byte-level BPE, SentencePiece BPE/unigram, charwise.
+//! - [`lora`]: LoRA adapters (GGUF / PEFT safetensors), merge at load time.
+//! - [`stream`]: incremental transcription with interim results.
 //! - [`session`]: RunParams / Transcript / Session trait.
 //!
 //! Family implementations live in `transcribe-models`.
@@ -16,7 +18,9 @@ pub mod audio;
 pub mod backend;
 pub mod fbank;
 pub mod gguf;
+pub mod lora;
 pub mod session;
+pub mod stream;
 pub mod tokenizer;
 
 pub use session::{Feature, RunParams, Segment, Session, SessionError, StreamSession, Task, TimestampKind, Transcript, Word};

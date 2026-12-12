@@ -2131,6 +2131,12 @@ impl<B: Backend> Session for Parakeet<B> {
         "parakeet"
     }
 
+    /// Cache-aware (chunked) variants emit tokens as audio arrives; the
+    /// others would only buffer, so they stream through the windowed mode.
+    fn native_stream(&mut self) -> Option<&mut dyn StreamSession> {
+        (self.hp.enc_att_context_style == AttContextStyle::ChunkedLimited).then_some(self as &mut dyn StreamSession)
+    }
+
     fn supports(&self, feature: Feature) -> bool {
         match feature {
             Feature::Timestamps => true,
@@ -2227,7 +2233,7 @@ impl<B: Backend> StreamSession for Parakeet<B> {
         let chunk_mel_frames = chunk_enc_frames * self.hp.enc_subsampling_factor;
         let chunk_samples = chunk_mel_frames * self.hp.fe_hop_length;
 
-        let mut committed = String::new();
+        let mut emitted = false;
         while self.stream.as_ref().unwrap().pcm_buf.len() >= chunk_samples {
             let pcm_chunk: Vec<f32> = self
                 .stream
@@ -2267,15 +2273,19 @@ impl<B: Backend> StreamSession for Parakeet<B> {
             }
             self.stream.as_mut().unwrap().started = true;
 
-            let piece = self.process_streaming_chunk(&mel_in, total_frames, drop_extra)?;
-            committed.push_str(&piece);
+            emitted |= !self.process_streaming_chunk(&mel_in, total_frames, drop_extra)?.is_empty();
         }
 
-        if committed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(committed))
+        if !emitted {
+            return Ok(None);
         }
+        let ids: Vec<i32> = self.stream.as_ref().unwrap().emitted_tokens.iter().map(|t| t.id).collect();
+        Ok(Some(self.tok.decode(&ids).trim().to_string()))
+    }
+
+    /// Emitted tokens are final.
+    fn append_only(&self) -> bool {
+        true
     }
 
     fn flush(&mut self) -> Result<Transcript, SessionError> {

@@ -1268,7 +1268,10 @@ pub struct Whisper<B: Backend> {
 }
 
 impl<B: Backend> Whisper<B> {
-    pub fn load(gguf: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
+    /// Everything but the weights: hyper-parameters, mel frontend, tokenizer
+    /// and the language table (codes and their token ids).
+    #[allow(clippy::type_complexity)]
+    fn load_parts(gguf: &GgufFile) -> Result<(WhisperHParams, MelFrontend, Tokenizer, Vec<String>, Vec<i32>), SessionError> {
         let hp = WhisperHParams::from_gguf(gguf)?;
         let tok = Tokenizer::from_gguf(gguf)?;
 
@@ -1310,7 +1313,11 @@ impl<B: Backend> Whisper<B> {
             filterbank: fb,
             ..MelConfig::default()
         };
-        let mel = MelFrontend::new(mel_cfg);
+        Ok((hp, MelFrontend::new(mel_cfg), tok, lang_codes, lang_token_ids))
+    }
+
+    pub fn load(gguf: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
+        let (hp, mel, tok, lang_codes, lang_token_ids) = Self::load_parts(gguf)?;
         let dec_device = <Cpu as Backend>::Device::default();
         let weights = WhisperWeights::load(gguf, &hp, device, &dec_device)?;
 
@@ -1806,6 +1813,128 @@ impl<B: Backend> Session for Whisper<B> {
             tokens_per_second,
             decode_secs,
         })
+    }
+}
+
+// ---- LoRA fine-tuning -------------------------------------------------------
+
+impl<A: Backend> WhisperWeights<A, A> {
+    /// Every linear layer with the name of its GGUF weight tensor.
+    fn linears_mut(&mut self) -> Vec<(String, &mut crate::fast_linear::FastLinear<A>)> {
+        let mut out = Vec::new();
+        for (i, b) in self.enc_blocks.iter_mut().enumerate() {
+            out.push((format!("enc.blocks.{i}.attn.q.weight"), &mut b.attn_q.inner));
+            out.push((format!("enc.blocks.{i}.attn.k.weight"), &mut b.attn_k.inner));
+            out.push((format!("enc.blocks.{i}.attn.v.weight"), &mut b.attn_v.inner));
+            out.push((format!("enc.blocks.{i}.attn.out.weight"), &mut b.attn_out.inner));
+            out.push((format!("enc.blocks.{i}.ffn.fc1.weight"), &mut b.ffn_fc1.inner));
+            out.push((format!("enc.blocks.{i}.ffn.fc2.weight"), &mut b.ffn_fc2.inner));
+        }
+        for (i, b) in self.dec_blocks.iter_mut().enumerate() {
+            out.push((format!("dec.blocks.{i}.self_attn.q.weight"), &mut b.self_q.inner));
+            out.push((format!("dec.blocks.{i}.self_attn.k.weight"), &mut b.self_k.inner));
+            out.push((format!("dec.blocks.{i}.self_attn.v.weight"), &mut b.self_v.inner));
+            out.push((format!("dec.blocks.{i}.self_attn.out.weight"), &mut b.self_out.inner));
+            out.push((format!("dec.blocks.{i}.cross_attn.q.weight"), &mut b.cross_q.inner));
+            out.push((format!("dec.blocks.{i}.cross_attn.k.weight"), &mut b.cross_k.inner));
+            out.push((format!("dec.blocks.{i}.cross_attn.v.weight"), &mut b.cross_v.inner));
+            out.push((format!("dec.blocks.{i}.cross_attn.out.weight"), &mut b.cross_out.inner));
+            out.push((format!("dec.blocks.{i}.ffn.fc1.weight"), &mut b.ffn_fc1.inner));
+            out.push((format!("dec.blocks.{i}.ffn.fc2.weight"), &mut b.ffn_fc2.inner));
+        }
+        out
+    }
+}
+
+/// Whisper with encoder and decoder on one autodiff backend, for
+/// teacher-forced training of LoRA branches.
+pub(crate) struct WhisperTrainer<A: Backend> {
+    hp: WhisperHParams,
+    weights: WhisperWeights<A, A>,
+    mel: MelFrontend,
+    tok: Tokenizer,
+    lang_codes: Vec<String>,
+    lang_token_ids: Vec<i32>,
+    device: A::Device,
+}
+
+impl<A: Backend> WhisperTrainer<A> {
+    pub(crate) fn load(gguf: &GgufFile, device: &A::Device) -> Result<Self, SessionError> {
+        let m = Whisper::<A>::load_parts(gguf)?;
+        let weights = WhisperWeights::<A, A>::load(gguf, &m.0, device, device)?;
+        Ok(WhisperTrainer { hp: m.0, weights, mel: m.1, tok: m.2, lang_codes: m.3, lang_token_ids: m.4, device: device.clone() })
+    }
+}
+
+impl<A: Backend> crate::lora_train::LoraModel<A> for WhisperTrainer<A> {
+    fn linears(&mut self) -> Vec<(String, &mut crate::fast_linear::FastLinear<A>)> {
+        self.weights.linears_mut()
+    }
+
+    /// Mean cross-entropy of the transcript tokens (and the end token) given
+    /// the audio and the task prompt, as the decoder is trained upstream:
+    /// `<|sot|><|lang|><|transcribe|><|notimestamps|> text <|eot|>`.
+    fn loss(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<Tensor<A, 1>, SessionError> {
+        let hp = &self.hp;
+        if audio.len() > hp.fe_n_samples {
+            return Err(SessionError::Other(format!(
+                "whisper: training clips must fit one window ({:.0} s), got {:.1} s",
+                hp.fe_n_samples as f32 / hp.fe_sample_rate as f32,
+                audio.len() as f32 / hp.fe_sample_rate as f32
+            )));
+        }
+        let eos_id = if self.tok.eos_id >= 0 { self.tok.eos_id } else { 50257 };
+        let mut seq = vec![hp.decoder_start_token_id];
+        if hp.cap_lang_detect {
+            let lang = language.unwrap_or("en");
+            let pos = self.lang_codes.iter().position(|c| c == lang).ok_or_else(|| {
+                SessionError::Unsupported(format!("whisper: language '{lang}' not supported by model"))
+            })?;
+            seq.push(self.lang_token_ids[pos]);
+            seq.push(hp.transcribe_token_id);
+        }
+        seq.push(hp.no_timestamps_token_id);
+        let n_prompt = seq.len();
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(SessionError::Other("whisper: empty training transcript".into()));
+        }
+        seq.extend(self.tok.encode(&format!(" {text}"))?);
+        seq.push(eos_id);
+        if seq.len() > hp.dec_max_target_positions {
+            return Err(SessionError::Other(format!(
+                "whisper: transcript is {} tokens, the decoder holds {}",
+                seq.len(),
+                hp.dec_max_target_positions
+            )));
+        }
+
+        let n_mels = hp.enc_num_mel_bins;
+        let frames = hp.fe_nb_max_frames.max(3000);
+        let mut pcm = vec![0.0f32; hp.fe_n_samples];
+        pcm[..audio.len()].copy_from_slice(audio);
+        let mel_res = self.mel.compute(&pcm, None);
+        if mel_res.n_mels != n_mels || mel_res.n_frames == 0 {
+            return Err(SessionError::Other("whisper: empty or invalid mel spectrogram".into()));
+        }
+        let take = mel_res.n_frames.min(frames);
+        let mut chunk = vec![0.0f32; n_mels * frames];
+        for m in 0..n_mels {
+            chunk[m * frames..m * frames + take].copy_from_slice(&mel_res.mel[m * mel_res.n_frames..m * mel_res.n_frames + take]);
+        }
+        let mel_t = Tensor::<A, 3>::from_data(TensorData::new(chunk, [1, n_mels, frames]), &self.device);
+        let enc = encode_mel(&self.weights, hp, mel_t);
+        let cross = compute_cross_kv(&self.weights, hp, &enc);
+        let mut self_kv = SelfKv::new(hp.dec_n_layers);
+        let n_in = seq.len() - 1;
+        let logits = decode_step(&self.weights, hp, &cross, &mut self_kv, &seq[..n_in], &self.device);
+        // Row `i` predicts `seq[i + 1]`; score from the first text token on.
+        let first = n_prompt - 1;
+        let logp = burn::tensor::activation::log_softmax(logits.slice([first..n_in, 0..hp.dec_vocab_size]), 1);
+        let targets: Vec<i32> = seq[n_prompt..].to_vec();
+        let n = targets.len();
+        let idx = Tensor::<A, 2, Int>::from_data(TensorData::new(targets, [n, 1]), &self.device);
+        Ok(logp.gather(1, idx).mean().neg())
     }
 }
 

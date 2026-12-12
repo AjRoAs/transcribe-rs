@@ -3,11 +3,15 @@ name = "transcribe-tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "transcribe tools: quantize + bench."
+description = "transcribe tools: quantize, bench, lora."
 
 [[bin]]
 name = "transcribe-quantize"
 path = "src/quantize.rs"
+
+[[bin]]
+name = "transcribe-lora"
+path = "src/lora.rs"
 
 [[bin]]
 name = "transcribe-bench"
@@ -18,3 +22,5 @@ transcribe-core = { path = "../transcribe-core" }
 transcribe-models = { path = "../transcribe-models" }
 clap = { workspace = true }
 half = { workspace = true }
+fancy-regex = "0.14"
+serde_json = "1"

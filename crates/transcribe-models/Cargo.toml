@@ -18,3 +18,4 @@ burn-ir = { workspace = true }
 cubecl = { workspace = true }
 bytemuck = { workspace = true }
 ndarray = { workspace = true }
+fancy-regex = "0.14"

@@ -5,6 +5,9 @@
 //!   transcribe devices
 //!   transcribe vad -m SILERO.gguf AUDIO.wav
 //!   transcribe langid -m MODEL.gguf AUDIO.wav
+//!   transcribe stream -m MODEL.gguf AUDIO.wav        (interim + final text)
+//!   arecord -q -f S16_LE -r 16000 -c 1 -t raw | transcribe stream -m MODEL.gguf -
+//!   transcribe -m MODEL.gguf --lora ADAPTER.gguf AUDIO.wav
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -12,8 +15,9 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use transcribe_core::audio::Audio;
 use transcribe_core::backend::{self, BackendKind};
-use transcribe_core::session::{RunParams, TimestampKind, VadParams};
-use transcribe_models::load_model;
+use transcribe_core::session::{RunParams, Session, TimestampKind, VadParams};
+use transcribe_core::stream::{StreamConfig, Streamer};
+use transcribe_models::{load_model_with, LoadOptions};
 
 #[derive(Parser)]
 #[command(name = "transcribe", about = "GGUF speech-to-text (pure Rust)", version)]
@@ -85,7 +89,41 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 5)]
     top: usize,
 
-    /// Audio files (or a batch file with one path per line).
+    /// LoRA adapter to merge at load: PATH or PATH:STRENGTH (repeatable).
+    /// GGUF adapters, or PEFT `adapter_model.safetensors` for whisper.
+    #[arg(long, global = true)]
+    lora: Vec<String>,
+
+    /// stream: seconds of new audio between interim decodes.
+    #[arg(long, global = true, default_value_t = 1.0)]
+    step: f32,
+
+    /// stream: longest window re-decoded at once, in seconds.
+    #[arg(long, global = true, default_value_t = 20.0)]
+    window: f32,
+
+    /// stream: trailing silence that closes a segment, in seconds.
+    #[arg(long, global = true, default_value_t = 0.6)]
+    silence: f32,
+
+    /// stream: audio fed per call, in milliseconds.
+    #[arg(long, global = true, default_value_t = 100)]
+    chunk_ms: usize,
+
+    /// stream: pace a file at real time instead of as fast as possible.
+    #[arg(long, global = true)]
+    realtime: bool,
+
+    /// stream: one JSON object per update on stdout.
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// stream: ignore the model's own streaming mode (re-decode a window).
+    #[arg(long, global = true)]
+    windowed: bool,
+
+    /// Audio files (or a batch file with one path per line). `stream` also
+    /// takes `-`: raw 16 kHz mono s16le PCM on stdin.
     #[arg(global = true)]
     audio: Vec<PathBuf>,
 }
@@ -102,8 +140,145 @@ enum Command {
     Langid,
     /// Turn detection (smart turn).
     Turn,
+    /// Transcribe incrementally: interim text while audio arrives, final
+    /// text as it settles.
+    Stream,
     /// List compute devices.
     Devices,
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Where `stream` reads audio from.
+enum PcmSource {
+    Memory(Vec<f32>, usize),
+    Stdin(std::io::Stdin),
+}
+
+impl PcmSource {
+    /// Up to `n` samples; empty at the end.
+    fn next(&mut self, n: usize) -> Vec<f32> {
+        match self {
+            PcmSource::Memory(samples, pos) => {
+                let end = (*pos + n).min(samples.len());
+                let out = samples[*pos..end].to_vec();
+                *pos = end;
+                out
+            }
+            PcmSource::Stdin(stdin) => {
+                use std::io::Read;
+                let mut bytes = vec![0u8; n * 2];
+                let mut got = 0;
+                while got < bytes.len() {
+                    match stdin.read(&mut bytes[got..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => got += k,
+                    }
+                }
+                bytes[..got - got % 2].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect()
+            }
+        }
+    }
+}
+
+/// `stream` subcommand for one source. Committed text goes to stdout as it
+/// settles; interim text to stderr (rewritten in place on a terminal).
+fn run_stream(session: &mut dyn Session, mut src: PcmSource, cli: &Cli, params: &RunParams) -> Result<(), String> {
+    use std::io::{IsTerminal, Write};
+    let cfg = StreamConfig { step_secs: cli.step, max_window_secs: cli.window, silence_secs: cli.silence, native: !cli.windowed };
+    let mut st = Streamer::new(cfg, params.clone());
+    let chunk = (cli.chunk_ms.max(10) * 16).max(160);
+    let tty = std::io::stderr().is_terminal();
+    let (mut busy, mut n_updates, mut first_text, mut worst_feed) = (0.0f64, 0usize, None, 0.0f64);
+    let t_start = Instant::now();
+    let mut fed = 0usize;
+    let show = |u: &transcribe_core::stream::StreamUpdate, last: bool| {
+        if cli.json {
+            println!(
+                "{{\"t\":{:.2},\"committed\":{},\"tentative\":{},\"segment_end\":{},\"final\":{}}}",
+                u.audio_secs,
+                json_str(&u.committed),
+                json_str(&u.tentative),
+                u.segment_end,
+                last
+            );
+            return;
+        }
+        if tty {
+            eprint!("\r\x1b[K");
+        }
+        if !u.committed.is_empty() {
+            print!("{}", u.committed);
+            std::io::stdout().flush().ok();
+        }
+        if tty {
+            if !u.tentative.is_empty() {
+                eprint!("\x1b[2m {}\x1b[0m", u.tentative);
+            }
+        } else if !u.tentative.is_empty() {
+            eprintln!("~ {}", u.tentative);
+        }
+        if last {
+            if tty {
+                eprint!("\r\x1b[K");
+            }
+            println!();
+        }
+    };
+    loop {
+        let pcm = src.next(chunk);
+        if pcm.is_empty() {
+            break;
+        }
+        fed += pcm.len();
+        if cli.realtime {
+            let due = fed as f64 / 16000.0 - t_start.elapsed().as_secs_f64();
+            if due > 0.0 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(due));
+            }
+        }
+        let t = Instant::now();
+        let up = st.feed(session, &pcm).map_err(|e| e.to_string())?;
+        let dt = t.elapsed().as_secs_f64();
+        busy += dt;
+        worst_feed = worst_feed.max(dt);
+        if let Some(u) = up {
+            n_updates += 1;
+            if first_text.is_none() && !(u.committed.is_empty() && u.tentative.is_empty()) {
+                first_text = Some(u.audio_secs);
+            }
+            show(&u, false);
+        }
+    }
+    let t = Instant::now();
+    let u = st.finish(session).map_err(|e| e.to_string())?;
+    busy += t.elapsed().as_secs_f64();
+    show(&u, true);
+    let secs = fed as f64 / 16000.0;
+    eprintln!(
+        "  stream: {:.2} s audio, {} updates, first text at {} s, compute {:.2} s (RTF {:.3}), slowest feed {:.0} ms",
+        secs,
+        n_updates + 1,
+        first_text.map_or("-".to_string(), |t| format!("{t:.2}")),
+        busy,
+        if secs > 0.0 { busy / secs } else { 0.0 },
+        worst_feed * 1000.0
+    );
+    Ok(())
 }
 
 /// Run `f` `repeat` times; return the last result and its wall time in ms
@@ -129,7 +304,7 @@ fn main() {
         return;
     }
 
-    let model_path = cli.model.unwrap_or_else(|| {
+    let model_path = cli.model.clone().unwrap_or_else(|| {
         eprintln!("error: -m MODEL.gguf requerido");
         std::process::exit(2);
     });
@@ -150,7 +325,9 @@ fn main() {
     // Expand batch files (one path per line) like the C++ CLI.
     let mut wav_paths: Vec<PathBuf> = Vec::new();
     for a in &cli.audio {
-        if a.is_file() {
+        if cmd == Command::Stream && a.as_os_str() == "-" {
+            wav_paths.push(a.clone());
+        } else if a.is_file() {
             let ext = a.extension().and_then(|e| e.to_str()).unwrap_or("");
             if ext == "txt" || ext == "list" {
                 if let Ok(content) = std::fs::read_to_string(a) {
@@ -170,7 +347,16 @@ fn main() {
         }
     }
 
-    let mut session = match load_model(&model_path, backend_kind) {
+    let mut opts = LoadOptions::default();
+    for spec in &cli.lora {
+        // PATH or PATH:STRENGTH (a trailing ":number").
+        let (path, strength) = match spec.rsplit_once(':').and_then(|(p, s)| s.parse::<f32>().ok().map(|s| (p, s))) {
+            Some((p, s)) => (p, s),
+            None => (spec.as_str(), 1.0),
+        };
+        opts.loras.push((PathBuf::from(path), strength));
+    }
+    let mut session = match load_model_with(&model_path, backend_kind, &opts) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error cargando modelo: {e}");
@@ -185,8 +371,8 @@ fn main() {
     );
 
     let mut params = RunParams {
-        language: cli.language,
-        prompt: cli.prompt,
+        language: cli.language.clone(),
+        prompt: cli.prompt.clone(),
         timestamps: if cli.no_timestamps {
             TimestampKind::None
         } else if cli.words {
@@ -205,6 +391,13 @@ fn main() {
 
     let mut n_fail = 0;
     for path in &wav_paths {
+        if cmd == Command::Stream && path.as_os_str() == "-" {
+            if let Err(e) = run_stream(session.as_mut(), PcmSource::Stdin(std::io::stdin()), &cli, &params) {
+                eprintln!("  stdin : {e}");
+                n_fail += 1;
+            }
+            continue;
+        }
         let audio = match Audio::load_16k_mono(path) {
             Ok(a) => a,
             Err(e) => {
@@ -331,6 +524,12 @@ fn main() {
                         eprintln!("  {} : {e}", path.display());
                         n_fail += 1;
                     }
+                }
+            }
+            Command::Stream => {
+                if let Err(e) = run_stream(session.as_mut(), PcmSource::Memory(audio.samples, 0), &cli, &params) {
+                    eprintln!("  {} : {e}", path.display());
+                    n_fail += 1;
                 }
             }
             Command::Devices => unreachable!(),

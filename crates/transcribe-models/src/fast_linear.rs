@@ -1211,7 +1211,17 @@ pub(crate) enum FastLinear<B: Backend> {
     Device {
         w_t: Tensor<B, 2>,
         bias: Option<Tensor<B, 1>>,
+        /// Low-rank branch added to the output (LoRA training only; adapters
+        /// used for inference are merged into the weights at load).
+        lora: Option<LoraBranch<B>>,
     },
+}
+
+/// `y += scale * (x @ a_t) @ b_t` with `a_t: [in, rank]`, `b_t: [rank, out]`.
+pub(crate) struct LoraBranch<B: Backend> {
+    pub(crate) a_t: Tensor<B, 2>,
+    pub(crate) b_t: Tensor<B, 2>,
+    pub(crate) scale: f32,
 }
 
 impl<B: Backend> FastLinear<B> {
@@ -1252,7 +1262,27 @@ impl<B: Backend> FastLinear<B> {
         } else {
             let w_t = crate::tensor_from_row_major_t(w, out_dim, in_dim, device);
             let bias = bias.map(|b| Tensor::from_data(TensorData::new(b, [out_dim]), device));
-            Self::Device { w_t, bias }
+            Self::Device { w_t, bias, lora: None }
+        }
+    }
+
+    /// `(in_dim, out_dim)`.
+    pub(crate) fn dims(&self) -> (usize, usize) {
+        match self {
+            Self::Cpu { in_dim, out_dim, .. } => (*in_dim, *out_dim),
+            Self::Device { w_t, .. } => {
+                let [i, o] = w_t.dims();
+                (i, o)
+            }
+        }
+    }
+
+    /// Attach (or replace) the low-rank branch. Device storage only: the
+    /// host kernels have no such branch.
+    pub(crate) fn set_lora(&mut self, branch: LoraBranch<B>) {
+        match self {
+            Self::Device { lora, .. } => *lora = Some(branch),
+            Self::Cpu { .. } => panic!("set_lora: host-storage linear"),
         }
     }
 
@@ -1348,8 +1378,14 @@ impl<B: Backend> FastLinear<B> {
                 });
                 Tensor::from_data(TensorData::new(y, [m, *out_dim]), &device)
             }
-            Self::Device { w_t, bias } => {
-                let y = crate::fast_ops::matmul(x, w_t.clone());
+            Self::Device { w_t, bias, lora } => {
+                let y = match lora {
+                    Some(l) => {
+                        let low = crate::fast_ops::matmul(crate::fast_ops::matmul(x.clone(), l.a_t.clone()), l.b_t.clone());
+                        crate::fast_ops::matmul(x, w_t.clone()) + low * l.scale
+                    }
+                    None => crate::fast_ops::matmul(x, w_t.clone()),
+                };
                 match bias {
                     Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
                     None => y,

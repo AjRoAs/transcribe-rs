@@ -1007,6 +1007,10 @@ impl<B: Backend> Session for MoonshineStreaming<B> {
         "moonshine_streaming"
     }
 
+    fn native_stream(&mut self) -> Option<&mut dyn StreamSession> {
+        Some(self)
+    }
+
     fn supports(&self, feature: Feature) -> bool {
         matches!(feature, Feature::Streaming)
     }

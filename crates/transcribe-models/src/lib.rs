@@ -17,6 +17,7 @@ pub mod gigaam;
 pub mod granite;
 pub mod granite5_ctc;
 pub mod granite_nar;
+pub mod lora_train;
 pub mod medasr;
 pub mod moonshine;
 pub mod moonshine_streaming;
@@ -33,7 +34,7 @@ pub mod voxtral;
 pub mod voxtral_realtime;
 pub mod whisper;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use burn::tensor::backend::Backend;
 use burn::tensor::{ops::ConvOptions, Tensor, TensorData};
@@ -202,21 +203,51 @@ pub use transcribe_core::{
     StreamSession, Task, TimestampKind, Transcript, Word,
 };
 
+/// Options for [`load_model_with`].
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    /// LoRA adapters (GGUF, or PEFT safetensors for architectures with
+    /// built-in name rules) merged into the weights at load, each with a
+    /// strength (1.0 = as trained). Applied in order.
+    pub loras: Vec<(PathBuf, f32)>,
+}
+
 /// Load a model from a GGUF file onto the given backend.
 pub fn load_model(path: &Path, backend: BackendKind) -> Result<Box<dyn Session>, SessionError> {
+    load_model_with(path, backend, &LoadOptions::default())
+}
+
+/// [`load_model`] with adapters.
+pub fn load_model_with(path: &Path, backend: BackendKind, opts: &LoadOptions) -> Result<Box<dyn Session>, SessionError> {
     transcribe_core::backend::tune_allocator();
-    let gguf = GgufFile::open(path)?;
-    let arch = gguf.require_str("general.architecture").map_err(|e| match e {
-        GgufError::MissingKey(_) => {
-            SessionError::UnknownArch("<missing general.architecture>".into())
+    let mut gguf = GgufFile::open(path)?;
+    let arch = gguf
+        .require_str("general.architecture")
+        .map_err(|e| match e {
+            GgufError::MissingKey(_) => SessionError::UnknownArch("<missing general.architecture>".into()),
+            other => SessionError::Gguf(other),
+        })?
+        .to_string();
+    for (lora, strength) in &opts.loras {
+        let adapter = transcribe_core::lora::LoraAdapter::load(lora, Some(&arch))?;
+        if let Some(base) = adapter.base_arch.as_deref().filter(|b| *b != arch) {
+            return Err(SessionError::Other(format!("{}: adapter is for architecture {base}, the model is {arch}", lora.display())));
         }
-        other => SessionError::Gguf(other),
-    })?;
+        let report = gguf.apply_lora(&adapter, *strength)?;
+        if !report.missing.is_empty() {
+            return Err(SessionError::Other(format!(
+                "{}: {} adapter tensor(s) are not in the model, e.g. {}",
+                lora.display(),
+                report.missing.len(),
+                report.missing[0]
+            )));
+        }
+    }
     match backend {
-        BackendKind::Cpu => load_arch::<Cpu>(&gguf, arch),
+        BackendKind::Cpu => load_arch::<Cpu>(&gguf, &arch),
         BackendKind::Gpu => {
             transcribe_core::backend::init_gpu();
-            load_arch::<Gpu>(&gguf, arch)
+            load_arch::<Gpu>(&gguf, &arch)
         }
     }
 }

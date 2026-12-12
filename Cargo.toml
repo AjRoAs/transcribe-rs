@@ -13,7 +13,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-burn = { version = "0.18", default-features = false, features = ["std", "ndarray", "wgpu", "fusion", "template"] }
+burn = { version = "0.18", default-features = false, features = ["std", "ndarray", "wgpu", "fusion", "template", "autodiff"] }
 memmap2 = "0.9"
 half = "2"
 rayon = "1"

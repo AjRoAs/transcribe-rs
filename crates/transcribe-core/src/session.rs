@@ -197,6 +197,12 @@ pub trait Session: Send {
     fn turn(&mut self, _audio: &[f32], _threshold: f64) -> Result<f64, SessionError> {
         Err(SessionError::Unsupported(format!("{}: rol TURN", self.arch())))
     }
+    /// The model's own streaming mode, when it has one that emits text as
+    /// audio arrives. Models without it stream through
+    /// [`crate::stream::Streamer`]'s windowed mode.
+    fn native_stream(&mut self) -> Option<&mut dyn StreamSession> {
+        None
+    }
     /// DIARIZE role: speaker turns over the recording.
     fn diarize(&mut self, _audio: &[f32]) -> Result<Vec<Segment>, SessionError> {
         Err(SessionError::Unsupported(format!("{}: rol DIARIZE", self.arch())))
@@ -217,11 +223,15 @@ pub enum Feature {
 /// Streaming session trait (moonshine_streaming, voxtral_realtime,
 /// parakeet chunked). Feed audio incrementally; get partial transcripts.
 pub trait StreamSession: Send {
-    /// Feed a chunk of 16 kHz mono audio. Returns Some(text) when the
-    /// model commits a stable prefix.
+    /// Feed a chunk of 16 kHz mono audio. Returns the hypothesis for the
+    /// whole stream so far when it changed.
     fn feed(&mut self, audio: &[f32]) -> Result<Option<String>, SessionError>;
-    /// Flush remaining state into the final transcript.
+    /// Flush remaining state into the final transcript and reset the stream.
     fn flush(&mut self) -> Result<Transcript, SessionError>;
+    /// True when hypotheses only ever grow (emitted text is never revised).
+    fn append_only(&self) -> bool {
+        false
+    }
 }
 
 // ---- registry lives in transcribe-models (families depend on core) -----

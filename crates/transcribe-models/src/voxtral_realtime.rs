@@ -962,6 +962,10 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
         "voxtral_realtime"
     }
 
+    fn native_stream(&mut self) -> Option<&mut dyn StreamSession> {
+        Some(self)
+    }
+
     fn supports(&self, feature: Feature) -> bool {
         matches!(feature, Feature::Streaming)
     }
