@@ -7,6 +7,7 @@
 //! reshape [8*T_cat, 192] -> ReLU -> fc1 -> ReLU -> spk_head -> sigmoid
 //! -> [8*T_cat, 8] (10 ms speaker activity).
 
+use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
 use crate::fast_ops::{gelu, softmax};
 use burn::tensor::backend::Backend;
@@ -357,7 +358,7 @@ fn layer_norm<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tensor<B, 1>, e
 }
 
 fn linear<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 2>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
-    x.matmul(w.clone()) + b.clone().unsqueeze::<2>()
+    x.mm(w.clone()) + b.clone().unsqueeze::<2>()
 }
 
 /// NeoX (rotate_half) RoPE on `[H, T, D]` for positions `0..T`.
@@ -395,7 +396,7 @@ fn run_block<B: Backend>(
     let scale = 1.0 / (hd as f32).sqrt();
 
     let h = layer_norm(x.clone(), &b.norm1_w, &b.norm1_b, hp.enc_ln_eps);
-    let qkv = h.matmul(b.attn_qkv_w.clone()); // [T, 3*d]
+    let qkv = h.mm(b.attn_qkv_w.clone()); // [T, 3*d]
     let q = qkv
         .clone()
         .slice([0..t, 0..d])
@@ -414,8 +415,8 @@ fn run_block<B: Backend>(
     let q = apply_rope_neox(q, hp.enc_rope_base);
     let k = apply_rope_neox(k, hp.enc_rope_base);
 
-    let attn = softmax(q.matmul(k.swap_dims(1, 2)) * scale, 2);
-    let o = attn.matmul(v).swap_dims(0, 1).reshape([t, d]);
+    let attn = softmax(q.mm(k.swap_dims(1, 2)) * scale, 2);
+    let o = attn.mm(v).swap_dims(0, 1).reshape([t, d]);
     let x = x + linear(o, &b.attn_out_w, &b.attn_out_b);
 
     let f = layer_norm(x.clone(), &b.norm2_w, &b.norm2_b, hp.enc_ln_eps);
@@ -779,7 +780,7 @@ impl<B: Backend> Nemotron3Diar<B> {
 
             let mel_in: Tensor<B, 2> =
                 Tensor::from_data(TensorData::new(step_mel, [t_diar, row]), &self.device);
-            let embs_t = mel_in.matmul(self.weights.pre_encode_proj_w.clone()); // [T_diar, d]
+            let embs_t = mel_in.mm(self.weights.pre_encode_proj_w.clone()); // [T_diar, d]
             let embs_b: Vec<f32> = embs_t.clone().to_data().to_vec().unwrap();
 
             let s0 = st.spkcache_n;

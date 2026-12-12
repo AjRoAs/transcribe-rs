@@ -9,6 +9,7 @@
 //!     -> fc           6C -> emb (asp_bn folded in)             [1, emb]
 //!     -> classifier   LeakyReLU -> emb -> hid -> LeakyReLU -> n_labels
 
+use crate::fast_ops::Mm;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -772,7 +773,7 @@ fn masked_softmax(logits: &[f32], mask: &[bool]) -> Vec<f32> {
 // ---- Burn graph ops (activations are `[T, C]` or `[1, C]`) ------------------
 
 fn linear<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 2>, b: &Tensor<B, 2>) -> Tensor<B, 2> {
-    x.matmul(w.clone()) + b.clone()
+    x.mm(w.clone()) + b.clone()
 }
 
 fn bn_affine<B: Backend>(x: Tensor<B, 2>, bn: &BnAffine<B>) -> Tensor<B, 2> {
@@ -796,7 +797,7 @@ fn conv_taps<B: Backend>(
     for (k, wk) in w_taps.iter().enumerate() {
         let start = k * dilation;
         let v = xpad.clone().slice([start..start + t, 0..ic]);
-        let y = v.matmul(wk.clone());
+        let y = v.mm(wk.clone());
         acc = Some(match acc {
             None => y,
             Some(prev) => prev + y,
@@ -943,9 +944,9 @@ impl<B: Backend> EcapaTdnn<B> {
         }
 
         // MFA: 1x1 over concat(blk.1..3), split into three C -> Cm blocks
-        let m = blk_out[0].clone().matmul(w.mfa_w[0].clone())
-            + blk_out[1].clone().matmul(w.mfa_w[1].clone())
-            + blk_out[2].clone().matmul(w.mfa_w[2].clone())
+        let m = blk_out[0].clone().mm(w.mfa_w[0].clone())
+            + blk_out[1].clone().mm(w.mfa_w[1].clone())
+            + blk_out[2].clone().mm(w.mfa_w[2].clone())
             + w.mfa_b.clone();
         let m = bn_affine(relu(m), &w.mfa_bn); // [T, Cm]
 
@@ -957,10 +958,10 @@ impl<B: Backend> EcapaTdnn<B> {
         let var = d2.clone().mean_dim(0); // [1, Cm]
         let sd = var.clamp_min(hp.asp_eps).sqrt(); // [1, Cm]
 
-        let cvec = mean.clone().matmul(w.asp_wm.clone())
-            + sd.matmul(w.asp_ws.clone())
+        let cvec = mean.clone().mm(w.asp_wm.clone())
+            + sd.mm(w.asp_ws.clone())
             + w.asp_b.clone(); // [1, att]
-        let a = m.matmul(w.asp_wx.clone()) + cvec; // [T, att]
+        let a = m.mm(w.asp_wx.clone()) + cvec; // [T, att]
         let a = bn_affine(relu(a), &w.asp_bn).tanh(); // [T, att]
 
         let al = linear(a, &w.asp_attn_w, &w.asp_attn_b); // [T, Cm]

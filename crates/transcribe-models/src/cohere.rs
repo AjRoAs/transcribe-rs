@@ -2,6 +2,7 @@
 //!
 //! Port of transcribe.cpp's `src/arch/cohere/`.
 
+use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
@@ -181,7 +182,7 @@ fn load_1d<B: Backend>(gguf: &GgufFile, name: &str, len: usize, dev: &B::Device)
 }
 
 /// Linear weight stored in GGUF as ne=[in_dim, out_dim] -> Burn [out_dim, in_dim],
-/// pre-transposed to [in_dim, out_dim] so forward is `x.matmul(w)`.
+/// pre-transposed to [in_dim, out_dim] so forward is `x.mm(w)`.
 fn load_linear_t<B: Backend>(gguf: &GgufFile, name: &str, in_dim: usize, out_dim: usize, dev: &B::Device) -> Result<Tensor<B, 2>, SessionError> {
     let v = gguf.load_f32(name)?;
     if v.len() != out_dim * in_dim {
@@ -490,7 +491,7 @@ fn layer_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tensor<B, 1>
 }
 
 fn linear_2d<B: Backend>(x: Tensor<B, 2>, w_t: &Tensor<B, 2>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
-    x.matmul(w_t.clone()) + b.clone().unsqueeze::<2>()
+    x.mm(w_t.clone()) + b.clone().unsqueeze::<2>()
 }
 
 fn sinusoidal_pos_emb<B: Backend>(t_enc: usize, d_model: usize, dev: &B::Device) -> Tensor<B, 2> {
@@ -623,7 +624,7 @@ fn run_conformer_block<B: Backend>(
     // 2. RelPos MHSA
     {
         let h = layer_norm_2d(x.clone(), &b.norm_attn_w, &b.norm_attn_b);
-        let q = h.clone().matmul(b.attn_q_w_t.clone())
+        let q = h.clone().mm(b.attn_q_w_t.clone())
             .reshape([t_enc, n_heads, hd])
             .swap_dims(0, 1); // [H, T, hd]
         let k = linear_2d(h.clone(), &b.attn_k_w_t, &b.attn_k_b)
@@ -633,18 +634,18 @@ fn run_conformer_block<B: Backend>(
             .reshape([t_enc, n_heads, hd])
             .swap_dims(0, 1);
         let pos_len = pos_emb.dims()[0];
-        let p = pos_emb.clone().matmul(b.attn_pos_w_t.clone())
+        let p = pos_emb.clone().mm(b.attn_pos_w_t.clone())
             .reshape([pos_len, n_heads, hd])
             .swap_dims(0, 1); // [H, 2T-1, hd]
 
         let q_u = q.clone() + b.attn_pos_u.clone();
         let q_v = q + b.attn_pos_v.clone();
 
-        let ac = q_u.matmul(k.swap_dims(1, 2)); // [H, T, T]
-        let bd = rel_shift(q_v.matmul(p.swap_dims(1, 2)), t_enc, dev); // [H, T, T]
+        let ac = q_u.mm(k.swap_dims(1, 2)); // [H, T, T]
+        let bd = rel_shift(q_v.mm(p.swap_dims(1, 2)), t_enc, dev); // [H, T, T]
         let scores = (ac + bd).mul_scalar(scale);
         let attn = softmax(scores, 2);
-        let out = attn.matmul(v).swap_dims(0, 1).reshape([t_enc, d_model]);
+        let out = attn.mm(v).swap_dims(0, 1).reshape([t_enc, d_model]);
         let out = linear_2d(out, &b.attn_out_w_t, &b.attn_out_b);
         x = x + out;
     }
@@ -774,12 +775,12 @@ fn decoder_step<B: Backend>(
                 Some(prev) => Tensor::cat(vec![prev, v_new], 1),
                 None => v_new,
             };
-            let mut scores = q.matmul(k_all.clone().swap_dims(1, 2)).mul_scalar(scale);
+            let mut scores = q.mm(k_all.clone().swap_dims(1, 2)).mul_scalar(scale);
             if let Some(ref mask) = causal_mask {
                 scores = scores + mask.clone();
             }
             let out = softmax(scores, 2)
-                .matmul(v_all.clone())
+                .mm(v_all.clone())
                 .swap_dims(0, 1)
                 .reshape([n_tok, dh]);
             self_kv[il].k = Some(k_all);
@@ -793,9 +794,9 @@ fn decoder_step<B: Backend>(
             let q = linear_2d(h, &blk.cross_q_w_t, &blk.cross_q_b)
                 .reshape([n_tok, n_heads, hd])
                 .swap_dims(0, 1);
-            let scores = q.matmul(cross_kv[il].k_t.clone()).mul_scalar(scale);
+            let scores = q.mm(cross_kv[il].k_t.clone()).mul_scalar(scale);
             let out = softmax(scores, 2)
-                .matmul(cross_kv[il].v.clone())
+                .mm(cross_kv[il].v.clone())
                 .swap_dims(0, 1)
                 .reshape([n_tok, dh]);
             x = x + linear_2d(out, &blk.cross_out_w_t, &blk.cross_out_b);

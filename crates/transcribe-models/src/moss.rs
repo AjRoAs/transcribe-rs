@@ -9,6 +9,7 @@
 //! Parses the emergent diarized output `[t0][S01]text[t1]...` into
 //! `Segment`s with `speaker` populated and clean dediarized `Transcript.text`.
 
+use crate::fast_ops::Mm;
 use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
@@ -653,7 +654,7 @@ fn rms_norm_3d<B: Backend>(x: Tensor<B, 3>, w: &Tensor<B, 1>, eps: f32) -> Tenso
 }
 
 fn linear<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 2>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
-    x.matmul(w.clone()) + b.clone().unsqueeze::<2>()
+    x.mm(w.clone()) + b.clone().unsqueeze::<2>()
 }
 
 fn apply_rope_neox_offset<B: Backend>(x: Tensor<B, 3>, pos_offset: usize, theta: f32) -> Tensor<B, 3> {
@@ -780,14 +781,14 @@ impl<B: Backend> Moss<B> {
                 .swap_dims(0, 1);
             let k = h
                 .clone()
-                .matmul(blk.attn_k_w.clone())
+                .mm(blk.attn_k_w.clone())
                 .reshape([t_enc, nh, hd])
                 .swap_dims(0, 1);
             let v = linear(h, &blk.attn_v_w, &blk.attn_v_b)
                 .reshape([t_enc, nh, hd])
                 .swap_dims(0, 1);
-            let attn = softmax(q.matmul(k.swap_dims(1, 2)) * scale, 2);
-            let o = attn.matmul(v).swap_dims(0, 1).reshape([t_enc, ed]);
+            let attn = softmax(q.mm(k.swap_dims(1, 2)) * scale, 2);
+            let o = attn.mm(v).swap_dims(0, 1).reshape([t_enc, ed]);
             x = x + linear(o, &blk.attn_out_w, &blk.attn_out_b);
 
             let f = layer_norm(x.clone(), &blk.norm_ffn_w, &blk.norm_ffn_b, WHISPER_LN_EPS);
@@ -854,16 +855,16 @@ impl<B: Backend> Moss<B> {
             let norm = rms_norm_2d(h.clone(), &blk.norm_attn_w, eps);
             let q = norm
                 .clone()
-                .matmul(blk.attn_q_w.clone())
+                .mm(blk.attn_q_w.clone())
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
             let k = norm
                 .clone()
-                .matmul(blk.attn_k_w.clone())
+                .mm(blk.attn_k_w.clone())
                 .reshape([t, nkv, hd])
                 .swap_dims(0, 1);
             let v = norm
-                .matmul(blk.attn_v_w.clone())
+                .mm(blk.attn_v_w.clone())
                 .reshape([t, nkv, hd])
                 .swap_dims(0, 1);
 
@@ -881,7 +882,7 @@ impl<B: Backend> Moss<B> {
             let k_rep = repeat_kv(k_all, n_rep);
             let v_rep = repeat_kv(v_all, n_rep);
 
-            let mut scores = q.matmul(k_rep.swap_dims(1, 2)) * scale;
+            let mut scores = q.mm(k_rep.swap_dims(1, 2)) * scale;
             if t > 1 {
                 let mut mask = vec![0.0f32; t * t_k];
                 for row in 0..t {
@@ -894,17 +895,17 @@ impl<B: Backend> Moss<B> {
                 scores = scores + mask_t;
             }
             let attn = softmax(scores, 2);
-            let o = attn.matmul(v_rep).swap_dims(0, 1).reshape([t, nh * hd]);
-            h = h + o.matmul(blk.attn_o_w.clone());
+            let o = attn.mm(v_rep).swap_dims(0, 1).reshape([t, nh * hd]);
+            h = h + o.mm(blk.attn_o_w.clone());
 
             let fn_in = rms_norm_2d(h.clone(), &blk.norm_ffn_w, eps);
-            let gate = silu(fn_in.clone().matmul(blk.ffn_gate_w.clone()));
-            let up = fn_in.matmul(blk.ffn_up_w.clone());
-            h = h + (gate * up).matmul(blk.ffn_down_w.clone());
+            let gate = silu(fn_in.clone().mm(blk.ffn_gate_w.clone()));
+            let up = fn_in.mm(blk.ffn_up_w.clone());
+            h = h + (gate * up).mm(blk.ffn_down_w.clone());
         }
         let h = rms_norm_2d(h, &self.weights.dec_final_norm_w, eps);
         let last = h.slice([(t - 1)..t, 0..self.hp.dec_hidden]);
-        last.matmul(self.weights.lm_head_w.clone())
+        last.mm(self.weights.lm_head_w.clone())
     }
 
     fn embed_token(&self, id: u32) -> &[f32] {

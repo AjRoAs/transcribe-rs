@@ -3,6 +3,7 @@
 //! Port of transcribe.cpp's `src/arch/canary_qwen/` (FastConformer perception encoder
 //! + Linear(1024 -> 2048) projection + Qwen3-1.7B causal LM decoder).
 
+use crate::fast_ops::Mm;
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
@@ -356,16 +357,16 @@ impl<B: Backend> CanaryQwen<B> {
             let xn = rms_norm_2d(x.clone(), &blk.norm_attn_w, eps);
             let q = xn
                 .clone()
-                .matmul(blk.attn_q_w_t.clone())
+                .mm(blk.attn_q_w_t.clone())
                 .reshape([n_tokens, nh, hd])
                 .swap_dims(0, 1);
             let k = xn
                 .clone()
-                .matmul(blk.attn_k_w_t.clone())
+                .mm(blk.attn_k_w_t.clone())
                 .reshape([n_tokens, nkv, hd])
                 .swap_dims(0, 1);
             let v_new = xn
-                .matmul(blk.attn_v_w_t.clone())
+                .mm(blk.attn_v_w_t.clone())
                 .reshape([n_tokens, nkv, hd])
                 .swap_dims(0, 1);
 
@@ -385,26 +386,26 @@ impl<B: Backend> CanaryQwen<B> {
 
             let k_rep = repeat_kv(k_all, n_rep);
             let v_rep = repeat_kv(v_all, n_rep);
-            let mut scores = q.matmul(k_rep.swap_dims(1, 2)) * scale;
+            let mut scores = q.mm(k_rep.swap_dims(1, 2)) * scale;
             if let Some(m) = &mask {
                 scores = scores + m.clone();
             }
             let attn = softmax(scores, 2);
-            let o = attn.matmul(v_rep).swap_dims(0, 1).reshape([n_tokens, hidden]);
-            let o = o.matmul(blk.attn_o_w_t.clone());
+            let o = attn.mm(v_rep).swap_dims(0, 1).reshape([n_tokens, hidden]);
+            let o = o.mm(blk.attn_o_w_t.clone());
             x = x + o;
 
             // SwiGLU FFN
             let xn = rms_norm_2d(x.clone(), &blk.norm_ffn_w, eps);
-            let gate = silu(xn.clone().matmul(blk.ffn_gate_w_t.clone()));
-            let up = xn.matmul(blk.ffn_up_w_t.clone());
-            let ff = (gate * up).matmul(blk.ffn_down_w_t.clone());
+            let gate = silu(xn.clone().mm(blk.ffn_gate_w_t.clone()));
+            let up = xn.mm(blk.ffn_up_w_t.clone());
+            let ff = (gate * up).mm(blk.ffn_down_w_t.clone());
             x = x + ff;
         }
 
         let x_last = x.slice([(n_tokens - 1)..n_tokens, 0..hidden]);
         let x_last = rms_norm_2d(x_last, &self.dec_final_norm_w, eps);
-        let logits = x_last.matmul(self.token_w.clone().transpose());
+        let logits = x_last.mm(self.token_w.clone().transpose());
         let data = logits.to_data();
         let slice = data.as_slice::<f32>().expect("f32 logits");
         let mut best_id = 0usize;

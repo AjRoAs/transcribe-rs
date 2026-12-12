@@ -10,6 +10,7 @@
 //!   encoder K/V, SwiGLU MLP `silu(gate) * x_proj`), final bias-less LN,
 //!   tied logits head, greedy decoding with repetition guard.
 
+use crate::fast_ops::Mm;
 use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
@@ -326,7 +327,7 @@ fn load_1d<B: Backend>(
 }
 
 /// Load a 2D linear weight stored in GGUF as `[in_dim, out_dim]` (row-major `[out_dim, in_dim]`)
-/// and transpose to `[in_dim, out_dim]` for `x.matmul(w_t)`.
+/// and transpose to `[in_dim, out_dim]` for `x.mm(w_t)`.
 fn load_linear_t<B: Backend>(
     gguf: &GgufFile,
     name: &str,
@@ -773,34 +774,34 @@ impl<B: Backend> Moonshine<B> {
             let y = layer_norm_no_bias(h.clone(), &blk.norm_attn_w, 1e-5);
             let q = y
                 .clone()
-                .matmul(blk.attn_q_t.clone())
+                .mm(blk.attn_q_t.clone())
                 .reshape([t, n_heads, head_dim])
                 .swap_dims(0, 1);
             let k = y
                 .clone()
-                .matmul(blk.attn_k_t.clone())
+                .mm(blk.attn_k_t.clone())
                 .reshape([t, n_heads, head_dim])
                 .swap_dims(0, 1);
             let v = y
-                .matmul(blk.attn_v_t.clone())
+                .mm(blk.attn_v_t.clone())
                 .reshape([t, n_heads, head_dim])
                 .swap_dims(0, 1);
 
             let q = apply_partial_rope(q, 0, rot_dim, self.hp.rope_theta, &self.device);
             let k = apply_partial_rope(k, 0, rot_dim, self.hp.rope_theta, &self.device);
 
-            let scores = q.matmul(k.swap_dims(1, 2)) * scale;
+            let scores = q.mm(k.swap_dims(1, 2)) * scale;
             let attn = softmax(scores, 2);
             let ctx = attn
-                .matmul(v)
+                .mm(v)
                 .swap_dims(0, 1)
                 .reshape([t, d_model])
-                .matmul(blk.attn_out_t.clone());
+                .mm(blk.attn_out_t.clone());
             h = h + ctx;
 
             let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
-            let ff = gelu(y.matmul(blk.ffn_fc1_t.clone()) + blk.ffn_fc1_b.clone().unsqueeze_dim(0))
-                .matmul(blk.ffn_fc2_t.clone())
+            let ff = gelu(y.mm(blk.ffn_fc1_t.clone()) + blk.ffn_fc1_b.clone().unsqueeze_dim(0))
+                .mm(blk.ffn_fc2_t.clone())
                 + blk.ffn_fc2_b.clone().unsqueeze_dim(0);
             h = h + ff;
         }
@@ -827,16 +828,17 @@ impl<B: Backend> Moonshine<B> {
         for blk in &self.weights.dec_blocks {
             let ck = enc_out
                 .clone()
-                .matmul(blk.cross_k_t.clone())
+                .mm(blk.cross_k_t.clone())
                 .reshape([t_enc, n_heads, head_dim])
                 .swap_dims(0, 1);
             let cv = enc_out
                 .clone()
-                .matmul(blk.cross_v_t.clone())
+                .mm(blk.cross_v_t.clone())
                 .reshape([t_enc, n_heads, head_dim])
                 .swap_dims(0, 1);
-            cross_k_cache.push(ck);
-            cross_v_cache.push(cv);
+            // Stored as K^T, compacted once: the per-token matmul reuses it as-is.
+            cross_k_cache.push(crate::contiguous(ck.swap_dims(1, 2)));
+            cross_v_cache.push(crate::contiguous(cv));
         }
 
         let mut self_k_cache: Vec<Option<Tensor<B, 3>>> = vec![None; n_layers];
@@ -879,10 +881,10 @@ impl<B: Backend> Moonshine<B> {
                     Some(prev) => Tensor::cat(vec![prev, v_new], 1),
                     None => v_new,
                 };
-                let scores = q.matmul(k_all.clone().swap_dims(1, 2)) * scale;
+                let scores = q.mm(k_all.clone().swap_dims(1, 2)) * scale;
                 let attn = softmax(scores, 2);
                 let ctx = blk.self_out.forward(
-                    attn.matmul(v_all.clone())
+                    attn.mm(v_all.clone())
                         .swap_dims(0, 1)
                         .reshape([1, d_model]),
                 );
@@ -895,10 +897,10 @@ impl<B: Backend> Moonshine<B> {
                 let q = blk.cross_q.forward(y)
                     .reshape([1, n_heads, head_dim])
                     .swap_dims(0, 1);
-                let scores = q.matmul(cross_k_cache[il].clone().swap_dims(1, 2)) * scale;
+                let scores = q.mm(cross_k_cache[il].clone()) * scale;
                 let attn = softmax(scores, 2);
                 let ctx = blk.cross_out.forward(
-                    attn.matmul(cross_v_cache[il].clone())
+                    attn.mm(cross_v_cache[il].clone())
                         .swap_dims(0, 1)
                         .reshape([1, d_model]),
                 );

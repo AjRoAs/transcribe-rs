@@ -12,6 +12,7 @@
 //!   SwiGLU MLP), final bias-less LN, greedy decoding with repetition guard.
 //! - Implements both `Session` (one-shot) and `StreamSession` (`feed`/`flush`).
 
+use crate::fast_ops::Mm;
 use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
@@ -440,22 +441,20 @@ struct EncBlock<B: Backend> {
 
 struct DecBlock<B: Backend> {
     norm_self_w: Tensor<B, 1>,
-    self_q_t: Tensor<B, 2>,
-    self_k_t: Tensor<B, 2>,
-    self_v_t: Tensor<B, 2>,
-    self_out_t: Tensor<B, 2>,
+    self_q: crate::fast_linear::FastLinear<B>,
+    self_k: crate::fast_linear::FastLinear<B>,
+    self_v: crate::fast_linear::FastLinear<B>,
+    self_out: crate::fast_linear::FastLinear<B>,
 
     norm_cross_w: Tensor<B, 1>,
-    cross_q_t: Tensor<B, 2>,
+    cross_q: crate::fast_linear::FastLinear<B>,
     cross_k_t: Tensor<B, 2>,
     cross_v_t: Tensor<B, 2>,
-    cross_out_t: Tensor<B, 2>,
+    cross_out: crate::fast_linear::FastLinear<B>,
 
     norm_ffn_w: Tensor<B, 1>,
-    ffn_fc1_t: Tensor<B, 2>,
-    ffn_fc1_b: Tensor<B, 1>,
-    ffn_fc2_t: Tensor<B, 2>,
-    ffn_fc2_b: Tensor<B, 1>,
+    ffn_fc1: crate::fast_linear::FastLinear<B>,
+    ffn_fc2: crate::fast_linear::FastLinear<B>,
 }
 
 struct MoonshineStreamingWeights<B: Backend> {
@@ -468,8 +467,8 @@ struct MoonshineStreamingWeights<B: Backend> {
     adapter_proj_t: Option<Tensor<B, 2>>,
     /// `[vocab, dec_d_model]`
     token_embd_w: Tensor<B, 2>,
-    /// `[dec_d_model, vocab]` (untied)
-    lm_head_t: Tensor<B, 2>,
+    /// Untied LM head, `dec_d_model -> vocab`
+    lm_head: crate::fast_linear::FastLinear<B>,
     dec_blocks: Vec<DecBlock<B>>,
     dec_final_norm_w: Tensor<B, 1>,
 }
@@ -547,27 +546,25 @@ impl<B: Backend> MoonshineStreamingWeights<B> {
         }
         let token_embd_w =
             Tensor::<B, 2>::from_data(TensorData::new(emb_data, [vocab, dec_h]), device);
-        let lm_head_t = load_linear_t(gguf, "dec.lm_head.weight", dec_h, vocab, device)?;
+        let lm_head = crate::fast_linear::FastLinear::load(gguf, "dec.lm_head.weight", None, dec_h, vocab, device)?;
         let dec_final_norm_w = load_1d(gguf, "dec.final_norm.weight", dec_h, device)?;
 
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
         for i in 0..hp.dec_n_layers {
             dec_blocks.push(DecBlock {
                 norm_self_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_self.weight"), dec_h, device)?,
-                self_q_t: load_linear_t(gguf, &format!("dec.blocks.{i}.self_attn.q.weight"), dec_h, dec_h, device)?,
-                self_k_t: load_linear_t(gguf, &format!("dec.blocks.{i}.self_attn.k.weight"), dec_h, dec_h, device)?,
-                self_v_t: load_linear_t(gguf, &format!("dec.blocks.{i}.self_attn.v.weight"), dec_h, dec_h, device)?,
-                self_out_t: load_linear_t(gguf, &format!("dec.blocks.{i}.self_attn.out.weight"), dec_h, dec_h, device)?,
+                self_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.q.weight"), None, dec_h, dec_h, device)?,
+                self_k: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.k.weight"), None, dec_h, dec_h, device)?,
+                self_v: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.v.weight"), None, dec_h, dec_h, device)?,
+                self_out: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.out.weight"), None, dec_h, dec_h, device)?,
                 norm_cross_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_cross.weight"), dec_h, device)?,
-                cross_q_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.q.weight"), dec_h, dec_h, device)?,
+                cross_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.cross_attn.q.weight"), None, dec_h, dec_h, device)?,
                 cross_k_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.k.weight"), dec_h, dec_h, device)?,
                 cross_v_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.v.weight"), dec_h, dec_h, device)?,
-                cross_out_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.out.weight"), dec_h, dec_h, device)?,
+                cross_out: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.cross_attn.out.weight"), None, dec_h, dec_h, device)?,
                 norm_ffn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_ffn.weight"), dec_h, device)?,
-                ffn_fc1_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.fc1.weight"), dec_h, 2 * dec_ff, device)?,
-                ffn_fc1_b: load_1d(gguf, &format!("dec.blocks.{i}.ffn.fc1.bias"), 2 * dec_ff, device)?,
-                ffn_fc2_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.fc2.weight"), dec_ff, dec_h, device)?,
-                ffn_fc2_b: load_1d(gguf, &format!("dec.blocks.{i}.ffn.fc2.bias"), dec_h, device)?,
+                ffn_fc1: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.fc1.weight"), Some(&format!("dec.blocks.{i}.ffn.fc1.bias")), dec_h, 2 * dec_ff, device)?,
+                ffn_fc2: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.fc2.weight"), Some(&format!("dec.blocks.{i}.ffn.fc2.bias")), dec_ff, dec_h, device)?,
             });
         }
 
@@ -578,7 +575,7 @@ impl<B: Backend> MoonshineStreamingWeights<B> {
             adapter_pos_emb_w,
             adapter_proj_t,
             token_embd_w,
-            lm_head_t,
+            lm_head,
             dec_blocks,
             dec_final_norm_w,
         })
@@ -711,7 +708,7 @@ impl<B: Backend> MoonshineStreaming<B> {
         );
         let x = layer_norm_no_affine(x, self.hp.cmvn_eps);
         let x = asinh_tensor(x * self.weights.embedder.exp_log_k);
-        let x = silu(x.matmul(self.weights.embedder.linear_t.clone())); // [T_frames, enc_h]
+        let x = silu(x.mm(self.weights.embedder.linear_t.clone())); // [T_frames, enc_h]
 
         // Causal Conv1d #1 (k=5, s=2, left-pad 4) + bias + SiLU
         let x = x.transpose().reshape([1, enc_h, t_frames]);
@@ -750,31 +747,31 @@ impl<B: Backend> MoonshineStreaming<B> {
             let y = layer_norm_no_bias(h.clone(), &blk.norm_attn_w, 1e-5);
             let q = y
                 .clone()
-                .matmul(blk.attn_q_t.clone())
+                .mm(blk.attn_q_t.clone())
                 .reshape([t, n_heads, head_dim])
                 .swap_dims(0, 1);
             let k = y
                 .clone()
-                .matmul(blk.attn_k_t.clone())
+                .mm(blk.attn_k_t.clone())
                 .reshape([t, n_heads, head_dim])
                 .swap_dims(0, 1);
             let v = y
-                .matmul(blk.attn_v_t.clone())
+                .mm(blk.attn_v_t.clone())
                 .reshape([t, n_heads, head_dim])
                 .swap_dims(0, 1);
 
-            let scores = q.matmul(k.swap_dims(1, 2)) * scale + mask;
+            let scores = q.mm(k.swap_dims(1, 2)) * scale + mask;
             let attn = softmax(scores, 2);
             let ctx = attn
-                .matmul(v)
+                .mm(v)
                 .swap_dims(0, 1)
                 .reshape([t, attn_dim])
-                .matmul(blk.attn_out_t.clone());
+                .mm(blk.attn_out_t.clone());
             h = h + ctx;
 
             let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
-            let ff = gelu(y.matmul(blk.ffn_fc1_t.clone()) + blk.ffn_fc1_b.clone().unsqueeze_dim(0))
-                .matmul(blk.ffn_fc2_t.clone())
+            let ff = gelu(y.mm(blk.ffn_fc1_t.clone()) + blk.ffn_fc1_b.clone().unsqueeze_dim(0))
+                .mm(blk.ffn_fc2_t.clone())
                 + blk.ffn_fc2_b.clone().unsqueeze_dim(0);
             h = h + ff;
         }
@@ -793,7 +790,7 @@ impl<B: Backend> MoonshineStreaming<B> {
         let pos_emb = self.weights.adapter_pos_emb_w.clone().select(0, idx);
         let x = enc_slice + pos_emb;
         match &self.weights.adapter_proj_t {
-            Some(proj) => x.matmul(proj.clone()),
+            Some(proj) => x.mm(proj.clone()),
             None => x,
         }
     }
@@ -807,12 +804,12 @@ impl<B: Backend> MoonshineStreaming<B> {
         for blk in &self.weights.dec_blocks {
             let ck = adapted
                 .clone()
-                .matmul(blk.cross_k_t.clone())
+                .mm(blk.cross_k_t.clone())
                 .reshape([t_enc, n_heads, head_dim])
                 .swap_dims(0, 1);
             let cv = adapted
                 .clone()
-                .matmul(blk.cross_v_t.clone())
+                .mm(blk.cross_v_t.clone())
                 .reshape([t_enc, n_heads, head_dim])
                 .swap_dims(0, 1);
             ks.push(ck);
@@ -835,6 +832,14 @@ impl<B: Backend> MoonshineStreaming<B> {
         let ffn_dim = self.hp.dec_ffn_dim;
         let scale = 1.0 / (head_dim as f32).sqrt();
 
+        // Compact the cross K^T / V operands once instead of on every token.
+        let cross_k_t: Vec<Tensor<B, 3>> = cross_k_cache
+            .iter()
+            .map(|k| crate::contiguous(k.clone().swap_dims(1, 2)))
+            .collect();
+        let cross_v: Vec<Tensor<B, 3>> =
+            cross_v_cache.iter().map(|v| crate::contiguous(v.clone())).collect();
+
         let mut self_k_cache: Vec<Option<Tensor<B, 3>>> = vec![None; n_layers];
         let mut self_v_cache: Vec<Option<Tensor<B, 3>>> = vec![None; n_layers];
 
@@ -855,18 +860,13 @@ impl<B: Backend> MoonshineStreaming<B> {
             for (il, blk) in self.weights.dec_blocks.iter().enumerate() {
                 // 1. Pre-LN causal self-attention with partial RoPE
                 let y = layer_norm_no_bias(h.clone(), &blk.norm_self_w, 1e-5);
-                let q = y
-                    .clone()
-                    .matmul(blk.self_q_t.clone())
+                let q = blk.self_q.forward(y.clone())
                     .reshape([1, n_heads, head_dim])
                     .swap_dims(0, 1);
-                let k_new = y
-                    .clone()
-                    .matmul(blk.self_k_t.clone())
+                let k_new = blk.self_k.forward(y.clone())
                     .reshape([1, n_heads, head_dim])
                     .swap_dims(0, 1);
-                let v_new = y
-                    .matmul(blk.self_v_t.clone())
+                let v_new = blk.self_v.forward(y)
                     .reshape([1, n_heads, head_dim])
                     .swap_dims(0, 1);
 
@@ -882,45 +882,38 @@ impl<B: Backend> MoonshineStreaming<B> {
                     Some(prev) => Tensor::cat(vec![prev, v_new], 1),
                     None => v_new,
                 };
-                let scores = q.matmul(k_all.clone().swap_dims(1, 2)) * scale;
+                let scores = q.mm(k_all.clone().swap_dims(1, 2)) * scale;
                 let attn = softmax(scores, 2);
-                let ctx = attn
-                    .matmul(v_all.clone())
-                    .swap_dims(0, 1)
-                    .reshape([1, d_model])
-                    .matmul(blk.self_out_t.clone());
+                let ctx = blk.self_out.forward(
+                    attn.mm(v_all.clone()).swap_dims(0, 1).reshape([1, d_model]),
+                );
                 self_k_cache[il] = Some(k_all);
                 self_v_cache[il] = Some(v_all);
                 h = h + ctx;
 
                 // 2. Pre-LN cross-attention (no RoPE)
                 let y = layer_norm_no_bias(h.clone(), &blk.norm_cross_w, 1e-5);
-                let q = y
-                    .matmul(blk.cross_q_t.clone())
+                let q = blk.cross_q.forward(y)
                     .reshape([1, n_heads, head_dim])
                     .swap_dims(0, 1);
-                let scores = q.matmul(cross_k_cache[il].clone().swap_dims(1, 2)) * scale;
+                let scores = q.mm(cross_k_t[il].clone()) * scale;
                 let attn = softmax(scores, 2);
-                let ctx = attn
-                    .matmul(cross_v_cache[il].clone())
-                    .swap_dims(0, 1)
-                    .reshape([1, d_model])
-                    .matmul(blk.cross_out_t.clone());
+                let ctx = blk.cross_out.forward(
+                    attn.mm(cross_v[il].clone()).swap_dims(0, 1).reshape([1, d_model]),
+                );
                 h = h + ctx;
 
                 // 3. Pre-LN SwiGLU MLP
                 let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
-                let fc1 =
-                    y.matmul(blk.ffn_fc1_t.clone()) + blk.ffn_fc1_b.clone().unsqueeze_dim(0);
+                let fc1 = blk.ffn_fc1.forward(y);
                 let x_proj = fc1.clone().slice([0..1, 0..ffn_dim]);
                 let gate = fc1.slice([0..1, ffn_dim..2 * ffn_dim]);
-                let ff = (silu(gate) * x_proj).matmul(blk.ffn_fc2_t.clone())
-                    + blk.ffn_fc2_b.clone().unsqueeze_dim(0);
+                let ff = blk.ffn_fc2.forward(silu(gate) * x_proj);
                 h = h + ff;
             }
 
             let h = layer_norm_no_bias(h, &self.weights.dec_final_norm_w, 1e-5);
-            let logits = h.matmul(self.weights.lm_head_t.clone());
+            let logits = self.weights.lm_head.forward(h);
             let next_id = logits.argmax(1).into_scalar();
             let next_token = format!("{next_id:?}").parse::<i32>().unwrap_or(eos);
 
@@ -1022,6 +1015,7 @@ impl<B: Backend> Session for MoonshineStreaming<B> {
         if audio.is_empty() {
             return Ok(Transcript::new(String::new()));
         }
+        let t0 = std::time::Instant::now();
         let padded = self.right_pad_pcm(audio);
         let enc_out = self.encode_padded(&padded)?;
         let [t_enc, enc_h] = enc_out.dims();
@@ -1033,8 +1027,6 @@ impl<B: Backend> Session for MoonshineStreaming<B> {
         };
         let adapted = self.apply_adapter(enc_slice, 0);
         let (cross_k, cross_v) = self.project_cross_kv(&adapted);
-
-        let t0 = std::time::Instant::now();
         let ids = self.decode_from_cross_kv(&cross_k, &cross_v, params.max_tokens)?;
         let decode_secs = t0.elapsed().as_secs_f64();
         let full = self.decode_tokens_to_text(&ids);

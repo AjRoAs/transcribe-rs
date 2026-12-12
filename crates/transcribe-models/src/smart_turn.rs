@@ -12,6 +12,7 @@
 //! - Attention pooling: `softmax_t(Linear -> Tanh -> Linear) @ enc_out`.
 //! - Classifier MLP: `Linear -> LayerNorm -> GELU -> Linear -> GELU -> Linear -> Sigmoid`.
 
+use crate::fast_ops::Mm;
 use std::time::Instant;
 
 use burn::tensor::activation::sigmoid;
@@ -233,14 +234,14 @@ fn tensor_out_dim(
 // ---- Primitive layers -------------------------------------------------------
 
 struct Linear<B: Backend> {
-    /// Stored transposed as `[in_dim, out_dim]` for `x.matmul(w_t)`.
+    /// Stored transposed as `[in_dim, out_dim]` for `x.mm(w_t)`.
     w_t: Tensor<B, 2>,
     b: Option<Tensor<B, 1>>,
 }
 
 impl<B: Backend> Linear<B> {
     fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let y = x.matmul(self.w_t.clone());
+        let y = x.mm(self.w_t.clone());
         match &self.b {
             Some(b) => y + b.clone().unsqueeze::<2>(),
             None => y,
@@ -560,9 +561,9 @@ fn mha_encoder<B: Backend>(
 ) -> Tensor<B, 2> {
     let [n_heads, t, _] = q.dims();
     let scale = 1.0 / (head_dim as f32).sqrt();
-    let scores = q.matmul(k.swap_dims(1, 2)) * scale;
+    let scores = q.mm(k.swap_dims(1, 2)) * scale;
     let attn = softmax(scores, 2);
-    let out = attn.matmul(v); // [n_heads, T, head_dim]
+    let out = attn.mm(v); // [n_heads, T, head_dim]
     out.swap_dims(0, 1).reshape([t, n_heads * head_dim])
 }
 
@@ -620,7 +621,7 @@ fn forward_head<B: Backend>(h: &HeadWeights<B>, enc: Tensor<B, 2>) -> Tensor<B, 
     let a = h.pool0.forward(enc.clone()).tanh(); // [T, pool_hidden]
     let a = h.pool2.forward(a); // [T, 1]
     let weights = softmax(a.swap_dims(0, 1), 1); // [1, T]
-    let pooled = weights.matmul(enc); // [1, d_model]
+    let pooled = weights.mm(enc); // [1, d_model]
 
     // Classifier (Dropout is identity at inference).
     let x = h.cls0.forward(pooled); // [1, cls_hidden0]

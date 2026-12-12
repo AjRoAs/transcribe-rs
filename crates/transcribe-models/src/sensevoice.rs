@@ -4,6 +4,7 @@
 //! with Kaldi HTK fbank + LFR + CMVN frontend, 4-token prefix embedding
 //! (language / event+emotion / ITN), sinusoidal PE, and greedy CTC decoding.
 
+use crate::fast_ops::Mm;
 use burn::tensor::activation::relu;
 use crate::fast_ops::softmax;
 use burn::tensor::backend::Backend;
@@ -178,7 +179,7 @@ pub(crate) fn sanm_attention<B: Backend>(
     let head_dim = d_model / n_heads;
     let scale = 1.0f32 / (head_dim as f32).sqrt();
 
-    let qkv = x.matmul(b.attn_qkv_w_t.clone()) + b.attn_qkv_b.clone().unsqueeze::<2>();
+    let qkv = x.mm(b.attn_qkv_w_t.clone()) + b.attn_qkv_b.clone().unsqueeze::<2>();
     let q = qkv.clone().slice([0..t, 0..d_model]);
     let k = qkv.clone().slice([0..t, d_model..(2 * d_model)]);
     let v = qkv.slice([0..t, (2 * d_model)..(3 * d_model)]);
@@ -199,19 +200,19 @@ pub(crate) fn sanm_attention<B: Backend>(
     let kh = k.reshape([t, n_heads, head_dim]).swap_dims(0, 1); // [H, T, D_h]
     let vh = v.reshape([t, n_heads, head_dim]).swap_dims(0, 1); // [H, T, D_h]
 
-    let scores = qh.matmul(kh.swap_dims(1, 2)) * scale; // [H, T, T]
+    let scores = qh.mm(kh.swap_dims(1, 2)) * scale; // [H, T, T]
     let attn = softmax(scores, 2);
-    let o = attn.matmul(vh); // [H, T, D_h]
+    let o = attn.mm(vh); // [H, T, D_h]
     let o = o.swap_dims(0, 1).reshape([t, d_model]);
-    let o = o.matmul(b.attn_out_w_t.clone()) + b.attn_out_b.clone().unsqueeze::<2>();
+    let o = o.mm(b.attn_out_w_t.clone()) + b.attn_out_b.clone().unsqueeze::<2>();
 
     o + fsmn
 }
 
 pub(crate) fn sanm_ffn<B: Backend>(x: Tensor<B, 2>, b: &SanmBlock<B>) -> Tensor<B, 2> {
-    let h = x.matmul(b.ffn_fc1_w_t.clone()) + b.ffn_fc1_b.clone().unsqueeze::<2>();
+    let h = x.mm(b.ffn_fc1_w_t.clone()) + b.ffn_fc1_b.clone().unsqueeze::<2>();
     let h = relu(h);
-    h.matmul(b.ffn_fc2_w_t.clone()) + b.ffn_fc2_b.clone().unsqueeze::<2>()
+    h.mm(b.ffn_fc2_w_t.clone()) + b.ffn_fc2_b.clone().unsqueeze::<2>()
 }
 
 pub(crate) fn sanm_block_projection<B: Backend>(
@@ -606,7 +607,7 @@ impl<B: Backend> Session for SenseVoice<B> {
                 }
                 x = sv_layer_norm(x, &self.tp_norm_w, &self.tp_norm_b);
 
-                let logits = x.matmul(self.ctc_head_w_t.clone())
+                let logits = x.mm(self.ctc_head_w_t.clone())
                     + self.ctc_head_b.clone().unsqueeze::<2>();
                 let logits_vec: Vec<f32> = logits
                     .into_data()

@@ -5,6 +5,7 @@
 //! tied lm_head). The Qwen3 decoder primitives are `pub(crate)` for reuse by
 //! `funasr_nano`.
 
+use crate::fast_ops::Mm;
 use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv2d;
@@ -260,13 +261,13 @@ impl<B: Backend> Qwen3Decoder<B> {
             let k_rep = repeat_kv(k_all, n_rep);
             let v_rep = repeat_kv(v_all, n_rep);
 
-            let mut scores = q.matmul(k_rep.swap_dims(1, 2)) * scale;
+            let mut scores = q.mm(k_rep.swap_dims(1, 2)) * scale;
             if let Some(ref m) = mask {
                 scores = scores + m.clone();
             }
             let attn = softmax(scores, 2);
             let o = blk.attn_o.forward(
-                attn.matmul(v_rep)
+                attn.mm(v_rep)
                     .swap_dims(0, 1)
                     .reshape([t, n_heads * hd]),
             );
@@ -678,7 +679,7 @@ impl<B: Backend> Qwen3Asr<B> {
         let x = x
             .permute([0, 3, 1, 2])
             .reshape([n_chunks * w_ds, ds_h * mel_ds3])
-            .matmul(self.enc_subsample.conv_out_w_t.clone())
+            .mm(self.enc_subsample.conv_out_w_t.clone())
             .reshape([n_chunks, w_ds, self.hp.enc_d_model]);
 
         let pe = build_sinusoid_pe(self.hp.enc_d_model, w_ds);
@@ -697,34 +698,34 @@ impl<B: Backend> Qwen3Asr<B> {
 
         for blk in &self.enc_blocks {
             let xn = layer_norm_eps(x.clone(), &blk.norm_attn_w, &blk.norm_attn_b, ENC_LAYER_NORM_EPS);
-            let q = (xn.clone().matmul(blk.attn_q_w_t.clone()) + blk.attn_q_b.clone().unsqueeze::<2>())
+            let q = (xn.clone().mm(blk.attn_q_w_t.clone()) + blk.attn_q_b.clone().unsqueeze::<2>())
                 .reshape([t_enc, nh, hd])
                 .swap_dims(0, 1);
-            let k = (xn.clone().matmul(blk.attn_k_w_t.clone()) + blk.attn_k_b.clone().unsqueeze::<2>())
+            let k = (xn.clone().mm(blk.attn_k_w_t.clone()) + blk.attn_k_b.clone().unsqueeze::<2>())
                 .reshape([t_enc, nh, hd])
                 .swap_dims(0, 1);
-            let v = (xn.matmul(blk.attn_v_w_t.clone()) + blk.attn_v_b.clone().unsqueeze::<2>())
+            let v = (xn.mm(blk.attn_v_w_t.clone()) + blk.attn_v_b.clone().unsqueeze::<2>())
                 .reshape([t_enc, nh, hd])
                 .swap_dims(0, 1);
-            let attn = softmax(q.matmul(k.swap_dims(1, 2)) * scale, 2);
+            let attn = softmax(q.mm(k.swap_dims(1, 2)) * scale, 2);
             let o = attn
-                .matmul(v)
+                .mm(v)
                 .swap_dims(0, 1)
                 .reshape([t_enc, dm])
-                .matmul(blk.attn_out_w_t.clone())
+                .mm(blk.attn_out_w_t.clone())
                 + blk.attn_out_b.clone().unsqueeze::<2>();
             x = x + o;
 
             let yn = layer_norm_eps(x.clone(), &blk.norm_ffn_w, &blk.norm_ffn_b, ENC_LAYER_NORM_EPS);
-            let y = gelu(yn.matmul(blk.fc1_w_t.clone()) + blk.fc1_b.clone().unsqueeze::<2>())
-                .matmul(blk.fc2_w_t.clone())
+            let y = gelu(yn.mm(blk.fc1_w_t.clone()) + blk.fc1_b.clone().unsqueeze::<2>())
+                .mm(blk.fc2_w_t.clone())
                 + blk.fc2_b.clone().unsqueeze::<2>();
             x = x + y;
         }
 
         x = layer_norm_eps(x, &self.enc_head.ln_post_w, &self.enc_head.ln_post_b, ENC_LAYER_NORM_EPS);
-        x = gelu(x.matmul(self.enc_head.proj1_w_t.clone()) + self.enc_head.proj1_b.clone().unsqueeze::<2>());
-        x.matmul(self.enc_head.proj2_w_t.clone()) + self.enc_head.proj2_b.clone().unsqueeze::<2>()
+        x = gelu(x.mm(self.enc_head.proj1_w_t.clone()) + self.enc_head.proj1_b.clone().unsqueeze::<2>());
+        x.mm(self.enc_head.proj2_w_t.clone()) + self.enc_head.proj2_b.clone().unsqueeze::<2>()
     }
 }
 

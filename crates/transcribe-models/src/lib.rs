@@ -128,6 +128,20 @@ pub(crate) fn tensor_from_row_major_t<B: Backend>(
 
 /// Materialize a contiguous `[cols, rows]` transpose from a `[rows, cols]` tensor.
 #[inline]
+/// Materialize a (possibly lazily permuted) tensor in standard layout on the
+/// CPU backend. `burn-ndarray` re-packs a strided operand on every `matmul`,
+/// so a view reused across decode steps should be compacted once. No-op on
+/// other backends.
+pub(crate) fn contiguous<const D: usize, B: Backend>(t: Tensor<B, D>) -> Tensor<B, D> {
+    if !fast_linear::is_cpu_backend::<B>() {
+        return t;
+    }
+    let dims = t.dims();
+    let device = t.device();
+    let data = fast_linear::with_host_slice(&t, <[f32]>::to_vec);
+    Tensor::from_data(burn::tensor::TensorData::new(data, dims), &device)
+}
+
 pub(crate) fn transpose_contiguous<B: Backend>(t: Tensor<B, 2>) -> Tensor<B, 2> {
     let [r, c] = t.dims();
     t.transpose().reshape([c, r])

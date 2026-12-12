@@ -6,6 +6,7 @@
 //! bias=false LayerNorms/linears, load-time fused BatchNorm in the conv module,
 //! scaled macaron FF [1.5, 0.5] and conv [2.0, 1.0] residuals, and a k=1 CTC head.
 
+use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
@@ -412,7 +413,7 @@ impl<B: Backend> MedAsr<B> {
 
     fn run_subsampling(&self, mel_t_major: Tensor<B, 2>) -> Tensor<B, 2> {
         let x = relu(
-            mel_t_major.matmul(self.sub.dense0_w_t.clone())
+            mel_t_major.mm(self.sub.dense0_w_t.clone())
                 + self.sub.dense0_b.clone().unsqueeze_dim::<2>(0),
         );
         // [T, d] -> [1, d, T]
@@ -422,7 +423,7 @@ impl<B: Backend> MedAsr<B> {
         let x = relu(conv1d(x, self.sub.conv1_w.clone(), Some(self.sub.conv1_b.clone()), opts));
         // [1, sub_c, T_enc] -> [T_enc, sub_c]
         let x = x.squeeze::<2>(0).transpose();
-        x.matmul(self.sub.dense1_w_t.clone()) + self.sub.dense1_b.clone().unsqueeze_dim::<2>(0)
+        x.mm(self.sub.dense1_w_t.clone()) + self.sub.dense1_b.clone().unsqueeze_dim::<2>(0)
     }
 
     fn run_block(&self, b: &ConformerBlock<B>, mut x: Tensor<B, 2>, cos: &Tensor<B, 3>, sin: &Tensor<B, 3>) -> Tensor<B, 2> {
@@ -435,25 +436,25 @@ impl<B: Backend> MedAsr<B> {
 
         // Macaron FF1
         let y = lasr_layer_norm(x.clone(), &b.norm_ff1_w, eps);
-        let y = silu(y.matmul(b.ff1_up_t.clone())).matmul(b.ff1_down_t.clone());
+        let y = silu(y.mm(b.ff1_up_t.clone())).mm(b.ff1_down_t.clone());
         x = x * self.hp.enc_ff_resid_w0 + y * self.hp.enc_ff_resid_w1;
 
         // Self-attention with NeoX RoPE
         let y = lasr_layer_norm(x.clone(), &b.norm_attn_w, eps);
-        let q = apply_rope_neox(y.clone().matmul(b.attn_q_t.clone()).reshape([t, n_heads, hd]), cos, sin);
-        let k = apply_rope_neox(y.clone().matmul(b.attn_k_t.clone()).reshape([t, n_heads, hd]), cos, sin);
-        let v = y.matmul(b.attn_v_t.clone()).reshape([t, n_heads, hd]);
+        let q = apply_rope_neox(y.clone().mm(b.attn_q_t.clone()).reshape([t, n_heads, hd]), cos, sin);
+        let k = apply_rope_neox(y.clone().mm(b.attn_k_t.clone()).reshape([t, n_heads, hd]), cos, sin);
+        let v = y.mm(b.attn_v_t.clone()).reshape([t, n_heads, hd]);
         // [H, T, hd]
         let q = q.swap_dims(0, 1);
         let k_t = k.swap_dims(0, 1).swap_dims(1, 2); // [H, hd, T]
         let v = v.swap_dims(0, 1);
-        let scores = softmax(q.matmul(k_t) * scale, 2);
-        let o = scores.matmul(v).swap_dims(0, 1).reshape([t, d]);
-        x = x + o.matmul(b.attn_o_t.clone());
+        let scores = softmax(q.mm(k_t) * scale, 2);
+        let o = scores.mm(v).swap_dims(0, 1).reshape([t, d]);
+        x = x + o.mm(b.attn_o_t.clone());
 
         // Conv module (GLU + asymmetric-pad depthwise conv + fused BN + SiLU + pw2)
         let y = lasr_layer_norm(x.clone(), &b.norm_conv_w, eps);
-        let pw1 = y.matmul(b.conv_pw1_t.clone()); // [T, 2*d]
+        let pw1 = y.mm(b.conv_pw1_t.clone()); // [T, 2*d]
         let a = pw1.clone().slice([0..t, 0..d]);
         let g = sigmoid(pw1.slice([0..t, d..2 * d]));
         let gated = (a * g).transpose().unsqueeze_dim::<3>(0); // [1, d, T]
@@ -486,12 +487,12 @@ impl<B: Backend> MedAsr<B> {
             dw * b.conv_bn_scale.clone().unsqueeze_dim::<2>(0)
                 + b.conv_bn_bias.clone().unsqueeze_dim::<2>(0),
         );
-        let y = dw.matmul(b.conv_pw2_t.clone());
+        let y = dw.mm(b.conv_pw2_t.clone());
         x = x * self.hp.enc_conv_resid_w0 + y * self.hp.enc_conv_resid_w1;
 
         // Macaron FF2
         let y = lasr_layer_norm(x.clone(), &b.norm_ff2_w, eps);
-        let y = silu(y.matmul(b.ff2_up_t.clone())).matmul(b.ff2_down_t.clone());
+        let y = silu(y.mm(b.ff2_up_t.clone())).mm(b.ff2_down_t.clone());
         x = x * self.hp.enc_ff_resid_w0 + y * self.hp.enc_ff_resid_w1;
 
         lasr_layer_norm(x, &b.norm_post_w, eps)
@@ -540,7 +541,7 @@ impl<B: Backend> Session for MedAsr<B> {
                     x = self.run_block(b, x, &cos, &sin);
                 }
                 x = lasr_layer_norm(x, &self.enc_out_norm_w, self.hp.enc_layer_norm_eps);
-                let logits_t = x.matmul(self.ctc_proj_w_t.clone())
+                let logits_t = x.mm(self.ctc_proj_w_t.clone())
                     + self.ctc_proj_b.clone().unsqueeze_dim::<2>(0);
                 let logits: Vec<f32> = logits_t.to_data().to_vec().unwrap();
                 let (tokens, frames) = decode_ctc_greedy(

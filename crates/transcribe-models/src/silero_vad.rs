@@ -15,6 +15,7 @@
 //! unrolled into a single dense matrix multiply at load time. The recurrent
 //! LSTMCell + sigmoid head runs on the host.
 
+use crate::fast_ops::Mm;
 use std::time::Instant;
 
 use burn::tensor::activation::relu;
@@ -512,7 +513,7 @@ impl<B: Backend> SileroVad<B> {
         );
 
         // STFT: [n_win, n_fft] @ [n_fft, 2 * n_bins] -> [n_win, 2 * n_bins]
-        let spec = win_t.matmul(self.stft_basis_t.clone());
+        let spec = win_t.mm(self.stft_basis_t.clone());
         let re = spec.clone().slice([0..n_win, 0..n_bins]);
         let im = spec.slice([0..n_win, n_bins..2 * n_bins]);
         let mag = (re.clone() * re + im.clone() * im).sqrt();
@@ -520,12 +521,12 @@ impl<B: Backend> SileroVad<B> {
         // 4 unrolled Conv1d (k=3, pad=1) + ReLU stages
         let mut x = mag.reshape([n, t0 * n_bins]);
         for i in 0..K_NUM_ENCODER {
-            x = x.matmul(self.dense_w_t[i].clone()) + self.dense_b[i].clone();
+            x = x.mm(self.dense_w_t[i].clone()) + self.dense_b[i].clone();
             x = relu(x);
         }
 
         // LSTM input projection: [n, C4] @ [C4, 4H] + [1, 4H] -> [n, 4H]
-        let gates_in = x.matmul(self.lstm_w_ih_t.clone()) + self.lstm_b.clone();
+        let gates_in = x.mm(self.lstm_w_ih_t.clone()) + self.lstm_b.clone();
         gates_in
             .into_data()
             .to_vec::<f32>()

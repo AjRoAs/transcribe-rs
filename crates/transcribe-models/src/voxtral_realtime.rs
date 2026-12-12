@@ -4,6 +4,7 @@
 //! Port of transcribe.cpp's `src/arch/voxtral_realtime/` (voxtral-mini-4b-realtime-2602).
 //! Implements both `Session` (offline) and `StreamSession` (incremental streaming).
 
+use crate::fast_ops::Mm;
 use std::time::Instant;
 
 use crate::fast_ops::{gelu, silu, softmax};
@@ -685,8 +686,8 @@ impl<B: Backend> VoxtralRealtime<B> {
             .dec_blocks
             .iter()
             .map(|b| {
-                let h = gelu(t_in.clone().matmul(b.ada_linear_1_w_t.clone()));
-                let a = h.matmul(b.ada_linear_2_w_t.clone()).reshape([self.hp.dec_hidden]);
+                let h = gelu(t_in.clone().mm(b.ada_linear_1_w_t.clone()));
+                let a = h.mm(b.ada_linear_2_w_t.clone()).reshape([self.hp.dec_hidden]);
                 a + 1.0
             })
             .collect()
@@ -727,10 +728,10 @@ impl<B: Backend> VoxtralRealtime<B> {
 
         for (il, b) in self.w.enc_blocks.iter().enumerate() {
             let y = rms_norm_2d(x.clone(), &b.norm_attn_w, self.hp.enc_rms_norm_eps);
-            let q = (y.clone().matmul(b.attn_q_w_t.clone()) + b.attn_q_b.clone().reshape([1, q_dim]))
+            let q = (y.clone().mm(b.attn_q_w_t.clone()) + b.attn_q_b.clone().reshape([1, q_dim]))
                 .reshape([t, n_heads, hd]);
-            let k = y.clone().matmul(b.attn_k_w_t.clone()).reshape([t, n_heads, hd]);
-            let v = (y.matmul(b.attn_v_w_t.clone()) + b.attn_v_b.clone().reshape([1, q_dim]))
+            let k = y.clone().mm(b.attn_k_w_t.clone()).reshape([t, n_heads, hd]);
+            let v = (y.mm(b.attn_v_w_t.clone()) + b.attn_v_b.clone().reshape([1, q_dim]))
                 .reshape([t, n_heads, hd]);
 
             let q = apply_rope_neox(q, pos_start, self.hp.enc_rope_theta, &self.device)
@@ -744,20 +745,20 @@ impl<B: Backend> VoxtralRealtime<B> {
             let [_, t_kv, _] = k_all.dims();
 
             let mask = sw_causal_mask(t, t_kv, pos_start, k_abs_start, self.hp.enc_sliding_window, &self.device);
-            let scores = q.matmul(k_all.swap_dims(1, 2)) * scale + mask;
+            let scores = q.mm(k_all.swap_dims(1, 2)) * scale + mask;
             let probs = softmax(scores, 2);
             let o = probs
-                .matmul(v_all)
+                .mm(v_all)
                 .swap_dims(0, 1)
                 .reshape([t, q_dim])
-                .matmul(b.attn_out_w_t.clone())
+                .mm(b.attn_out_w_t.clone())
                 + b.attn_out_b.clone().reshape([1, d_model]);
             x = x + o;
 
             let y = rms_norm_2d(x.clone(), &b.norm_ffn_w, self.hp.enc_rms_norm_eps);
-            let gate = silu(y.clone().matmul(b.ffn_gate_w_t.clone()));
-            let up = y.matmul(b.ffn_up_w_t.clone());
-            let ffn = (gate * up).matmul(b.ffn_down_w_t.clone())
+            let gate = silu(y.clone().mm(b.ffn_gate_w_t.clone()));
+            let up = y.mm(b.ffn_up_w_t.clone());
+            let ffn = (gate * up).mm(b.ffn_down_w_t.clone())
                 + b.ffn_down_b.clone().reshape([1, d_model]);
             x = x + ffn;
         }
@@ -765,8 +766,8 @@ impl<B: Backend> VoxtralRealtime<B> {
         let x = rms_norm_2d(x, &self.w.enc_final_norm_w, self.hp.enc_rms_norm_eps);
         let n_audio = t / self.hp.proj_downsample;
         let grouped = x.reshape([n_audio, self.hp.proj_in]);
-        let p = gelu(grouped.matmul(self.w.proj_linear_1_w_t.clone()));
-        p.matmul(self.w.proj_linear_2_w_t.clone())
+        let p = gelu(grouped.mm(self.w.proj_linear_1_w_t.clone()));
+        p.mm(self.w.proj_linear_2_w_t.clone())
     }
 
     fn embed_tokens(&self, ids: &[i32]) -> Tensor<B, 2> {
@@ -793,9 +794,9 @@ impl<B: Backend> VoxtralRealtime<B> {
 
         for (il, b) in self.w.dec_blocks.iter().enumerate() {
             let y = rms_norm_2d(x.clone(), &b.norm_attn_w, self.hp.dec_rms_norm_eps);
-            let q = y.clone().matmul(b.attn_q_w_t.clone()).reshape([t, n_heads, hd]);
-            let k = y.clone().matmul(b.attn_k_w_t.clone()).reshape([t, n_kv, hd]);
-            let v = y.matmul(b.attn_v_w_t.clone()).reshape([t, n_kv, hd]);
+            let q = y.clone().mm(b.attn_q_w_t.clone()).reshape([t, n_heads, hd]);
+            let k = y.clone().mm(b.attn_k_w_t.clone()).reshape([t, n_kv, hd]);
+            let v = y.mm(b.attn_v_w_t.clone()).reshape([t, n_kv, hd]);
 
             let q = apply_rope_neox(q, pos_start, self.hp.dec_rope_theta, &self.device)
                 .swap_dims(0, 1);
@@ -810,24 +811,24 @@ impl<B: Backend> VoxtralRealtime<B> {
             let k_rep = repeat_kv(k_all, n_rep);
             let v_rep = repeat_kv(v_all, n_rep);
 
-            let mut scores = q.matmul(k_rep.swap_dims(1, 2)) * scale;
+            let mut scores = q.mm(k_rep.swap_dims(1, 2)) * scale;
             if t > 1 || (pos_start + t > k_abs_start + self.hp.dec_sliding_window) {
                 scores = scores
                     + sw_causal_mask(t, t_kv, pos_start, k_abs_start, self.hp.dec_sliding_window, &self.device);
             }
             let probs = softmax(scores, 2);
             let o = probs
-                .matmul(v_rep)
+                .mm(v_rep)
                 .swap_dims(0, 1)
                 .reshape([t, n_heads * hd])
-                .matmul(b.attn_o_w_t.clone());
+                .mm(b.attn_o_w_t.clone());
             x = x + o;
 
             let y = rms_norm_2d(x.clone(), &b.norm_ffn_w, self.hp.dec_rms_norm_eps)
                 * ada_scales[il].clone().reshape([1, self.hp.dec_hidden]);
-            let gate = silu(y.clone().matmul(b.ffn_gate_w_t.clone()));
-            let up = y.matmul(b.ffn_up_w_t.clone());
-            let ffn = (gate * up).matmul(b.ffn_down_w_t.clone());
+            let gate = silu(y.clone().mm(b.ffn_gate_w_t.clone()));
+            let up = y.mm(b.ffn_up_w_t.clone());
+            let ffn = (gate * up).mm(b.ffn_down_w_t.clone());
             x = x + ffn;
         }
 
@@ -839,7 +840,7 @@ impl<B: Backend> VoxtralRealtime<B> {
         let normed = rms_norm_2d(last, &self.w.dec_norm_w, self.hp.dec_rms_norm_eps);
         // TIED lm_head: reuse token_embd^T.
         normed
-            .matmul(self.w.token_embd.clone().transpose())
+            .mm(self.w.token_embd.clone().transpose())
             .reshape([self.hp.dec_vocab_size])
     }
 

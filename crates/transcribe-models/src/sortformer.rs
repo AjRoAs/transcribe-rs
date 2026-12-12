@@ -8,6 +8,7 @@
 //! Product path runs NeMo's synchronous AOSC speaker-cache + FIFO streaming
 //! loop (`diar_streaming_sortformer_4spk-v2.1`).
 
+use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
@@ -162,7 +163,7 @@ fn load_1d<B: Backend>(gguf: &GgufFile, name: &str, device: &B::Device) -> Resul
 }
 
 /// Load a 2D linear weight stored in GGUF as ne=[in, out] (row-major [out, in])
-/// and return it transposed as [in, out] so `x.matmul(w)` works directly.
+/// and return it transposed as [in, out] so `x.mm(w)` works directly.
 fn load_linear_w<B: Backend>(
     gguf: &GgufFile,
     name: &str,
@@ -460,7 +461,7 @@ fn layer_norm<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tensor<B, 1>, e
 }
 
 fn linear<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 2>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
-    x.matmul(w.clone()) + b.clone().unsqueeze::<2>()
+    x.mm(w.clone()) + b.clone().unsqueeze::<2>()
 }
 
 /// Sinusoidal relative-position table `[pos_len, d_model]` (matches `fill_rel_pos_emb`).
@@ -551,19 +552,19 @@ fn run_conformer_block<B: Backend>(
     let pos_len = pos_emb.dims()[0];
     let p = pos_emb
         .clone()
-        .matmul(b.attn_pos_w.clone())
+        .mm(b.attn_pos_w.clone())
         .reshape([pos_len, n_heads, hd])
         .swap_dims(0, 1);
 
     let q_u = (q.clone() + b.attn_pos_u.clone().unsqueeze::<3>()).swap_dims(0, 1);
     let q_v = (q + b.attn_pos_v.clone().unsqueeze::<3>()).swap_dims(0, 1);
 
-    let matrix_ac = q_u.matmul(k.swap_dims(1, 2));
-    let matrix_bd = rel_shift(q_v.matmul(p.swap_dims(1, 2))).slice([0..n_heads, 0..t, 0..t]);
+    let matrix_ac = q_u.mm(k.swap_dims(1, 2));
+    let matrix_bd = rel_shift(q_v.mm(p.swap_dims(1, 2))).slice([0..n_heads, 0..t, 0..t]);
 
     let scale = 1.0 / (hd as f32).sqrt();
     let attn = softmax((matrix_ac + matrix_bd) * scale, 2);
-    let ctx = attn.matmul(v).swap_dims(0, 1).reshape([t, d]);
+    let ctx = attn.mm(v).swap_dims(0, 1).reshape([t, d]);
     let x = x + linear(ctx, &b.attn_out_w, &b.attn_out_b);
 
     // 3. Convolution module
@@ -606,8 +607,8 @@ fn run_tf_block<B: Backend>(x: Tensor<B, 2>, b: &TfBlockWeights<B>, n_heads: usi
         .reshape([t, n_heads, hd])
         .swap_dims(0, 1);
 
-    let attn = softmax(q.matmul(k.swap_dims(1, 2)), 2);
-    let ctx = attn.matmul(v).swap_dims(0, 1).reshape([t, d]);
+    let attn = softmax(q.mm(k.swap_dims(1, 2)), 2);
+    let ctx = attn.mm(v).swap_dims(0, 1).reshape([t, d]);
     let attn_out = linear(ctx, &b.attn_o_w, &b.attn_o_b);
     let x = layer_norm(x + attn_out, &b.norm1_w, &b.norm1_b, LN_EPS);
 

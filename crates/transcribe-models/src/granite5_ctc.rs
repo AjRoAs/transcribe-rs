@@ -6,6 +6,7 @@
 //! self-conditioned CTC injection at `self_cond_layer`) with a tied
 //! 16384-way BPE CTC head.
 
+use crate::fast_ops::Mm;
 use std::time::Instant;
 
 use burn::tensor::activation::sigmoid;
@@ -216,7 +217,7 @@ impl<B: Backend> Linear<B> {
     }
 
     fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let y = x.matmul(self.w_t.clone());
+        let y = x.mm(self.w_t.clone());
         match &self.b {
             Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
             None => y,
@@ -428,11 +429,11 @@ impl<B: Backend> EncBlock<B> {
         let k = reshape_qkv(k);
         let v = reshape_qkv(v);
 
-        let kq = q.clone().matmul(k.swap_dims(2, 3));
+        let kq = q.clone().mm(k.swap_dims(2, 3));
 
         let e_sub = self.attn_rel_pos_emb.clone().select(0, pos_rows.clone());
         let e_sub_t = e_sub.transpose().unsqueeze_dim::<3>(0).unsqueeze_dim::<4>(0);
-        let bd = q.matmul(e_sub_t);
+        let bd = q.mm(e_sub_t);
         let pos_len = 2 * ctx - 1;
         let zeros = Tensor::<B, 4>::zeros([n_blocks, n_heads, ctx, 1], device);
         let pos_attn = Tensor::cat(vec![zeros, bd], 3)
@@ -444,7 +445,7 @@ impl<B: Backend> EncBlock<B> {
         let scores = (kq + pos_attn) * scale + pad_mask.clone();
         let attn = softmax(scores, 3);
         let out = attn
-            .matmul(v)
+            .mm(v)
             .swap_dims(1, 2)
             .reshape([t_pad, inner_dim]);
         let out = if t_pad > t_enc {

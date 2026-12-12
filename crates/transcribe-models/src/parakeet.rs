@@ -9,6 +9,7 @@
 //!   VAD head + long-form pause segmenter (kestrel/ultra)
 //! - Streaming via `StreamSession` (`feed` / `flush`)
 
+use crate::fast_ops::Mm;
 use std::f32::consts::LN_10;
 
 use burn::tensor::activation::{relu, sigmoid};
@@ -760,7 +761,7 @@ fn linear_2d<B: Backend>(
     w_t: &Tensor<B, 2>,
     b: Option<&Tensor<B, 1>>,
 ) -> Tensor<B, 2> {
-    let y = x.matmul(w_t.clone());
+    let y = x.mm(w_t.clone());
     if let Some(bias) = b {
         y + bias.clone().unsqueeze::<2>()
     } else {
@@ -1761,8 +1762,8 @@ impl<B: Backend> Parakeet<B> {
             let q_u = q.clone() + blk.attn_pos_u.clone();
             let q_v = q + blk.attn_pos_v.clone();
 
-            let ac = q_u.matmul(k.swap_dims(1, 2));
-            let bd_raw = q_v.matmul(p.swap_dims(1, 2));
+            let ac = q_u.mm(k.swap_dims(1, 2));
+            let bd_raw = q_v.mm(p.swap_dims(1, 2));
             let bd = rel_shift(bd_raw, t_q, t_kv, pos_len, zero_index, q_offset, &self.device);
 
             let scale = 1.0 / (head_dim as f32).sqrt();
@@ -1771,7 +1772,7 @@ impl<B: Backend> Parakeet<B> {
                 scores = scores + m.clone();
             }
             let attn = softmax(scores, 2)
-                .matmul(v)
+                .mm(v)
                 .swap_dims(0, 1)
                 .reshape([t_q, d_model]);
             let attn_out = linear_2d(attn, &blk.attn_out_w_t, blk.attn_out_b.as_ref());

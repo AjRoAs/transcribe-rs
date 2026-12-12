@@ -5,6 +5,7 @@
 //! temperature fallback, no-speech skip, initial prompt, and `chunked-unbounded`
 //! long-form seek loop.
 
+use crate::fast_ops::Mm;
 use std::time::Instant;
 
 use crate::fast_ops::{gelu, softmax};
@@ -637,12 +638,12 @@ fn mha_attend<B: Backend>(
 ) -> Tensor<B, 2> {
     let [n_heads, t_q, _] = q.dims();
     let scale = 1.0 / (head_dim as f32).sqrt();
-    let mut scores = q.matmul(k.swap_dims(1, 2)) * scale;
+    let mut scores = q.mm(k.swap_dims(1, 2)) * scale;
     if let Some(m) = mask {
         scores = scores + m;
     }
     let attn = softmax(scores, 2);
-    let out = attn.matmul(v); // [n_heads, T_q, head_dim]
+    let out = attn.mm(v); // [n_heads, T_q, head_dim]
     out.swap_dims(0, 1).reshape([t_q, n_heads * head_dim])
 }
 

@@ -11,3 +11,5 @@ burn = { workspace = true }
 half = { workspace = true }
 rayon = { workspace = true }
 libm = { workspace = true }
+gemm = { workspace = true }
+ndarray = { workspace = true }

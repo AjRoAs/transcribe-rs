@@ -106,6 +106,18 @@ enum Command {
     Devices,
 }
 
+/// Run `f` `repeat` times; return the last result and its wall time in ms
+/// (earlier runs warm up caches and, on GPU, compile shaders).
+fn timed_last<T>(repeat: usize, mut f: impl FnMut() -> T) -> (T, f64) {
+    let mut last = None;
+    for _ in 0..repeat.max(1) {
+        let t0 = Instant::now();
+        let r = f();
+        last = Some((r, t0.elapsed().as_secs_f64() * 1000.0));
+    }
+    last.expect("repeat >= 1")
+}
+
 fn main() {
     let cli = Cli::parse();
     let cmd = cli.command.unwrap_or(Command::Asr);
@@ -202,12 +214,16 @@ fn main() {
             }
         };
         let duration_s = audio.samples.len() as f64 / 16000.0;
-        let t0 = Instant::now();
         match cmd {
             Command::Asr => {
+                // Report the wall time of the last run: earlier repeats warm up
+                // caches and (on GPU) compile shaders.
                 let mut last_res = None;
+                let mut run_secs = 0.0;
                 for _ in 0..repeat {
+                    let t_run = Instant::now();
                     last_res = Some(session.run(&audio.samples, &params));
+                    run_secs = t_run.elapsed().as_secs_f64();
                 }
                 match last_res.unwrap() {
                     Ok(tr) => {
@@ -223,8 +239,8 @@ fn main() {
                             }
                         }
                         eprintln!(
-                            "  {:.2}s decode, {:.1} tok/s",
-                            tr.decode_secs, tr.tokens_per_second
+                            "  {:.3}s decode, {:.1} tok/s",
+                            run_secs, tr.tokens_per_second
                         );
                     }
                     Err(e) => {
@@ -238,9 +254,9 @@ fn main() {
                 if let Some(th) = cli.threshold {
                     vp.threshold = th;
                 }
-                match session.vad(&audio.samples, &vp) {
+                let (res, elapsed_ms) = timed_last(repeat, || session.vad(&audio.samples, &vp));
+                match res {
                     Ok(segs) => {
-                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                         println!("speech segments: {}", segs.len());
                         let mut speech_s = 0.0;
                         for (i, seg) in segs.iter().enumerate() {
@@ -263,9 +279,8 @@ fn main() {
                     }
                 }
             }
-            Command::Diarize => match session.diarize(&audio.samples) {
-                Ok(segs) => {
-                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            Command::Diarize => match timed_last(repeat, || session.diarize(&audio.samples)) {
+                (Ok(segs), elapsed_ms) => {
                     println!("speaker segments: {}", segs.len());
                     for seg in &segs {
                         let spk = seg.speaker.as_deref().unwrap_or("S?");
@@ -273,14 +288,13 @@ fn main() {
                     }
                     eprintln!("  {:.1} ms for {:.2} s", elapsed_ms, duration_s);
                 }
-                Err(e) => {
+                (Err(e), _) => {
                     eprintln!("  {} : {e}", path.display());
                     n_fail += 1;
                 }
             },
-            Command::Langid => match session.langid(&audio.samples, &cli.langid_allow) {
-                Ok(cands) => {
-                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            Command::Langid => match timed_last(repeat, || session.langid(&audio.samples, &cli.langid_allow)) {
+                (Ok(cands), elapsed_ms) => {
                     let n_print = if cli.top > 0 {
                         cli.top.min(cands.len())
                     } else {
@@ -298,16 +312,16 @@ fn main() {
                     }
                     eprintln!("  {:.1} ms for {:.2} s", elapsed_ms, duration_s);
                 }
-                Err(e) => {
+                (Err(e), _) => {
                     eprintln!("  {} : {e}", path.display());
                     n_fail += 1;
                 }
             },
             Command::Turn => {
                 let th = cli.threshold.unwrap_or(-1.0);
-                match session.turn(&audio.samples, th) {
+                let (res, elapsed_ms) = timed_last(repeat, || session.turn(&audio.samples, th));
+                match res {
                     Ok(p) => {
-                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                         let eff_th = if th >= 0.0 { th } else { 0.5 };
                         let ended = if p >= eff_th { 1 } else { 0 };
                         println!("turn: p={:.6} ended={} threshold={:.2}", p, ended, eff_th);

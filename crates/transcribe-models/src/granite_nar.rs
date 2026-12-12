@@ -4,6 +4,7 @@
 //! posterior-weighted pooled BPE-CTC initial hypothesis) + Q-Former
 //! projector + bidirectional Granite-4 LM single-pass editor.
 
+use crate::fast_ops::Mm;
 use std::time::Instant;
 
 use burn::tensor::activation::sigmoid;
@@ -220,7 +221,7 @@ impl<B: Backend> Linear<B> {
     }
 
     fn forward_2d(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let y = x.matmul(self.w_t.clone());
+        let y = x.mm(self.w_t.clone());
         match &self.b {
             Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
             None => y,
@@ -402,9 +403,9 @@ impl<B: Backend> EncBlock<B> {
         let k = kv.clone().slice([0..t_pad, 0..inner_dim]).reshape([n_blocks, ctx, n_heads, head_dim]).swap_dims(1, 2);
         let v = kv.slice([0..t_pad, inner_dim..2 * inner_dim]).reshape([n_blocks, ctx, n_heads, head_dim]).swap_dims(1, 2);
 
-        let kq = q.clone().matmul(k.swap_dims(2, 3));
+        let kq = q.clone().mm(k.swap_dims(2, 3));
         let e_sub = self.attn_rel_pos_emb.clone().select(0, pos_rows.clone());
-        let bd = q.matmul(e_sub.transpose().unsqueeze_dim::<3>(0).unsqueeze_dim::<4>(0));
+        let bd = q.mm(e_sub.transpose().unsqueeze_dim::<3>(0).unsqueeze_dim::<4>(0));
         let pos_len = 2 * ctx - 1;
         let zeros = Tensor::<B, 4>::zeros([n_blocks, n_heads, ctx, 1], device);
         let pos_attn = Tensor::cat(vec![zeros, bd], 3)
@@ -414,7 +415,7 @@ impl<B: Backend> EncBlock<B> {
             .slice([0..n_blocks, 0..n_heads, 0..ctx, 0..ctx]);
         let scores = (kq + pos_attn) * scale + pad_mask.clone();
         let attn = softmax(scores, 3);
-        let mut aout = attn.matmul(v).swap_dims(1, 2).reshape([t_pad, inner_dim]);
+        let mut aout = attn.mm(v).swap_dims(1, 2).reshape([t_pad, inner_dim]);
         if t_pad > t_enc {
             aout = aout.slice([0..t_enc, 0..inner_dim]);
         }
@@ -480,8 +481,8 @@ impl<B: Backend> ProjBlock<B> {
         let q = self.cross_q.forward_3d(qn).reshape([nb, nq, n_heads, hd]).swap_dims(1, 2);
         let k = self.cross_k.forward_3d(kv.clone()).reshape([nb, nk, n_heads, hd]).swap_dims(1, 2);
         let v = self.cross_v.forward_3d(kv.clone()).reshape([nb, nk, n_heads, hd]).swap_dims(1, 2);
-        let scores = q.matmul(k.swap_dims(2, 3)) * scale;
-        let attn = softmax(scores, 3).matmul(v).swap_dims(1, 2).reshape([nb, nq, h]);
+        let scores = q.mm(k.swap_dims(2, 3)) * scale;
+        let attn = softmax(scores, 3).mm(v).swap_dims(1, 2).reshape([nb, nq, h]);
         let query = query + self.cross_o.forward_3d(attn);
 
         let fn_in = self.norm_ffn.forward_3d(query.clone());
@@ -541,8 +542,8 @@ impl<B: Backend> DecBlock<B> {
         let k = repeat_kv(k, n_rep);
         let v = repeat_kv(v, n_rep);
 
-        let scores = q.matmul(k.swap_dims(1, 2)) * hp.dec_attention_multiplier;
-        let attn = softmax(scores, 2).matmul(v).swap_dims(0, 1).reshape([t_len, nh * hd]);
+        let scores = q.mm(k.swap_dims(1, 2)) * hp.dec_attention_multiplier;
+        let attn = softmax(scores, 2).mm(v).swap_dims(0, 1).reshape([t_len, nh * hd]);
         let x = x + self.attn_o.forward_2d(attn) * hp.dec_residual_multiplier;
 
         let fn_in = self.norm_ffn.forward(x.clone());
@@ -954,7 +955,7 @@ impl<B: Backend> Session for GraniteNar<B> {
         }
         let dx = self.dec_final_norm.forward(dx);
         let text_x = dx.slice([n_audio..t_total, 0..hp.dec_hidden]);
-        let logits = text_x.matmul(self.dec_token_embd.clone().transpose());
+        let logits = text_x.mm(self.dec_token_embd.clone().transpose());
         let row_ids_i64: Vec<i64> = logits.argmax(1).reshape([n_text]).to_data().to_vec().unwrap_or_default();
         let row_ids: Vec<i32> = row_ids_i64.into_iter().map(|v| v as i32).collect();
         let final_ids = collapse_drop_eos(&row_ids, hp.dec_eos_id);

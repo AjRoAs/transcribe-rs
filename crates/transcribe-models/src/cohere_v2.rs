@@ -8,6 +8,7 @@
 //! - Energy-based long-form chunker
 //! - TextProcessor (BPE with merges, CTC text normalization, CJK/JA script detection)
 
+use crate::fast_ops::Mm;
 use std::collections::{BinaryHeap, HashMap};
 use std::time::Instant;
 
@@ -1435,7 +1436,7 @@ fn rms_norm_3d<B: Backend>(x: Tensor<B, 3>, w: &Tensor<B, 1>, eps: f32) -> Tenso
 }
 
 fn linear_opt<B: Backend>(x: Tensor<B, 2>, w_t: &Tensor<B, 2>, b: Option<&Tensor<B, 1>>) -> Tensor<B, 2> {
-    let y = x.matmul(w_t.clone());
+    let y = x.mm(w_t.clone());
     match b {
         Some(bias) => y + bias.clone().unsqueeze::<2>(),
         None => y,
@@ -1594,16 +1595,16 @@ fn run_encoder<B: Backend>(
         // 2. Attention (QK-RMSNorm + NEOX RoPE)
         {
             let h = rms_norm_2d(x.clone(), &b.norm_attn_w, hp.enc_rms_eps);
-            let q = h.clone().matmul(b.attn_q_w_t.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
-            let k = h.clone().matmul(b.attn_k_w_t.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
-            let v = h.matmul(b.attn_v_w_t.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
+            let q = h.clone().mm(b.attn_q_w_t.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
+            let k = h.clone().mm(b.attn_k_w_t.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
+            let v = h.mm(b.attn_v_w_t.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
             let q = apply_rope(rms_norm_3d(q, &b.attn_q_norm, hp.enc_rms_eps), &cos, &sin);
             let k = apply_rope(rms_norm_3d(k, &b.attn_k_norm, hp.enc_rms_eps), &cos, &sin);
-            let mut scores = q.matmul(k.swap_dims(1, 2)).mul_scalar(scale);
+            let mut scores = q.mm(k.swap_dims(1, 2)).mul_scalar(scale);
             if let Some(ref mask) = attn_mask {
                 scores = scores + mask.clone();
             }
-            let out = softmax(scores, 2).matmul(v).swap_dims(0, 1).reshape([t_full, d]);
+            let out = softmax(scores, 2).mm(v).swap_dims(0, 1).reshape([t_full, d]);
             x = x + linear_opt(out, &b.attn_out_w_t, b.attn_out_b.as_ref());
         }
         // 3. Conv module
@@ -1641,7 +1642,7 @@ fn run_encoder<B: Backend>(
     }
 
     let fin = rms_norm_2d(x, &w.enc_final_norm, hp.enc_rms_eps);
-    let enc_dec_full = fin.matmul(w.enc_dec_proj_t.clone());
+    let enc_dec_full = fin.mm(w.enc_dec_proj_t.clone());
     let enc_dec_valid = enc_dec_full.slice([0..t_valid, 0..hp.dec_d_model]);
 
     let (ctc_logits, wbh_logits) = if want_heads {
@@ -1728,9 +1729,9 @@ fn precompute_cross_kv<B: Backend>(enc_out: &Tensor<B, 2>, w: &WeightsV2<B>, hp:
     w.dec_blocks
         .iter()
         .map(|b| {
-            let k = enc_out.clone().matmul(b.cross_k_w_t.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
+            let k = enc_out.clone().mm(b.cross_k_w_t.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
             let k = rms_norm_3d(k, &b.cross_k_norm, hp.dec_rms_eps).swap_dims(1, 2);
-            let v = enc_out.clone().matmul(b.cross_v_w_t.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
+            let v = enc_out.clone().mm(b.cross_v_w_t.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
             CrossKvV2 { k_t: k, v }
         })
         .collect()
@@ -1794,11 +1795,11 @@ fn decoder_step<B: Backend>(
             };
             let k_rep = repeat_kv(k_all.clone(), n_rep);
             let v_rep = repeat_kv(v_all.clone(), n_rep);
-            let mut scores = q.matmul(k_rep.swap_dims(1, 2)).mul_scalar(scale);
+            let mut scores = q.mm(k_rep.swap_dims(1, 2)).mul_scalar(scale);
             if let Some(ref mask) = causal_mask {
                 scores = scores + mask.clone();
             }
-            let out = softmax(scores, 2).matmul(v_rep).swap_dims(0, 1).reshape([n_tok, nh * hd]);
+            let out = softmax(scores, 2).mm(v_rep).swap_dims(0, 1).reshape([n_tok, nh * hd]);
             self_kv[il].k = Some(k_all);
             self_kv[il].v = Some(v_all);
             x = x + b.self_o.forward(out);
@@ -1808,8 +1809,8 @@ fn decoder_step<B: Backend>(
             let h = rms_norm_2d(x.clone(), &b.norm_cross_w, hp.dec_rms_eps);
             let q = b.cross_q.forward(h).reshape([n_tok, nh, hd]).swap_dims(0, 1);
             let q = rms_norm_3d(q, &b.cross_q_norm, hp.dec_rms_eps);
-            let scores = q.matmul(cross_kv[il].k_t.clone()).mul_scalar(scale);
-            let out = softmax(scores, 2).matmul(cross_kv[il].v.clone()).swap_dims(0, 1).reshape([n_tok, nh * hd]);
+            let scores = q.mm(cross_kv[il].k_t.clone()).mul_scalar(scale);
+            let out = softmax(scores, 2).mm(cross_kv[il].v.clone()).swap_dims(0, 1).reshape([n_tok, nh * hd]);
             x = x + b.cross_o.forward(out);
         }
         // 3. SwiGLU FFN

@@ -3238,8 +3238,10 @@ name = "transcribe-models"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "gemm 0.18.2",
  "half",
  "libm",
+ "ndarray",
  "rayon",
  "transcribe-core",
 ]

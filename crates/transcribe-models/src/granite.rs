@@ -6,6 +6,7 @@
 //! optional `cat_hidden_layers` concat) + BLIP-2 Q-Former projector +
 //! Granite-4 causal LM with KV cache.
 
+use crate::fast_ops::Mm;
 use std::time::Instant;
 
 use burn::tensor::activation::sigmoid;
@@ -198,7 +199,7 @@ impl<B: Backend> Linear<B> {
     }
 
     fn forward_2d(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let y = x.matmul(self.w_t.clone());
+        let y = x.mm(self.w_t.clone());
         match &self.b {
             Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
             None => y,
@@ -369,9 +370,9 @@ impl<B: Backend> EncBlock<B> {
         let k = kv.clone().slice([0..t_pad, 0..inner_dim]).reshape([n_blocks, ctx, n_heads, head_dim]).swap_dims(1, 2);
         let v = kv.slice([0..t_pad, inner_dim..2 * inner_dim]).reshape([n_blocks, ctx, n_heads, head_dim]).swap_dims(1, 2);
 
-        let kq = q.clone().matmul(k.swap_dims(2, 3));
+        let kq = q.clone().mm(k.swap_dims(2, 3));
         let e_sub = self.attn_rel_pos_emb.clone().select(0, pos_rows.clone());
-        let bd = q.matmul(e_sub.transpose().unsqueeze_dim::<3>(0).unsqueeze_dim::<4>(0));
+        let bd = q.mm(e_sub.transpose().unsqueeze_dim::<3>(0).unsqueeze_dim::<4>(0));
         let pos_len = 2 * ctx - 1;
         let zeros = Tensor::<B, 4>::zeros([n_blocks, n_heads, ctx, 1], device);
         let pos_attn = Tensor::cat(vec![zeros, bd], 3)
@@ -381,7 +382,7 @@ impl<B: Backend> EncBlock<B> {
             .slice([0..n_blocks, 0..n_heads, 0..ctx, 0..ctx]);
         let scores = (kq + pos_attn) * scale + pad_mask.clone();
         let attn = softmax(scores, 3);
-        let mut aout = attn.matmul(v).swap_dims(1, 2).reshape([t_pad, inner_dim]);
+        let mut aout = attn.mm(v).swap_dims(1, 2).reshape([t_pad, inner_dim]);
         if t_pad > t_enc {
             aout = aout.slice([0..t_enc, 0..inner_dim]);
         }
@@ -454,8 +455,8 @@ impl<B: Backend> ProjBlock<B> {
         let q = q_in.reshape([nb, nq, n_heads, hd]).swap_dims(1, 2);
         let k = k_in.reshape([nb, nk, n_heads, hd]).swap_dims(1, 2);
         let v = v_in.reshape([nb, nk, n_heads, hd]).swap_dims(1, 2);
-        let scores = q.matmul(k.swap_dims(2, 3)) * scale;
-        softmax(scores, 3).matmul(v).swap_dims(1, 2).reshape([nb, nq, h])
+        let scores = q.mm(k.swap_dims(2, 3)) * scale;
+        softmax(scores, 3).mm(v).swap_dims(1, 2).reshape([nb, nq, h])
     }
 
     fn forward(&self, query: Tensor<B, 3>, enc_window: &Tensor<B, 3>, n_heads: usize) -> Tensor<B, 3> {
@@ -549,7 +550,7 @@ impl<B: Backend> DecBlock<B> {
         let k_full = repeat_kv(k_all, n_rep);
         let v_full = repeat_kv(v_all, n_rep);
 
-        let mut scores = q.matmul(k_full.swap_dims(1, 2)) * hp.dec_attention_multiplier;
+        let mut scores = q.mm(k_full.swap_dims(1, 2)) * hp.dec_attention_multiplier;
         if t_q > 1 {
             let mut mask_v = vec![0.0f32; t_q * t_k];
             for qi in 0..t_q {
@@ -561,7 +562,7 @@ impl<B: Backend> DecBlock<B> {
             let mask = Tensor::<B, 3>::from_data(TensorData::new(mask_v, [1, t_q, t_k]), device);
             scores = scores + mask;
         }
-        let attn = softmax(scores, 2).matmul(v_full).swap_dims(0, 1).reshape([t_q, nh * hd]);
+        let attn = softmax(scores, 2).mm(v_full).swap_dims(0, 1).reshape([t_q, nh * hd]);
         let x = x + self.attn_o.forward_2d(attn) * hp.dec_residual_multiplier;
 
         let fn_in = self.norm_ffn.forward(x.clone());
@@ -905,8 +906,8 @@ impl<B: Backend> Granite<B> {
 
     fn lm_head(&self, h: Tensor<B, 2>) -> Tensor<B, 2> {
         let logits = match &self.dec_output_w_t {
-            Some(w_t) => h.matmul(w_t.clone()),
-            None => h.matmul(self.dec_token_embd.clone().transpose()),
+            Some(w_t) => h.mm(w_t.clone()),
+            None => h.mm(self.dec_token_embd.clone().transpose()),
         };
         if self.hparams.dec_logits_scaling > 0.0 && self.hparams.dec_logits_scaling != 1.0 {
             logits / self.hparams.dec_logits_scaling

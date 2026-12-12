@@ -13,7 +13,8 @@ use burn::tensor::{Tensor, TensorData};
 use rayon::prelude::*;
 
 use crate::fast_linear::{
-    gemm_block_rows, gemm_block_serial, has_avx2_fma, is_cpu_backend, with_host_slice, WRef,
+    gemm_block_rows, gemm_block_serial, has_avx2_fma, is_cpu_backend, with_host_array,
+    with_host_slice, WRef,
 };
 
 /// Below this many elements the host round-trip costs more than it saves.
@@ -87,6 +88,103 @@ pub(crate) fn silu<const D: usize, B: Backend>(x: Tensor<B, D>) -> Tensor<B, D> 
         return burn::tensor::activation::silu(x);
     }
     map_par(x, |a| a / (1.0 + (-a).exp()))
+}
+
+/// One matrix of a batched operand: base pointer plus row/column strides
+/// (in elements), exactly as ndarray stores it.
+#[derive(Clone, Copy)]
+struct MatRef {
+    ptr: *const f32,
+    rs: isize,
+    cs: isize,
+}
+// SAFETY: read-only views into arrays that outlive the parallel section.
+unsafe impl Send for MatRef {}
+unsafe impl Sync for MatRef {}
+
+fn collect_mats(v: ndarray::ArrayViewD<'_, f32>, out: &mut Vec<MatRef>) {
+    if v.ndim() == 2 {
+        let st = v.strides();
+        out.push(MatRef { ptr: v.as_ptr(), rs: st[0], cs: st[1] });
+    } else {
+        for sub in v.outer_iter() {
+            collect_mats(sub, out);
+        }
+    }
+}
+
+/// Batched matrix product, `[.., m, k] x [.., k, n] -> [.., m, n]`.
+///
+/// On the CPU backend this runs the `gemm` crate's packed, multi-threaded
+/// kernels straight on the ndarray storage: lazily permuted operands are
+/// consumed through their strides instead of being re-packed, and all cores
+/// are used (burn-ndarray's `matrixmultiply` path measured 1.3-5x slower on
+/// encoder-sized products). Other backends, and broadcast batch dims, go to
+/// burn.
+pub(crate) fn matmul<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tensor<B, D>) -> Tensor<B, D> {
+    let (ad, bd) = (a.dims(), b.dims());
+    if D < 2 || !is_cpu_backend::<B>() || ad[..D - 2] != bd[..D - 2] || ad[D - 1] != bd[D - 2] {
+        return a.matmul(b);
+    }
+    let (m, k, n) = (ad[D - 2], ad[D - 1], bd[D - 1]);
+    let batches: usize = ad[..D - 2].iter().product();
+    if batches * m * k * n == 0 {
+        return a.matmul(b);
+    }
+    let device = a.device();
+    let mut out = vec![0.0f32; batches * m * n];
+    with_host_array(&a, |av| {
+        with_host_array(&b, |bv| {
+            let (mut am, mut bm) = (Vec::with_capacity(batches), Vec::with_capacity(batches));
+            collect_mats(av, &mut am);
+            collect_mats(bv, &mut bm);
+            let one = |dst: &mut [f32], x: MatRef, y: MatRef, par: gemm::Parallelism| {
+                // SAFETY: `dst` holds m*n elements; `x`/`y` describe live m*k and
+                // k*n matrices with the strides ndarray reported for them.
+                unsafe {
+                    gemm::gemm(
+                        m, n, k,
+                        dst.as_mut_ptr(), 1, n as isize, false,
+                        x.ptr, x.cs, x.rs,
+                        y.ptr, y.cs, y.rs,
+                        0.0f32, 1.0f32,
+                        false, false, false,
+                        par,
+                    );
+                }
+            };
+            let work = m * k * n;
+            if batches >= 4 && batches * work >= (1 << 16) {
+                out.par_chunks_mut(m * n)
+                    .enumerate()
+                    .for_each(|(i, dst)| one(dst, am[i], bm[i], gemm::Parallelism::None));
+            } else {
+                let par = if work >= (1 << 16) {
+                    gemm::Parallelism::Rayon(0)
+                } else {
+                    gemm::Parallelism::None
+                };
+                for (i, dst) in out.chunks_mut(m * n).enumerate() {
+                    one(dst, am[i], bm[i], par);
+                }
+            }
+        })
+    });
+    let mut dims = ad;
+    dims[D - 1] = n;
+    Tensor::from_data(TensorData::new(out, dims), &device)
+}
+
+/// `a.mm(b)`: [`matmul`] as a method, so model code keeps its chaining style.
+pub(crate) trait Mm {
+    fn mm(self, rhs: Self) -> Self;
+}
+
+impl<const D: usize, B: Backend> Mm for Tensor<B, D> {
+    #[inline]
+    fn mm(self, rhs: Self) -> Self {
+        matmul(self, rhs)
+    }
 }
 
 /// Multiply-adds above which a dense convolution leaves the GPU. cubecl runs
@@ -260,6 +358,28 @@ mod tests {
         assert!(max_diff(softmax(x.clone(), 2), burn::tensor::activation::softmax(x.clone(), 2)) < 1e-6);
         assert!(max_diff(gelu(x.clone()), burn::tensor::activation::gelu(x.clone())) < 1e-6);
         assert!(max_diff(silu(x.clone()), burn::tensor::activation::silu(x)) < 1e-6);
+    }
+
+    #[test]
+    fn matmul_matches_burn() {
+        // 2-D, with a lazily transposed right operand.
+        let a = t([37, 64], 11);
+        let b = t([50, 64], 12);
+        let want = a.clone().matmul(b.clone().transpose());
+        let d = max_diff(matmul(a, b.transpose()), want);
+        assert!(d < 1e-3, "2d max diff {d}");
+        // Batched (parallel-over-batch path), permuted left and right operands.
+        let q = t([40, 6, 16], 13).swap_dims(0, 1);
+        let k = t([6, 33, 16], 14);
+        let want = q.clone().matmul(k.clone().swap_dims(1, 2));
+        let d = max_diff(matmul(q, k.swap_dims(1, 2)), want);
+        assert!(d < 1e-3, "3d max diff {d}");
+        // 4-D, sequential-over-batch path.
+        let x = t([1, 2, 70, 48], 15);
+        let y = t([1, 2, 48, 90], 16);
+        let want = x.clone().matmul(y.clone());
+        let d = max_diff(matmul(x, y), want);
+        assert!(d < 1e-3, "4d max diff {d}");
     }
 
     #[test]

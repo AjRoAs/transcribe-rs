@@ -45,6 +45,23 @@ pub(crate) fn with_host_slice<const D: usize, B: Backend, R>(
     }
 }
 
+/// Borrow the ndarray storage of a CPU-backend tensor as-is (any strides).
+///
+/// Panics if `B` is not the CPU backend: guard with [`is_cpu_backend`].
+pub(crate) fn with_host_array<const D: usize, B: Backend, R>(
+    x: &Tensor<B, D>,
+    f: impl FnOnce(ndarray::ArrayViewD<'_, f32>) -> R,
+) -> R {
+    let any: &dyn Any = x;
+    let t = any
+        .downcast_ref::<Tensor<Cpu, D>>()
+        .expect("with_host_array: CPU backend tensor");
+    match t.clone().into_primitive() {
+        TensorPrimitive::Float(NdArrayTensorFloat::F32(nd)) => f(nd.array.view()),
+        _ => panic!("with_host_array: expected an f32 tensor"),
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot_f32_f16_avx2(x: &[f32], w: &[f16]) -> f32 {

@@ -4,6 +4,7 @@
 //! (`src/conformer/conformer.cpp`). Also exposes `pub(crate)` FastConformer encoder
 //! types reused by `canary_qwen`.
 
+use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
@@ -124,7 +125,7 @@ fn linear_2d<B: Backend>(
     w_t: &Tensor<B, 2>,
     bias: Option<&Tensor<B, 1>>,
 ) -> Tensor<B, 2> {
-    let y = x.matmul(w_t.clone());
+    let y = x.mm(w_t.clone());
     match bias {
         Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
         None => y,
@@ -501,12 +502,12 @@ impl<B: Backend> ConformerBlock<B> {
         let q_u = (q.clone() + self.attn_pos_u.clone().unsqueeze_dim::<3>(0)).swap_dims(0, 1);
         let q_v = (q + self.attn_pos_v.clone().unsqueeze_dim::<3>(0)).swap_dims(0, 1);
 
-        let ac = q_u.matmul(k.swap_dims(1, 2)); // [H, T, T]
-        let bd = rel_shift(q_v.matmul(p.swap_dims(1, 2)), device); // [H, T, T]
+        let ac = q_u.mm(k.swap_dims(1, 2)); // [H, T, T]
+        let bd = rel_shift(q_v.mm(p.swap_dims(1, 2)), device); // [H, T, T]
         let scale = 1.0f32 / (hd as f32).sqrt();
         let scores = (ac + bd) * scale;
         let attn = softmax(scores, 2);
-        let o = attn.matmul(v).swap_dims(0, 1).reshape([t, d]);
+        let o = attn.mm(v).swap_dims(0, 1).reshape([t, d]);
         let o = linear_2d(o, &self.attn_out_w_t, Some(&self.attn_out_b));
         let x = x + o;
 
@@ -1138,12 +1139,12 @@ impl<B: Backend> Canary<B> {
             };
             self_kv[il] = Some((k_all.clone(), v_all.clone()));
 
-            let mut scores = q.matmul(k_all.swap_dims(1, 2)) * scale;
+            let mut scores = q.mm(k_all.swap_dims(1, 2)) * scale;
             if let Some(m) = &mask {
                 scores = scores + m.clone();
             }
             let attn = softmax(scores, 2);
-            let o = attn.matmul(v_all).swap_dims(0, 1).reshape([n_tokens, d]);
+            let o = attn.mm(v_all).swap_dims(0, 1).reshape([n_tokens, d]);
             let self_out = blk.self_o.forward(o);
             x = x + self_out;
 
@@ -1153,9 +1154,9 @@ impl<B: Backend> Canary<B> {
                 .reshape([n_tokens, h, hd])
                 .swap_dims(0, 1);
             let (ref kc_t, ref vc) = cross_kv[il];
-            let scores = q.matmul(kc_t.clone()) * scale;
+            let scores = q.mm(kc_t.clone()) * scale;
             let attn = softmax(scores, 2);
-            let o = attn.matmul(vc.clone()).swap_dims(0, 1).reshape([n_tokens, d]);
+            let o = attn.mm(vc.clone()).swap_dims(0, 1).reshape([n_tokens, d]);
             let cross_out = blk.cross_o.forward(o);
             x = x + cross_out;
 

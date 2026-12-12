@@ -5,6 +5,7 @@
 //! adaptor (linear1 -> ReLU -> linear2 -> MHA + bottleneck FFN blocks)
 //! -> Qwen3-0.6B causal LM decoder.
 
+use crate::fast_ops::Mm;
 use burn::tensor::activation::relu;
 use crate::fast_ops::softmax;
 use burn::tensor::backend::Backend;
@@ -363,35 +364,35 @@ impl<B: Backend> FunasrNano<B> {
         let scale = 1.0f32 / (hd as f32).sqrt();
 
         let mut x = relu(
-            enc_out.matmul(self.adaptor.linear1_w_t.clone())
+            enc_out.mm(self.adaptor.linear1_w_t.clone())
                 + self.adaptor.linear1_b.clone().unsqueeze::<2>(),
         );
-        x = x.matmul(self.adaptor.linear2_w_t.clone())
+        x = x.mm(self.adaptor.linear2_w_t.clone())
             + self.adaptor.linear2_b.clone().unsqueeze::<2>();
 
         for blk in &self.adaptor.blocks {
             let y = layer_norm_eps(x.clone(), &blk.norm_attn_w, &blk.norm_attn_b, eps);
-            let q = (y.clone().matmul(blk.attn_q_w_t.clone()) + blk.attn_q_b.clone().unsqueeze::<2>())
+            let q = (y.clone().mm(blk.attn_q_w_t.clone()) + blk.attn_q_b.clone().unsqueeze::<2>())
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
-            let k = (y.clone().matmul(blk.attn_k_w_t.clone()) + blk.attn_k_b.clone().unsqueeze::<2>())
+            let k = (y.clone().mm(blk.attn_k_w_t.clone()) + blk.attn_k_b.clone().unsqueeze::<2>())
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
-            let v = (y.matmul(blk.attn_v_w_t.clone()) + blk.attn_v_b.clone().unsqueeze::<2>())
+            let v = (y.mm(blk.attn_v_w_t.clone()) + blk.attn_v_b.clone().unsqueeze::<2>())
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
-            let attn = softmax(q.matmul(k.swap_dims(1, 2)) * scale, 2);
+            let attn = softmax(q.mm(k.swap_dims(1, 2)) * scale, 2);
             let o = attn
-                .matmul(v)
+                .mm(v)
                 .swap_dims(0, 1)
                 .reshape([t, llm])
-                .matmul(blk.attn_out_w_t.clone())
+                .mm(blk.attn_out_w_t.clone())
                 + blk.attn_out_b.clone().unsqueeze::<2>();
             x = x + o;
 
             let z = layer_norm_eps(x.clone(), &blk.norm_ffn_w, &blk.norm_ffn_b, eps);
-            let ffn = relu(z.matmul(blk.ffn_fc1_w_t.clone()) + blk.ffn_fc1_b.clone().unsqueeze::<2>())
-                .matmul(blk.ffn_fc2_w_t.clone())
+            let ffn = relu(z.mm(blk.ffn_fc1_w_t.clone()) + blk.ffn_fc1_b.clone().unsqueeze::<2>())
+                .mm(blk.ffn_fc2_w_t.clone())
                 + blk.ffn_fc2_b.clone().unsqueeze::<2>();
             x = x + ffn;
         }
