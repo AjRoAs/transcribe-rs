@@ -8,6 +8,7 @@
 use crate::fast_ops::Mm;
 use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
+use transcribe_core::backend::Cpu;
 use crate::conv2d;
 use burn::tensor::ops::ConvOptions;
 use burn::tensor::{Tensor, TensorData};
@@ -492,7 +493,9 @@ pub struct Qwen3Asr<B: Backend> {
     enc_subsample: EncSubsample<B>,
     enc_blocks: Vec<EncBlock<B>>,
     enc_head: EncHead<B>,
-    decoder: Qwen3Decoder<B>,
+    /// The LLM decoder always runs on the host (see [`crate::to_backend`]).
+    decoder: Qwen3Decoder<Cpu>,
+    dec_device: <Cpu as Backend>::Device,
 }
 
 impl<B: Backend> Qwen3Asr<B> {
@@ -628,7 +631,8 @@ impl<B: Backend> Qwen3Asr<B> {
             proj2_b: load_1d(gguf, "enc.proj2.bias", hp.enc_output_dim, device)?,
         };
 
-        let decoder = Qwen3Decoder::load(gguf, dec_cfg, "dec.blocks", device)?;
+        let dec_device = <Cpu as Backend>::Device::default();
+        let decoder = Qwen3Decoder::load(gguf, dec_cfg, "dec.blocks", &dec_device)?;
 
         Ok(Qwen3Asr {
             device: device.clone(),
@@ -640,6 +644,7 @@ impl<B: Backend> Qwen3Asr<B> {
             enc_blocks,
             enc_head,
             decoder,
+            dec_device,
         })
     }
 
@@ -824,13 +829,14 @@ impl<B: Backend> Session for Qwen3Asr<B> {
                 suffix_ids.push(ct.newline);
                 suffix_ids.extend_from_slice(&lang_prefix_ids);
 
-                let prefix_emb = self.decoder.embed_ids(&prefix_ids, &self.device);
-                let suffix_emb = self.decoder.embed_ids(&suffix_ids, &self.device);
+                let enc_out = crate::to_backend::<2, B, Cpu>(enc_out, &self.dec_device);
+                let prefix_emb = self.decoder.embed_ids(&prefix_ids, &self.dec_device);
+                let suffix_emb = self.decoder.embed_ids(&suffix_ids, &self.dec_device);
                 let prompt_emb = Tensor::cat(vec![prefix_emb, enc_out, suffix_emb], 0);
                 let t_prompt = prefix_ids.len() + t_enc + suffix_ids.len();
 
                 let mut kv = KvCache::new(self.decoder.cfg.n_layers);
-                let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &self.device)?;
+                let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &self.dec_device)?;
                 let mut next_tok = argmax_f32(&logits);
 
                 let max_new = params.max_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS);
@@ -839,9 +845,9 @@ impl<B: Backend> Session for Qwen3Asr<B> {
                 let mut cur_past = t_prompt;
                 while next_tok != eos_id && next_tok != ct.im_end && generated.len() < max_new {
                     generated.push(next_tok);
-                    let step_emb = self.decoder.embed_ids(&[next_tok], &self.device);
+                    let step_emb = self.decoder.embed_ids(&[next_tok], &self.dec_device);
                     let step_logits =
-                        self.decoder.forward_last_logits(step_emb, cur_past, &mut kv, &self.device)?;
+                        self.decoder.forward_last_logits(step_emb, cur_past, &mut kv, &self.dec_device)?;
                     next_tok = argmax_f32(&step_logits);
                     cur_past += 1;
                 }

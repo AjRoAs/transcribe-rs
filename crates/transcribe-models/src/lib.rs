@@ -150,6 +150,19 @@ pub(crate) fn contiguous<const D: usize, B: Backend>(t: Tensor<B, D>) -> Tensor<
     }
 }
 
+/// Move a tensor to another backend through host memory.
+///
+/// Used to hand encoder output to a host-side autoregressive decoder: a
+/// decoder step is a few small GEMVs, which the CPU finishes faster than a
+/// GPU backend can even dispatch the ~80 kernels it takes (measured 2.8 vs
+/// ~6 ms per token for whisper-tiny).
+pub(crate) fn to_backend<const D: usize, B1: Backend, B2: Backend>(
+    t: Tensor<B1, D>,
+    device: &B2::Device,
+) -> Tensor<B2, D> {
+    Tensor::from_data(t.into_data(), device)
+}
+
 /// Materialize a contiguous `[cols, rows]` transpose from a `[rows, cols]` tensor.
 #[inline]
 pub(crate) fn transpose_contiguous<B: Backend>(t: Tensor<B, 2>) -> Tensor<B, 2> {

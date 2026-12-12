@@ -5,6 +5,7 @@
 //! temperature fallback, no-speech skip, initial prompt, and `chunked-unbounded`
 //! long-form seek loop.
 
+use transcribe_core::backend::Cpu;
 use crate::fast_ops::Mm;
 use std::time::Instant;
 
@@ -305,7 +306,9 @@ struct DecBlock<B: Backend> {
     ffn_fc2: Linear<B>,
 }
 
-struct WhisperWeights<B: Backend> {
+/// Encoder weights live on `B`; decoder weights on `D` (the host backend in
+/// practice, see [`crate::to_backend`]).
+struct WhisperWeights<B: Backend, D: Backend> {
     // Encoder stem
     conv0_w: Tensor<B, 3>, // [d_model, n_mels, 3]
     conv0_b: Tensor<B, 1>, // [d_model]
@@ -316,11 +319,11 @@ struct WhisperWeights<B: Backend> {
     enc_blocks: Vec<EncBlock<B>>,
     enc_final_norm: LayerNormW<B>,
     // Decoder top + blocks
-    dec_token_embd: Tensor<B, 2>,   // [vocab_size, d_model]
-    dec_token_embd_t: crate::fast_linear::FastLinear<B>, // [d_model, vocab_size] (tied lm_head)
-    dec_pos_emb: Tensor<B, 2>,      // [max_target_positions, d_model]
-    dec_blocks: Vec<DecBlock<B>>,
-    dec_final_norm: LayerNormW<B>,
+    dec_token_embd: Tensor<D, 2>,   // [vocab_size, d_model]
+    dec_token_embd_t: crate::fast_linear::FastLinear<D>, // [d_model, vocab_size] (tied lm_head)
+    dec_pos_emb: Tensor<D, 2>,      // [max_target_positions, d_model]
+    dec_blocks: Vec<DecBlock<D>>,
+    dec_final_norm: LayerNormW<D>,
 }
 
 fn load_1d<B: Backend>(
@@ -405,8 +408,13 @@ fn load_ln<B: Backend>(
     })
 }
 
-impl<B: Backend> WhisperWeights<B> {
-    fn load(gguf: &GgufFile, hp: &WhisperHParams, device: &B::Device) -> Result<Self, SessionError> {
+impl<B: Backend, D: Backend> WhisperWeights<B, D> {
+    fn load(
+        gguf: &GgufFile,
+        hp: &WhisperHParams,
+        device: &B::Device,
+        dec_device: &D::Device,
+    ) -> Result<Self, SessionError> {
         let d = hp.enc_d_model;
         let n_mel = hp.enc_num_mel_bins;
         let enc_ff = hp.enc_ffn_dim;
@@ -498,114 +506,114 @@ impl<B: Backend> WhisperWeights<B> {
                 emb_raw.len()
             )));
         }
-        let dec_token_embd_t = crate::fast_linear::FastLinear::from_row_major(&emb_raw, None, d, vocab, device);
-        let dec_token_embd = Tensor::from_data(TensorData::new(emb_raw, [vocab, d]), device);
-        let dec_pos_emb = load_2d::<B>(gguf, "dec.pos_emb.weight", tgt_pos, d, device)?;
-        let dec_final_norm = load_ln::<B>(gguf, "dec.final_norm.weight", "dec.final_norm.bias", d, device)?;
+        let dec_token_embd_t = crate::fast_linear::FastLinear::from_row_major(&emb_raw, None, d, vocab, dec_device);
+        let dec_token_embd = Tensor::from_data(TensorData::new(emb_raw, [vocab, d]), dec_device);
+        let dec_pos_emb = load_2d::<D>(gguf, "dec.pos_emb.weight", tgt_pos, d, dec_device)?;
+        let dec_final_norm = load_ln::<D>(gguf, "dec.final_norm.weight", "dec.final_norm.bias", d, dec_device)?;
 
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
         for i in 0..hp.dec_n_layers {
             dec_blocks.push(DecBlock {
-                norm_self: load_ln::<B>(
+                norm_self: load_ln::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.norm_self.weight"),
                     &format!("dec.blocks.{i}.norm_self.bias"),
                     d,
-                    device,
+                    dec_device,
                 )?,
-                self_q: load_linear::<B>(
+                self_q: load_linear::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.self_attn.q.weight"),
                     Some(&format!("dec.blocks.{i}.self_attn.q.bias")),
                     d,
                     d,
-                    device,
+                    dec_device,
                 )?,
-                self_k: load_linear::<B>(
+                self_k: load_linear::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.self_attn.k.weight"),
                     None,
                     d,
                     d,
-                    device,
+                    dec_device,
                 )?,
-                self_v: load_linear::<B>(
+                self_v: load_linear::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.self_attn.v.weight"),
                     Some(&format!("dec.blocks.{i}.self_attn.v.bias")),
                     d,
                     d,
-                    device,
+                    dec_device,
                 )?,
-                self_out: load_linear::<B>(
+                self_out: load_linear::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.self_attn.out.weight"),
                     Some(&format!("dec.blocks.{i}.self_attn.out.bias")),
                     d,
                     d,
-                    device,
+                    dec_device,
                 )?,
-                norm_cross: load_ln::<B>(
+                norm_cross: load_ln::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.norm_cross.weight"),
                     &format!("dec.blocks.{i}.norm_cross.bias"),
                     d,
-                    device,
+                    dec_device,
                 )?,
-                cross_q: load_linear::<B>(
+                cross_q: load_linear::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.cross_attn.q.weight"),
                     Some(&format!("dec.blocks.{i}.cross_attn.q.bias")),
                     d,
                     d,
-                    device,
+                    dec_device,
                 )?,
-                cross_k: load_linear::<B>(
+                cross_k: load_linear::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.cross_attn.k.weight"),
                     None,
                     d,
                     d,
-                    device,
+                    dec_device,
                 )?,
-                cross_v: load_linear::<B>(
+                cross_v: load_linear::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.cross_attn.v.weight"),
                     Some(&format!("dec.blocks.{i}.cross_attn.v.bias")),
                     d,
                     d,
-                    device,
+                    dec_device,
                 )?,
-                cross_out: load_linear::<B>(
+                cross_out: load_linear::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.cross_attn.out.weight"),
                     Some(&format!("dec.blocks.{i}.cross_attn.out.bias")),
                     d,
                     d,
-                    device,
+                    dec_device,
                 )?,
-                norm_ffn: load_ln::<B>(
+                norm_ffn: load_ln::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.norm_ffn.weight"),
                     &format!("dec.blocks.{i}.norm_ffn.bias"),
                     d,
-                    device,
+                    dec_device,
                 )?,
-                ffn_fc1: load_linear::<B>(
+                ffn_fc1: load_linear::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.ffn.fc1.weight"),
                     Some(&format!("dec.blocks.{i}.ffn.fc1.bias")),
                     d,
                     dec_ff,
-                    device,
+                    dec_device,
                 )?,
-                ffn_fc2: load_linear::<B>(
+                ffn_fc2: load_linear::<D>(
                     gguf,
                     &format!("dec.blocks.{i}.ffn.fc2.weight"),
                     Some(&format!("dec.blocks.{i}.ffn.fc2.bias")),
                     dec_ff,
                     d,
-                    device,
+                    dec_device,
                 )?,
             });
         }
@@ -652,8 +660,8 @@ fn split_heads<B: Backend>(x: Tensor<B, 2>, n_heads: usize, head_dim: usize) -> 
     x.reshape([t, n_heads, head_dim]).swap_dims(0, 1)
 }
 
-fn encode_mel<B: Backend>(
-    w: &WhisperWeights<B>,
+fn encode_mel<B: Backend, D: Backend>(
+    w: &WhisperWeights<B, D>,
     hp: &WhisperHParams,
     mel: Tensor<B, 3>, // [1, n_mels, T]
 ) -> Tensor<B, 2> {
@@ -717,11 +725,11 @@ impl<B: Backend> SelfKv<B> {
     }
 }
 
-fn compute_cross_kv<B: Backend>(
-    w: &WhisperWeights<B>,
+fn compute_cross_kv<B: Backend, D: Backend>(
+    w: &WhisperWeights<B, D>,
     hp: &WhisperHParams,
-    enc_out: &Tensor<B, 2>,
-) -> CrossKv<B> {
+    enc_out: &Tensor<D, 2>,
+) -> CrossKv<D> {
     let n_heads = hp.dec_n_heads;
     let head_dim = hp.dec_d_model / n_heads;
     let layers = w
@@ -748,14 +756,14 @@ fn causal_mask<B: Backend>(t_q: usize, device: &B::Device) -> Tensor<B, 3> {
 
 /// Run decoder for `token_ids` starting at position `self_kv.n_past`.
 /// Returns raw logits `[token_ids.len(), vocab_size]`.
-fn decode_step<B: Backend>(
-    w: &WhisperWeights<B>,
+fn decode_step<B: Backend, D: Backend>(
+    w: &WhisperWeights<B, D>,
     hp: &WhisperHParams,
-    cross_kv: &CrossKv<B>,
-    self_kv: &mut SelfKv<B>,
+    cross_kv: &CrossKv<D>,
+    self_kv: &mut SelfKv<D>,
     token_ids: &[i32],
-    device: &B::Device,
-) -> Tensor<B, 2> {
+    device: &D::Device,
+) -> Tensor<D, 2> {
     let n_tokens = token_ids.len();
     let n_past = self_kv.n_past;
     let d_model = hp.dec_d_model;
@@ -763,7 +771,7 @@ fn decode_step<B: Backend>(
     let head_dim = d_model / n_heads;
 
     let idx_data: Vec<i32> = token_ids.to_vec();
-    let idx = Tensor::<B, 1, Int>::from_data(TensorData::new(idx_data, [n_tokens]), device);
+    let idx = Tensor::<D, 1, Int>::from_data(TensorData::new(idx_data, [n_tokens]), device);
     let tok_emb = w.dec_token_embd.clone().select(0, idx);
     let pos_emb = w
         .dec_pos_emb
@@ -772,7 +780,7 @@ fn decode_step<B: Backend>(
     let mut x = tok_emb + pos_emb;
 
     let mask = if n_tokens > 1 {
-        Some(causal_mask::<B>(n_tokens, device))
+        Some(causal_mask::<D>(n_tokens, device))
     } else {
         None
     };
@@ -1250,7 +1258,8 @@ fn softmax_prob_at(logits: &[f32], id: usize) -> f32 {
 
 pub struct Whisper<B: Backend> {
     hp: WhisperHParams,
-    weights: WhisperWeights<B>,
+    weights: WhisperWeights<B, Cpu>,
+    dec_device: <Cpu as Backend>::Device,
     mel: MelFrontend,
     tok: Tokenizer,
     lang_codes: Vec<String>,
@@ -1302,11 +1311,13 @@ impl<B: Backend> Whisper<B> {
             ..MelConfig::default()
         };
         let mel = MelFrontend::new(mel_cfg);
-        let weights = WhisperWeights::load(gguf, &hp, device)?;
+        let dec_device = <Cpu as Backend>::Device::default();
+        let weights = WhisperWeights::load(gguf, &hp, device, &dec_device)?;
 
         Ok(Whisper {
             hp,
             weights,
+            dec_device,
             mel,
             tok,
             lang_codes,
@@ -1514,7 +1525,10 @@ impl<B: Backend> Session for Whisper<B> {
                 TensorData::new(chunk_mel, [1, n_mels, n_mel_frames_per_chunk]),
                 &self.device,
             );
-            let enc_out = encode_mel(&self.weights, &self.hp, mel_t);
+            let enc_out = crate::to_backend::<2, B, Cpu>(
+                encode_mel(&self.weights, &self.hp, mel_t),
+                &self.dec_device,
+            );
             let cross_kv = compute_cross_kv(&self.weights, &self.hp, &enc_out);
 
             // Language detection on first chunk if multilingual and no hint.
@@ -1526,7 +1540,7 @@ impl<B: Backend> Session for Whisper<B> {
                     &cross_kv,
                     &mut det_kv,
                     &[self.hp.decoder_start_token_id],
-                    &self.device,
+                    &self.dec_device,
                 );
                 let sot_logits: Vec<f32> = sot_logits_t.to_data().to_vec().unwrap();
                 let mut best = f32::NEG_INFINITY;
@@ -1618,7 +1632,7 @@ impl<B: Backend> Session for Whisper<B> {
                     &cross_kv,
                     &mut self_kv,
                     &prompt_ids,
-                    &self.device,
+                    &self.dec_device,
                 );
                 let logits_all: Vec<f32> = logits_t.to_data().to_vec().unwrap();
 
@@ -1677,7 +1691,7 @@ impl<B: Backend> Session for Whisper<B> {
                         &cross_kv,
                         &mut self_kv,
                         &[next_id],
-                        &self.device,
+                        &self.dec_device,
                     );
                     let mut step_logits: Vec<f32> = step_logits_t.to_data().to_vec().unwrap();
                     for &id in &self.hp.suppress_tokens {

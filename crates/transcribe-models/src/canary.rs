@@ -8,6 +8,7 @@ use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
+use transcribe_core::backend::Cpu;
 use crate::{conv1d, conv2d};
 use burn::tensor::ops::ConvOptions;
 use burn::tensor::{Int, Tensor, TensorData};
@@ -895,14 +896,16 @@ pub struct Canary<B: Backend> {
     tok: Tokenizer,
     mel: MelFrontend,
     encoder: FastConformerEncoder<B>,
-    dec_token_w: Tensor<B, 2>, // [vocab, d_dec]
-    dec_pos_enc: Tensor<B, 2>, // [max_pos, d_dec]
-    dec_embed_norm_w: Tensor<B, 1>,
-    dec_embed_norm_b: Tensor<B, 1>,
-    dec_blocks: Vec<CanaryDecBlock<B>>,
-    dec_final_norm_w: Tensor<B, 1>,
-    dec_final_norm_b: Tensor<B, 1>,
-    head: crate::fast_linear::FastLinear<B>, // [d_dec, vocab]
+    /// Decoder weights live on the host backend (see [`crate::to_backend`]).
+    dec_device: <Cpu as Backend>::Device,
+    dec_token_w: Tensor<Cpu, 2>, // [vocab, d_dec]
+    dec_pos_enc: Tensor<Cpu, 2>, // [max_pos, d_dec]
+    dec_embed_norm_w: Tensor<Cpu, 1>,
+    dec_embed_norm_b: Tensor<Cpu, 1>,
+    dec_blocks: Vec<CanaryDecBlock<Cpu>>,
+    dec_final_norm_w: Tensor<Cpu, 1>,
+    dec_final_norm_b: Tensor<Cpu, 1>,
+    head: crate::fast_linear::FastLinear<Cpu>, // [d_dec, vocab]
 }
 
 impl<B: Backend> Canary<B> {
@@ -929,6 +932,7 @@ impl<B: Backend> Canary<B> {
         };
         let encoder = FastConformerEncoder::load(gguf, enc_cfg, proj_out, device)?;
 
+        let dec_device = <Cpu as Backend>::Device::default();
         let d = hp.dec_d_model;
         let vocab = hp.dec_vocab_size;
         let (tok_v, td0, td1) = gguf.load_matrix("dec.embed.token.weight")?;
@@ -937,7 +941,7 @@ impl<B: Backend> Canary<B> {
                 "canary: dec.embed.token.weight [{td0},{td1}] expected [{d},{vocab}]"
             )));
         }
-        let dec_token_w = Tensor::<B, 2>::from_data(TensorData::new(tok_v, [vocab, d]), device);
+        let dec_token_w = Tensor::<Cpu, 2>::from_data(TensorData::new(tok_v, [vocab, d]), &dec_device);
 
         let (pos_v, pd0, pd1) = gguf.load_matrix("dec.embed.pos_enc")?;
         if pd0 != d || pd1 != hp.dec_max_position {
@@ -947,27 +951,28 @@ impl<B: Backend> Canary<B> {
             )));
         }
         let dec_pos_enc =
-            Tensor::<B, 2>::from_data(TensorData::new(pos_v, [hp.dec_max_position, d]), device);
-        let dec_embed_norm_w = load_vec1d(gguf, "dec.embed.norm.weight", d, device)?;
-        let dec_embed_norm_b = load_vec1d(gguf, "dec.embed.norm.bias", d, device)?;
+            Tensor::<Cpu, 2>::from_data(TensorData::new(pos_v, [hp.dec_max_position, d]), &dec_device);
+        let dec_embed_norm_w = load_vec1d(gguf, "dec.embed.norm.weight", d, &dec_device)?;
+        let dec_embed_norm_b = load_vec1d(gguf, "dec.embed.norm.bias", d, &dec_device)?;
 
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
         for i in 0..hp.dec_n_layers {
-            dec_blocks.push(CanaryDecBlock::load(gguf, i, d, hp.dec_d_ff, device)?);
+            dec_blocks.push(CanaryDecBlock::load(gguf, i, d, hp.dec_d_ff, &dec_device)?);
         }
-        let dec_final_norm_w = load_vec1d(gguf, "dec.norm.weight", d, device)?;
-        let dec_final_norm_b = load_vec1d(gguf, "dec.norm.bias", d, device)?;
+        let dec_final_norm_w = load_vec1d(gguf, "dec.norm.weight", d, &dec_device)?;
+        let dec_final_norm_b = load_vec1d(gguf, "dec.norm.bias", d, &dec_device)?;
         let head = crate::fast_linear::FastLinear::load(
             gguf,
             "dec.head.weight",
             Some("dec.head.bias"),
             d,
             vocab,
-            device,
+            &dec_device,
         )?;
 
         Ok(Self {
             device: device.clone(),
+            dec_device,
             hp,
             tok,
             mel,
@@ -1082,8 +1087,8 @@ impl<B: Backend> Canary<B> {
         &self,
         token_ids: &[i32],
         n_past: usize,
-        self_kv: &mut [Option<(Tensor<B, 3>, Tensor<B, 3>)>],
-        cross_kv: &[(Tensor<B, 3>, Tensor<B, 3>)],
+        self_kv: &mut [Option<(Tensor<Cpu, 3>, Tensor<Cpu, 3>)>],
+        cross_kv: &[(Tensor<Cpu, 3>, Tensor<Cpu, 3>)],
     ) -> i32 {
         let n_tokens = token_ids.len();
         let d = self.hp.dec_d_model;
@@ -1091,14 +1096,14 @@ impl<B: Backend> Canary<B> {
         let hd = d / h;
         let scale = 1.0f32 / (hd as f32).sqrt();
 
-        let tok_t = Tensor::<B, 1, Int>::from_data(
+        let tok_t = Tensor::<Cpu, 1, Int>::from_data(
             TensorData::new(token_ids.to_vec(), [n_tokens]),
-            &self.device,
+            &self.dec_device,
         );
         let pos_vec: Vec<i32> = (n_past..(n_past + n_tokens)).map(|p| p as i32).collect();
-        let pos_t = Tensor::<B, 1, Int>::from_data(
+        let pos_t = Tensor::<Cpu, 1, Int>::from_data(
             TensorData::new(pos_vec, [n_tokens]),
-            &self.device,
+            &self.dec_device,
         );
 
         let tok_emb = self.dec_token_w.clone().select(0, tok_t);
@@ -1112,7 +1117,7 @@ impl<B: Backend> Canary<B> {
 
         let n_kv = n_past + n_tokens;
         let mask = if n_tokens > 1 {
-            Some(causal_mask(n_tokens, n_kv, n_past, &self.device))
+            Some(causal_mask(n_tokens, n_kv, n_past, &self.dec_device))
         } else {
             None
         };
@@ -1246,6 +1251,7 @@ impl<B: Backend> Session for Canary<B> {
         let mut tr = stamp_result(
             || {
                 let enc_out = self.encoder.encode(&mel_buf, mel_res.n_mels, mel_frames, &self.device);
+                let enc_out = crate::to_backend::<2, B, Cpu>(enc_out, &self.dec_device);
                 let [t_enc, _] = enc_out.dims();
                 let h = self.hp.dec_n_heads;
                 let hd = self.hp.dec_d_model / h;
@@ -1264,7 +1270,7 @@ impl<B: Backend> Session for Canary<B> {
                     cross_kv.push((kc_t, vc));
                 }
 
-                let mut self_kv: Vec<Option<(Tensor<B, 3>, Tensor<B, 3>)>> =
+                let mut self_kv: Vec<Option<(Tensor<Cpu, 3>, Tensor<Cpu, 3>)>> =
                     vec![None; self.dec_blocks.len()];
                 let max_new = params
                     .max_tokens
