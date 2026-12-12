@@ -1841,8 +1841,8 @@ fn decoder_step<B: Backend, D: Backend>(
 fn argmax_last_row<B: Backend>(logits: Tensor<B, 2>) -> i32 {
     let [n_tok, vocab] = logits.dims();
     let last = logits.slice([(n_tok - 1)..n_tok, 0..vocab]);
-    let data = last.to_data();
-    let slice = data.as_slice::<f32>().expect("f32 logits");
+    let data = crate::host_vec(&last);
+    let slice = data.as_slice();
     let mut best_i = 0usize;
     let mut best_v = f32::NEG_INFINITY;
     for (i, &v) in slice.iter().enumerate() {

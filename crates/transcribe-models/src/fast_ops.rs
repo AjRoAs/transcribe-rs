@@ -14,7 +14,7 @@ use rayon::prelude::*;
 
 use crate::fast_linear::{
     gemm_block_rows, gemm_block_serial, has_avx2_fma, is_cpu_backend, with_host_array,
-    with_host_slice, WRef,
+    with_host_slice, WRef, SERIAL_MAX_WORK,
 };
 
 /// Below this many elements the host round-trip costs more than it saves.
@@ -169,12 +169,12 @@ pub(crate) fn matmul<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tensor<B, D
                 }
             };
             let work = m * k * n;
-            if batches >= 4 && batches * work >= (1 << 16) {
+            if batches >= 4 && batches * work >= SERIAL_MAX_WORK {
                 out.par_chunks_mut(m * n)
                     .enumerate()
                     .for_each(|(i, dst)| one(dst, am(i), bm(i), gemm::Parallelism::None));
             } else {
-                let par = if work >= (1 << 16) {
+                let par = if work >= SERIAL_MAX_WORK {
                     gemm::Parallelism::Rayon(0)
                 } else {
                     gemm::Parallelism::None

@@ -1186,8 +1186,8 @@ impl<B: Backend> Canary<B> {
             K_LAYER_NORM_EPS,
         );
         let logits = self.head.forward(x_last);
-        let data = logits.to_data();
-        let slice = data.as_slice::<f32>().expect("f32 logits");
+        let data = crate::host_vec(&logits);
+        let slice = data.as_slice();
         let mut best_id = 0usize;
         let mut best_val = f32::NEG_INFINITY;
         for (i, &v) in slice.iter().enumerate() {

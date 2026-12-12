@@ -1542,7 +1542,7 @@ impl<B: Backend> Session for Whisper<B> {
                     &[self.hp.decoder_start_token_id],
                     &self.dec_device,
                 );
-                let sot_logits: Vec<f32> = sot_logits_t.to_data().to_vec().unwrap();
+                let sot_logits: Vec<f32> = crate::host_vec(&sot_logits_t);
                 let mut best = f32::NEG_INFINITY;
                 let mut best_idx = None;
                 for (i, &id) in self.lang_token_ids.iter().enumerate() {
@@ -1634,7 +1634,7 @@ impl<B: Backend> Session for Whisper<B> {
                     &prompt_ids,
                     &self.dec_device,
                 );
-                let logits_all: Vec<f32> = logits_t.to_data().to_vec().unwrap();
+                let logits_all: Vec<f32> = crate::host_vec(&logits_t);
 
                 if ti == 0 && !no_speech_captured && no_speech_token_id >= 0 && (no_speech_token_id as usize) < vocab_size {
                     let sot_row = &logits_all[sot_index * vocab_size..(sot_index + 1) * vocab_size];
@@ -1693,7 +1693,7 @@ impl<B: Backend> Session for Whisper<B> {
                         &[next_id],
                         &self.dec_device,
                     );
-                    let mut step_logits: Vec<f32> = step_logits_t.to_data().to_vec().unwrap();
+                    let mut step_logits: Vec<f32> = crate::host_vec(&step_logits_t);
                     for &id in &self.hp.suppress_tokens {
                         if id >= 0 && (id as usize) < vocab_size {
                             step_logits[id as usize] = f32::NEG_INFINITY;

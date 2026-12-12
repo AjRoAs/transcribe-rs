@@ -165,6 +165,19 @@ pub(crate) fn contiguous<const D: usize, B: Backend>(t: Tensor<B, D>) -> Tensor<
     }
 }
 
+/// Copy a tensor's contents to a host `Vec`.
+///
+/// On the CPU backend this reads the ndarray storage directly: `to_data()`
+/// clones the tensor first, and burn-ndarray then walks the shared array one
+/// element at a time (a 51k-entry logits row per decoder step cost ~1 ms).
+pub(crate) fn host_vec<const D: usize, B: Backend>(t: &Tensor<B, D>) -> Vec<f32> {
+    if fast_linear::is_cpu_backend::<B>() {
+        fast_linear::with_host_slice(t, <[f32]>::to_vec)
+    } else {
+        t.to_data().into_vec().expect("host_vec: f32 tensor")
+    }
+}
+
 /// Move a tensor to another backend through host memory.
 ///
 /// Used to hand encoder output to a host-side autoregressive decoder: a

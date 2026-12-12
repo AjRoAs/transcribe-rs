@@ -240,7 +240,14 @@ pub(crate) fn matmul_f32_f16_cpu(
 ) -> Vec<f32> {
     let use_avx2 = has_avx2_f16c();
     let mut out = vec![0.0f32; m * n];
-    if m == 1 {
+    if m <= 16 && m * n * k < SERIAL_MAX_WORK {
+        // Small decoder layers: forking costs more than the product itself.
+        for (xr, yr) in x.chunks(k).zip(out.chunks_mut(n)) {
+            for (r, dst) in yr.iter_mut().enumerate() {
+                *dst = bias.map_or(0.0, |bv| bv[r]) + dot_f32_f16(xr, &w_f16[r * k..(r + 1) * k], use_avx2);
+            }
+        }
+    } else if m == 1 {
         let x_row = &x[..k];
         let chunk_rows = if n >= 4096 { 64 } else { 32 };
         out.par_chunks_mut(chunk_rows)
@@ -305,6 +312,10 @@ pub(crate) fn matmul_f32_f16_cpu(
     }
     out
 }
+
+/// Multiply-adds below which a product runs on the calling thread: a Rayon
+/// fork/join (tens of microseconds with wake-ups) outweighs it.
+pub(crate) const SERIAL_MAX_WORK: usize = 1 << 19;
 
 /// `y = x @ W^T + bias` with full-precision weights `w: [n, k]` (row-major).
 pub(crate) fn matmul_f32_f32_cpu(
