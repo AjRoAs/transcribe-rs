@@ -13,12 +13,17 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-burn = { version = "0.18", default-features = false, features = ["std", "ndarray", "wgpu", "fusion"] }
+burn = { version = "0.18", default-features = false, features = ["std", "ndarray", "wgpu", "fusion", "template"] }
 memmap2 = "0.9"
 half = "2"
 rayon = "1"
 libm = "0.2"
 gemm = "0.18"
+burn-cubecl = { version = "0.18", default-features = false, features = ["fusion", "template"] }
+burn-fusion = { version = "0.18", default-features = false }
+burn-ir = { version = "0.18", default-features = false }
+cubecl = { version = "0.6", default-features = false, features = ["wgpu"] }
+bytemuck = "1"
 ndarray = "0.16"
 symphonia = { version = "0.5", features = ["wav", "mp3", "ogg", "flac", "aac", "isomp4"] }
 thiserror = "2"

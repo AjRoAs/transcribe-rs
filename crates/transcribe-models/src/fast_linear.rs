@@ -696,7 +696,7 @@ impl<B: Backend> FastLinear<B> {
                 Tensor::from_data(TensorData::new(y, [m, *out_dim]), &device)
             }
             Self::Device { w_t, bias } => {
-                let y = x.matmul(w_t.clone());
+                let y = crate::fast_ops::matmul(x, w_t.clone());
                 match bias {
                     Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
                     None => y,

@@ -116,13 +116,17 @@ fn collect_mats(v: ndarray::ArrayViewD<'_, f32>, out: &mut Vec<MatRef>) {
 /// Batched matrix product, `[.., m, k] x [.., k, n] -> [.., m, n]`.
 ///
 /// On the CPU backend this runs the `gemm` crate's packed, multi-threaded
-/// kernels straight on the ndarray storage: lazily permuted operands are
+/// kernels straight on the ndarray storage (the wgpu backend goes to
+/// [`crate::gpu_mm`]): lazily permuted operands are
 /// consumed through their strides instead of being re-packed, and all cores
 /// are used (burn-ndarray's `matrixmultiply` path measured 1.3-5x slower on
 /// encoder-sized products). Other backends, and broadcast batch dims, go to
 /// burn.
 pub(crate) fn matmul<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tensor<B, D>) -> Tensor<B, D> {
     let (ad, bd) = (a.dims(), b.dims());
+    if std::any::TypeId::of::<B>() == std::any::TypeId::of::<transcribe_core::backend::Gpu>() {
+        return crate::gpu_mm::matmul_dyn(a, b);
+    }
     if D < 2 || !is_cpu_backend::<B>() || ad[D - 1] != bd[D - 2] {
         return a.matmul(b);
     }
@@ -348,7 +352,7 @@ pub(crate) fn pointwise_conv2d<B: Backend>(
     let o = weight.dims()[0];
     let rows = x.permute([0, 2, 3, 1]).reshape([n * h * w, c]);
     let w_t = weight.reshape([o, c]).transpose().reshape([c, o]);
-    let mut y = rows.matmul(w_t);
+    let mut y = matmul(rows, w_t);
     if let Some(b) = bias {
         y = y + b.unsqueeze_dim::<2>(0);
     }
@@ -584,6 +588,39 @@ mod tests {
         let want = burn::tensor::module::conv2d(x.clone(), w.clone(), None, opt.clone());
         let d = diff(conv2d_host(x, w, None, &opt), want);
         assert!(d < 1e-3, "stem max diff {d}");
+    }
+
+    /// Needs a GPU adapter: `cargo test -- --ignored gpu_matmul_matches_burn`.
+    #[test]
+    #[ignore]
+    fn gpu_matmul_matches_burn() {
+        use transcribe_core::backend::Gpu;
+        transcribe_core::backend::init_gpu();
+        let dev = Default::default();
+        fn g<const D: usize>(v: Tensor<Cpu, D>, dev: &<Gpu as Backend>::Device) -> Tensor<Gpu, D> {
+            Tensor::from_data(v.into_data(), dev)
+        }
+        fn diff<const D: usize>(a: Tensor<Gpu, D>, b: Tensor<Gpu, D>) -> f32 {
+            assert_eq!(a.dims(), b.dims());
+            let av: Vec<f32> = a.into_data().into_vec().unwrap();
+            let bv: Vec<f32> = b.into_data().into_vec().unwrap();
+            av.iter().zip(&bv).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+        }
+        // 2-D with ragged edges in both block dimensions.
+        let (a, b) = (g(t([37, 99], 61), &dev), g(t([99, 101], 62), &dev));
+        assert!(diff(matmul(a.clone(), b.clone()), a.matmul(b)) < 1e-3);
+        // Batched, permuted right operand.
+        let (q, k) = (g(t([6, 40, 16], 63), &dev), g(t([6, 33, 16], 64), &dev));
+        let want = q.clone().matmul(k.clone().swap_dims(1, 2));
+        assert!(diff(matmul(q, k.swap_dims(1, 2)), want) < 1e-3);
+        // One matrix shared by every batch, on either side.
+        let (q, e) = (g(t([3, 4, 35, 16], 65), &dev), g(t([1, 1, 16, 39], 66), &dev));
+        assert!(diff(matmul(q.clone(), e.clone()), q.matmul(e)) < 1e-3);
+        let (e, q) = (g(t([1, 1, 39, 16], 67), &dev), g(t([3, 4, 16, 35], 68), &dev));
+        assert!(diff(matmul(e.clone(), q.clone()), e.matmul(q)) < 1e-3);
+        // Few rows: delegated to burn.
+        let (a, b) = (g(t([3, 20], 69), &dev), g(t([20, 50], 70), &dev));
+        assert!(diff(matmul(a.clone(), b.clone()), a.matmul(b)) < 1e-3);
     }
 
     #[test]

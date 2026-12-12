@@ -1,0 +1,256 @@
+//! Hand-written WGSL matrix product for the wgpu backend, registered as a
+//! custom operation in burn's fusion stream.
+//!
+//! cubecl's matmul pays per 128-row tile of the left operand: a 133-frame
+//! encoder costs twice a 128-frame one. This kernel has no such step; measured
+//! per op against burn's (ms): `[133,512]x[512,2048]` 0.25 vs 0.78,
+//! `[264,512]x[512,2048]` 0.49 vs 0.92, `[1500,384]x[384,1536]` 1.27 vs 1.52,
+//! `[750,1280]x[1280,5120]` 8.2 vs 7.7 (the one shape where it does not win).
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use burn::backend::wgpu::{KernelSource, SourceKernel, SourceTemplate, WgpuRuntime};
+use burn::tensor::{DType, Shape, Tensor, TensorPrimitive};
+use burn_cubecl::kernel::into_contiguous;
+use burn_cubecl::tensor::CubeTensor;
+use burn_cubecl::CubeBackend;
+use burn_fusion::client::FusionClient;
+use burn_fusion::stream::{Operation, OperationStreams};
+use burn_fusion::{FusionBackend, FusionRuntime};
+use burn_ir::{CustomOpIr, HandleContainer, OperationIr};
+use cubecl::server::Bindings;
+use cubecl::prelude::KernelId;
+use cubecl::{CubeCount, CubeDim};
+use transcribe_core::backend::Gpu;
+
+type Inner = CubeBackend<WgpuRuntime, f32, i32, u32>;
+type Rt = <Inner as FusionBackend>::FusionRuntime;
+type Handle = <Rt as FusionRuntime>::FusionHandle;
+
+/// Kernel shape: each invocation computes `rows x (4 * vecs)` outputs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Cfg {
+    rows: u32,
+    vecs: u32,
+    wg_x: u32,
+    wg_y: u32,
+}
+
+/// Best of a sweep over rows {2,4,8} x vecs {1..4} x workgroup shapes on a
+/// Radeon 880M (RADV), on linear-layer and encoder shapes.
+const CFG: Cfg = Cfg { rows: 4, vecs: 2, wg_x: 8, wg_y: 8 };
+
+/// Below this many left-hand rows burn's kernel is faster (single-row decoder
+/// steps: 0.09 ms against 0.17 ms).
+const MIN_ROWS: usize = 32;
+
+/// Above this many output columns burn's kernel is faster: the inner loop
+/// walks `b` down a column, `n` floats per step, and very wide right operands
+/// (a 25k-entry CTC head) make every step a cache miss.
+const MAX_COLS: usize = 4096;
+
+/// WGSL for `out[bt, i, j] = sum_k a[bt, i, k] * b[bt, k, j]`.
+///
+/// One invocation owns a `rows x 4*vecs` block of the output: per `k` it
+/// loads `rows` scalars of `a` and `vecs` vec4s of `b` and updates
+/// `rows * vecs` vec4 accumulators. Edge blocks re-read the last valid
+/// row/column instead of branching, and only write what is in range.
+fn wgsl(c: Cfg) -> String {
+    use std::fmt::Write;
+    let (rows, vecs) = (c.rows, c.vecs);
+    let cols = 4 * vecs;
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        "@group(0) @binding(0) var<storage, read_write> a: array<f32>;\n\
+         @group(0) @binding(1) var<storage, read_write> b: array<f32>;\n\
+         @group(0) @binding(2) var<storage, read_write> o: array<f32>;\n\
+         // m, k, n, a_batch_stride, b_batch_stride\n\
+         @group(0) @binding(3) var<storage, read_write> info: array<u32>;\n\
+         @compute @workgroup_size({}, {}, 1)\n\
+         fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{\n\
+         let m = info[0]; let k = info[1]; let n = info[2];\n\
+         let j0 = gid.x * {cols}u; let i0 = gid.y * {rows}u;\n\
+         if (j0 >= n || i0 >= m) {{ return; }}\n\
+         let ab = gid.z * info[3]; let bb = gid.z * info[4]; let ob = gid.z * m * n;\n",
+        c.wg_x, c.wg_y
+    );
+    for r in 0..rows {
+        let _ = writeln!(s, "let r{r} = ab + min(i0 + {r}u, m - 1u) * k;");
+    }
+    for j in 0..cols {
+        let _ = writeln!(s, "let c{j} = bb + min(j0 + {j}u, n - 1u);");
+    }
+    for r in 0..rows {
+        for v in 0..vecs {
+            let _ = writeln!(s, "var s{r}_{v} = vec4<f32>(0.0);");
+        }
+    }
+    s.push_str("var p = 0u;\nfor (var kk = 0u; kk < k; kk = kk + 1u) {\n");
+    for v in 0..vecs {
+        let j = 4 * v;
+        let _ = writeln!(
+            s,
+            "let b{v} = vec4<f32>(b[c{} + p], b[c{} + p], b[c{} + p], b[c{} + p]);",
+            j, j + 1, j + 2, j + 3
+        );
+    }
+    for r in 0..rows {
+        let _ = writeln!(s, "let a{r} = a[r{r} + kk];");
+        for v in 0..vecs {
+            let _ = writeln!(s, "s{r}_{v} = s{r}_{v} + a{r} * b{v};");
+        }
+    }
+    s.push_str("p = p + n;\n}\n");
+    for r in 0..rows {
+        let _ = writeln!(s, "if (i0 + {r}u < m) {{\nlet base = ob + (i0 + {r}u) * n + j0;");
+        for v in 0..vecs {
+            for e in 0..4 {
+                let j = 4 * v + e;
+                let _ = writeln!(s, "if (j0 + {j}u < n) {{ o[base + {j}u] = s{r}_{v}[{e}]; }}");
+            }
+        }
+        s.push_str("}\n");
+    }
+    s.push_str("}\n");
+    s
+}
+
+struct MmKernel(Cfg);
+
+impl KernelSource for MmKernel {
+    fn source(&self) -> SourceTemplate {
+        SourceTemplate::new(wgsl(self.0))
+    }
+
+    fn id(&self) -> KernelId {
+        KernelId::new::<Self>().info(self.0)
+    }
+}
+
+/// Which implementation [`matmul`] uses (`TRANSCRIBE_GPU_MM`): `custom`
+/// (default) or `burn` for A/B runs.
+fn use_custom() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TRANSCRIBE_GPU_MM").as_deref() != Ok("burn"))
+}
+
+/// `[.., m, k] x [.., k, n]` on the device. Batch dims must match, or one
+/// side must hold a single matrix; anything else goes to burn's matmul.
+pub(crate) fn matmul<const D: usize>(a: Tensor<Gpu, D>, b: Tensor<Gpu, D>) -> Tensor<Gpu, D> {
+    let (ad, bd) = (a.dims(), b.dims());
+    let (na, nb): (usize, usize) = (ad[..D - 2].iter().product(), bd[..D - 2].iter().product());
+    let same = ad[..D - 2] == bd[..D - 2];
+    if !use_custom()
+        || D < 2
+        || ad[D - 2] < MIN_ROWS
+        || bd[D - 1] > MAX_COLS
+        || ad[D - 1] != bd[D - 2]
+        || !(same || na == 1 || nb == 1)
+    {
+        return a.matmul(b);
+    }
+    let lead = if same || nb == 1 { ad } else { bd };
+    let mut shape = lead.to_vec();
+    shape[D - 2] = ad[D - 2];
+    shape[D - 1] = bd[D - 1];
+    if shape.iter().product::<usize>() == 0 || ad[D - 1] == 0 {
+        return a.matmul(b);
+    }
+
+    let (TensorPrimitive::Float(lhs), TensorPrimitive::Float(rhs)) = (a.into_primitive(), b.into_primitive()) else {
+        unreachable!("float tensors")
+    };
+    let mut streams = OperationStreams::default();
+    streams.tensor(&lhs);
+    streams.tensor(&rhs);
+    let out = lhs.client.tensor_uninitialized(shape, DType::F32);
+    let desc = CustomOpIr::new("transcribe_matmul", &[lhs.into_ir(), rhs.into_ir()], &[out.to_ir_out()]);
+    out.client.register(streams, OperationIr::Custom(desc.clone()), MmOp { desc });
+    Tensor::from_primitive(TensorPrimitive::Float(out))
+}
+
+#[derive(Debug)]
+struct MmOp {
+    desc: CustomOpIr,
+}
+
+impl Operation<Rt> for MmOp {
+    fn execute(&self, handles: &mut HandleContainer<Handle>) {
+        let ([lhs, rhs], [out]) = self.desc.as_fixed();
+        let lhs = handles.get_float_tensor::<Inner>(lhs);
+        let rhs = handles.get_float_tensor::<Inner>(rhs);
+        let res = launch(lhs, rhs, &out.shape);
+        handles.register_float_tensor::<Inner>(&out.id, res);
+    }
+}
+
+fn launch(lhs: CubeTensor<WgpuRuntime>, rhs: CubeTensor<WgpuRuntime>, out_shape: &[usize]) -> CubeTensor<WgpuRuntime> {
+    let lhs = into_contiguous(lhs);
+    let rhs = into_contiguous(rhs);
+    let d = out_shape.len();
+    let (m, n) = (out_shape[d - 2], out_shape[d - 1]);
+    let k = lhs.shape.dims[d - 1];
+    let batches: usize = out_shape[..d - 2].iter().product();
+    let na: usize = lhs.shape.dims[..d - 2].iter().product();
+    let nb: usize = rhs.shape.dims[..d - 2].iter().product();
+
+    let client = lhs.client.clone();
+    let info: [u32; 5] = [
+        m as u32,
+        k as u32,
+        n as u32,
+        if na == 1 { 0 } else { (m * k) as u32 },
+        if nb == 1 { 0 } else { (k * n) as u32 },
+    ];
+    // Uploading a buffer ends the current compute pass, so the parameter
+    // block of each distinct shape is created once and reused.
+    static INFO: Mutex<Option<HashMap<[u32; 5], cubecl::server::Handle>>> = Mutex::new(None);
+    let info = INFO
+        .lock()
+        .expect("gpu_mm info cache")
+        .get_or_insert_with(HashMap::new)
+        .entry(info)
+        .or_insert_with(|| client.create(bytemuck::cast_slice(&info)))
+        .clone();
+    let out = client.empty(batches * m * n * core::mem::size_of::<f32>());
+    let res = CubeTensor::new_contiguous(
+        client.clone(),
+        lhs.device.clone(),
+        Shape::from(out_shape.to_vec()),
+        out.clone(),
+        DType::F32,
+    );
+    let c = CFG;
+    let count = CubeCount::Static(
+        (n as u32).div_ceil(4 * c.vecs * c.wg_x),
+        (m as u32).div_ceil(c.rows * c.wg_y),
+        batches as u32,
+    );
+    client.execute(
+        Box::new(SourceKernel::new(MmKernel(c), CubeDim::new(c.wg_x, c.wg_y, 1))),
+        count,
+        Bindings::new().with_buffers(vec![
+            lhs.handle.binding(),
+            rhs.handle.binding(),
+            out.binding(),
+            info.binding(),
+        ]),
+    );
+    res
+}
+
+/// [`matmul`] for a tensor whose backend is known to be [`Gpu`] only at run time.
+pub(crate) fn matmul_dyn<const D: usize, B: burn::tensor::backend::Backend>(
+    a: Tensor<B, D>,
+    b: Tensor<B, D>,
+) -> Tensor<B, D> {
+    let a: Box<dyn Any> = Box::new(a);
+    let b: Box<dyn Any> = Box::new(b);
+    let a = *a.downcast::<Tensor<Gpu, D>>().expect("matmul_dyn: Gpu backend");
+    let b = *b.downcast::<Tensor<Gpu, D>>().expect("matmul_dyn: Gpu backend");
+    let r: Box<dyn Any> = Box::new(matmul(a, b));
+    *r.downcast::<Tensor<B, D>>().expect("matmul_dyn: Gpu backend")
+}

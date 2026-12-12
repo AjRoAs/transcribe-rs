@@ -11,6 +11,7 @@ pub mod cohere_v2;
 pub mod ecapa_tdnn;
 pub(crate) mod fast_linear;
 pub(crate) mod fast_ops;
+pub(crate) mod gpu_mm;
 pub mod funasr_nano;
 pub mod gigaam;
 pub mod granite;
@@ -134,14 +135,20 @@ pub(crate) fn tensor_from_row_major_t<B: Backend>(
     Tensor::from_data(TensorData::new(t, [in_dim, out_dim]), device)
 }
 
-/// Materialize a (possibly lazily permuted) tensor in standard layout on the
-/// CPU backend. burn-ndarray compacts strided arrays through ndarray's
+/// Materialize a (possibly lazily permuted) tensor in standard layout.
+///
+/// CPU: burn-ndarray compacts strided arrays through ndarray's
 /// dynamic-dimension iterator (several ns per element) whenever one is
 /// reshaped or concatenated; this does the same copy with raw strides and all
-/// cores. No-op for tensors already in standard layout and on other backends.
+/// cores, and is a no-op for tensors already in standard layout.
+///
+/// Other backends: a same-shape `reshape`, which burn-cubecl implements as
+/// "make contiguous". Weights left as lazy transposes get re-packed by every
+/// kernel that needs them contiguous.
 pub(crate) fn contiguous<const D: usize, B: Backend>(t: Tensor<B, D>) -> Tensor<B, D> {
     if !fast_linear::is_cpu_backend::<B>() {
-        return t;
+        let dims = t.dims();
+        return t.reshape(dims);
     }
     let dims = t.dims();
     let device = t.device();

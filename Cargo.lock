@@ -3239,6 +3239,11 @@ name = "transcribe-models"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "burn-cubecl",
+ "burn-fusion",
+ "burn-ir",
+ "bytemuck",
+ "cubecl",
  "gemm 0.18.2",
  "half",
  "libm",

@@ -12,4 +12,9 @@ half = { workspace = true }
 rayon = { workspace = true }
 libm = { workspace = true }
 gemm = { workspace = true }
+burn-cubecl = { workspace = true }
+burn-fusion = { workspace = true }
+burn-ir = { workspace = true }
+cubecl = { workspace = true }
+bytemuck = { workspace = true }
 ndarray = { workspace = true }
