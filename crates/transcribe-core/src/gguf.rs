@@ -582,11 +582,14 @@ pub struct Q4Blocks {
     pub codes: Vec<u8>,
     pub scale: Vec<f32>,
     pub offset: Vec<f32>,
-    /// Q4_K only (empty otherwise): the factorization
-    /// `scale[b] = k_d[b / 8] * k_sc[b]` with 6-bit integer `k_sc`, which lets
-    /// a kernel stay in integers across a 256-element superblock.
+    /// Q4_K only (empty otherwise): the factorizations
+    /// `scale[b] = k_d[b / 8] * k_sc[b]` and `offset[b] = k_dmin[b / 8] * k_m[b]`
+    /// with 6-bit integers `k_sc`, `k_m`, which let a kernel stay in integers
+    /// across a 256-element superblock.
     pub k_d: Vec<f32>,
     pub k_sc: Vec<u8>,
+    pub k_dmin: Vec<f32>,
+    pub k_m: Vec<u8>,
 }
 
 impl Q4Blocks {
@@ -633,6 +636,7 @@ fn q4_blocks_from_bytes(dtype: GgmlType, bytes: &[u8]) -> Option<Q4Blocks> {
                 let scales = &b[4..16];
                 let qs = &b[16..144];
                 q.k_d.push(d);
+                q.k_dmin.push(dmin);
                 for j in 0..4 {
                     // 32 bytes: low nibbles are sub-block 2j, high nibbles 2j+1.
                     let pair = &qs[j * 32..j * 32 + 32];
@@ -641,6 +645,7 @@ fn q4_blocks_from_bytes(dtype: GgmlType, bytes: &[u8]) -> Option<Q4Blocks> {
                         q.scale.push(d * sc as f32);
                         q.offset.push(dmin * m as f32);
                         q.k_sc.push(sc);
+                        q.k_m.push(m);
                         for t in 0..16 {
                             let lo = (pair[t] >> shift) & 0x0F;
                             let hi = (pair[t + 16] >> shift) & 0x0F;
@@ -959,6 +964,7 @@ mod tests {
             if dtype == GgmlType::Q4K {
                 assert_eq!((q.k_d.len(), q.k_sc.len()), (5, 40));
                 assert!(q.scale.iter().enumerate().all(|(b, &s)| s == q.k_d[b / 8] * q.k_sc[b] as f32));
+                assert!(q.offset.iter().enumerate().all(|(b, &o)| o == q.k_dmin[b / 8] * q.k_m[b] as f32));
             } else {
                 assert!(q.k_d.is_empty() && q.k_sc.is_empty());
             }

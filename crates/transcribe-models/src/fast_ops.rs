@@ -335,6 +335,70 @@ pub(crate) fn shaw_rel_shift<B: Backend>(bd: Tensor<B, 4>, ctx: usize) -> Tensor
     Tensor::from_data(TensorData::new(out, [n_blocks, n_heads, ctx, ctx]), &device)
 }
 
+/// One decoder step of grouped-query attention for the query heads that
+/// share a KV head: `out[r] = softmax(scale * K q_r) V` with `q`, `out`:
+/// `[n_rep, hd]` and the cached `k`, `v`: `[seq, hd]`. `scratch` needs
+/// `2 * n_rep * seq` elements.
+///
+/// The keys are walked once with all `n_rep` dot products advancing
+/// together: a dot per (head, key) is latency-bound (one or two FMA chains
+/// over `hd`), which made this the slowest serial part of a step.
+pub(crate) fn attend_shared_kv(q: &[f32], k: &[f32], v: &[f32], hd: usize, scale: f32, scratch: &mut [f32], out: &mut [f32]) {
+    let (n_rep, seq) = (q.len() / hd, k.len() / hd);
+    let (scores, probs) = scratch[..2 * n_rep * seq].split_at_mut(n_rep * seq);
+    let mut vectorized = false;
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && n_rep <= 8 && hd % 8 == 0 {
+        // SAFETY: AVX2 and FMA were detected; the slices have the shapes above.
+        unsafe { shared_kv_scores_avx2(q, k, hd, scale, scores) };
+        vectorized = true;
+    }
+    if !vectorized {
+        for (r, qr) in q.chunks_exact(hd).enumerate() {
+            for (j, kr) in k.chunks_exact(hd).enumerate() {
+                scores[r * seq + j] = crate::fast_linear::dot(qr, kr) * scale;
+            }
+        }
+    }
+    for (s, p) in scores.chunks_exact(seq).zip(probs.chunks_exact_mut(seq)) {
+        let max = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let inv = 1.0 / exp_shifted(p, s, max);
+        p.iter_mut().for_each(|x| *x *= inv);
+    }
+    out.fill(0.0);
+    for (j, vr) in v.chunks_exact(hd).enumerate() {
+        for (r, o) in out.chunks_exact_mut(hd).enumerate() {
+            let pj = probs[r * seq + j];
+            for (o, &vv) in o.iter_mut().zip(vr) {
+                *o += pj * vv;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn shared_kv_scores_avx2(q: &[f32], k: &[f32], hd: usize, scale: f32, scores: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (n_rep, seq) = (q.len() / hd, k.len() / hd);
+    for j in 0..seq {
+        let kr = k.as_ptr().add(j * hd);
+        let mut acc = [_mm256_setzero_ps(); 8];
+        for d in (0..hd).step_by(8) {
+            let kv = _mm256_loadu_ps(kr.add(d));
+            for (r, a) in acc[..n_rep].iter_mut().enumerate() {
+                *a = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(r * hd + d)), kv, *a);
+            }
+        }
+        for (r, a) in acc[..n_rep].iter().enumerate() {
+            let s = _mm_add_ps(_mm256_castps256_ps128(*a), _mm256_extractf128_ps(*a, 1));
+            let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+            *scores.get_unchecked_mut(r * seq + j) = _mm_cvtss_f32(s) * scale;
+        }
+    }
+}
+
 struct OutPtr(*mut f32);
 // SAFETY: tasks write disjoint regions of the buffer behind the pointer.
 unsafe impl Send for OutPtr {}
@@ -834,6 +898,30 @@ mod tests {
         let (q, k, v) = (t([70, 24], 91), t([53, 24], 92), t([53, 24], 93));
         let want = attention_reference(q.clone(), k.clone(), v.clone(), 3, 0.35);
         let got: Vec<f32> = attention(q, k, v, 3, 0.35).into_data().into_vec().unwrap();
+        let d = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(d < 1e-5, "max diff {d}");
+    }
+
+    #[test]
+    fn attend_shared_kv_matches_reference() {
+        // 4 query heads of 16 dims over 37 cached positions.
+        let (q, k, v) = (t([1, 64], 97), t([37, 16], 98), t([37, 16], 99));
+        let host = |x: Tensor<Cpu, 2>| -> Vec<f32> { x.into_data().into_vec().unwrap() };
+        let (qv, kv, vv) = (host(q), host(k), host(v));
+        let mut want = vec![0.0f32; 64];
+        for r in 0..4 {
+            let s: Vec<f32> = kv.chunks(16).map(|kr| 0.3 * kr.iter().zip(&qv[r * 16..]).map(|(a, b)| a * b).sum::<f32>()).collect();
+            let m = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let e: Vec<f32> = s.iter().map(|x| (x - m).exp()).collect();
+            let z: f32 = e.iter().sum();
+            for (p, vr) in e.iter().zip(vv.chunks(16)) {
+                for d in 0..16 {
+                    want[r * 16 + d] += p / z * vr[d];
+                }
+            }
+        }
+        let mut got = vec![9.0f32; 64];
+        attend_shared_kv(&qv, &kv, &vv, 16, 0.3, &mut vec![0.0; 2 * 4 * 37], &mut got);
         let d = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(d < 1e-5, "max diff {d}");
     }
