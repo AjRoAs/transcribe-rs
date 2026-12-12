@@ -16,3 +16,6 @@ wgpu = "25"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"

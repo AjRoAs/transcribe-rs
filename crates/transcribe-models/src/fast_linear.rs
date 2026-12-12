@@ -14,7 +14,7 @@ use burn::tensor::{Tensor, TensorData, TensorPrimitive};
 use half::f16;
 use rayon::prelude::*;
 use transcribe_core::backend::Cpu;
-use transcribe_core::gguf::GgufFile;
+use transcribe_core::gguf::{GgmlType, GgufFile};
 use transcribe_core::session::SessionError;
 
 #[inline]
@@ -509,6 +509,13 @@ pub(crate) fn gemm_block_rows(m: usize) -> usize {
 }
 
 /// Multi-threaded `y = x @ W^T + bias` for `x: [m, k]`, `w: [n, k]` (row-major).
+///
+/// The weight rows are split into chunks, one Rayon task each: a task widens
+/// its chunk to `f32` if needed (a few hundred KB, stays in cache) and runs
+/// the `gemm` crate's packed kernel on it, writing its own block of output
+/// columns, without ever holding an `f32` copy of an `f16` matrix. Measured
+/// against the previous row-dot kernel: Qwen3-ASR 2.15 -> 1.83 s, whisper-tiny
+/// 0.27 -> 0.24 s (CPU, end to end).
 pub(crate) fn gemm_cpu(
     x: &[f32],
     m: usize,
@@ -517,38 +524,65 @@ pub(crate) fn gemm_cpu(
     n: usize,
     bias: Option<&[f32]>,
 ) -> Vec<f32> {
-    let use_avx2 = has_avx2_fma();
-    let mb = gemm_block_rows(m);
     let mut out = vec![0.0f32; m * n];
-    out.par_chunks_mut(mb * n)
-        .enumerate()
-        .for_each_init(
-            || vec![0.0f32; k],
-            |scratch, (bi, out_blk)| {
-                let m0 = bi * mb;
-                let rows = out_blk.len() / n;
-                gemm_block_serial(
-                    &x[m0 * k..(m0 + rows) * k],
-                    rows,
-                    k,
-                    &w,
-                    n,
-                    bias,
-                    out_blk,
-                    scratch,
-                    use_avx2,
+    if m == 0 || n == 0 || k == 0 {
+        return out;
+    }
+    let threads = rayon::current_num_threads().max(1);
+    let chunk = n.div_ceil(threads * 2).clamp(16, 256);
+    let out_ptr = SendPtr(out.as_mut_ptr());
+    (0..n.div_ceil(chunk)).into_par_iter().for_each_init(
+        || Vec::<f32>::new(),
+        |scratch, ci| {
+            let r0 = ci * chunk;
+            let rows = chunk.min(n - r0);
+            let wp: *const f32 = match &w {
+                WRef::F32(w) => w[r0 * k..(r0 + rows) * k].as_ptr(),
+                WRef::F16(w) => {
+                    use half::slice::HalfFloatSliceExt;
+                    scratch.resize(rows * k, 0.0);
+                    w[r0 * k..(r0 + rows) * k].convert_to_f32_slice(scratch);
+                    scratch.as_ptr()
+                }
+            };
+            let out_ptr = out_ptr;
+            // SAFETY: this task writes only columns r0..r0+rows of `out`
+            // (row stride n), disjoint from every other task; `x` is m*k and
+            // the weight chunk rows*k, read as its transpose via strides.
+            unsafe {
+                gemm::gemm(
+                    m, rows, k,
+                    out_ptr.0.add(r0), 1, n as isize, false,
+                    x.as_ptr(), 1, k as isize,
+                    wp, k as isize, 1,
+                    0.0f32, 1.0f32,
+                    false, false, false,
+                    gemm::Parallelism::None,
                 );
-            },
-        );
+            }
+        },
+    );
+    if let Some(b) = bias {
+        out.par_chunks_mut(n).for_each(|row| row.iter_mut().zip(b).for_each(|(o, &bv)| *o += bv));
+    }
     out
 }
 
+#[derive(Clone, Copy)]
+struct SendPtr(*mut f32);
+// SAFETY: tasks write disjoint elements through this pointer (see `gemm_cpu`).
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+
 /// Host weight storage for [`FastLinear`], row-major `[out_dim, in_dim]`.
 pub(crate) enum HostW {
-    /// Every weight is exactly representable in half precision (F16 GGUFs):
-    /// half the memory traffic, identical results.
+    /// Half precision: half the memory and memory traffic. Used when every
+    /// weight is exactly representable (F16 GGUFs: identical results) and for
+    /// tensors stored quantized in the GGUF, whose 4-8 bit quantization error
+    /// is orders of magnitude above f16 rounding (a 3B-parameter decoder
+    /// dequantized to f32 would not fit in RAM otherwise).
     F16(Vec<f16>),
-    /// Anything else (F32, dequantized Q4/Q5/Q8...) keeps full precision.
+    /// Full precision, for F32 sources that f16 cannot represent exactly.
     F32(Vec<f32>),
 }
 
@@ -574,9 +608,22 @@ impl<B: Backend> FastLinear<B> {
         out_dim: usize,
         device: &B::Device,
     ) -> Self {
+        Self::from_row_major_with(w, bias, in_dim, out_dim, device, false)
+    }
+
+    /// As [`Self::from_row_major`]; `quantized_source` allows half-precision
+    /// host storage even when it is not exact (see [`HostW::F16`]).
+    pub(crate) fn from_row_major_with(
+        w: &[f32],
+        bias: Option<Vec<f32>>,
+        in_dim: usize,
+        out_dim: usize,
+        device: &B::Device,
+        quantized_source: bool,
+    ) -> Self {
         if is_cpu_backend::<B>() {
-            let exact = w.par_iter().all(|&v| f16::from_f32(v).to_f32() == v);
-            let w = if exact {
+            let half = quantized_source || w.par_iter().all(|&v| f16::from_f32(v).to_f32() == v);
+            let w = if half {
                 HostW::F16(w.par_iter().map(|&v| f16::from_f32(v)).collect())
             } else {
                 HostW::F32(w.to_vec())
@@ -623,7 +670,10 @@ impl<B: Backend> FastLinear<B> {
             }
             None => None,
         };
-        Ok(Self::from_row_major(&w, bias, in_dim, out_dim, device))
+        let quantized = gguf.tensor(w_name).is_some_and(|t| {
+            !matches!(t.dtype, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
+        });
+        Ok(Self::from_row_major_with(&w, bias, in_dim, out_dim, device, quantized))
     }
 
     /// Forward `x: [m, in_dim]` -> `[m, out_dim]`.
@@ -674,6 +724,28 @@ mod tests {
         let y: Vec<f32> = b.forward(x).into_data().into_vec().unwrap();
         let want = [0.1f32 - 2.5 + 9.0, 4.0 - 2.25];
         assert!((y[0] - want[0]).abs() < 1e-6 && (y[1] - want[1]).abs() < 1e-6, "{y:?}");
+    }
+
+    #[test]
+    fn packed_gemm_matches_naive() {
+        let (m, k, n) = (37usize, 96usize, 700usize);
+        let w: Vec<f32> = (0..n * k).map(|i| ((i * 37 % 64) as f32 - 32.0) / 64.0).collect();
+        let w16: Vec<f16> = w.iter().map(|&v| f16::from_f32(v)).collect();
+        let b: Vec<f32> = (0..n).map(|i| i as f32 * 0.01).collect();
+        let x: Vec<f32> = (0..m * k).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.01).collect();
+        let mut want = vec![0.0f32; m * n];
+        for i in 0..m {
+            for r in 0..n {
+                want[i * n + r] = b[r] + (0..k).map(|c| x[i * k + c] * w[r * k + c]).sum::<f32>();
+            }
+        }
+        for got in [
+            gemm_cpu(&x, m, k, WRef::F32(&w), n, Some(&b)),
+            gemm_cpu(&x, m, k, WRef::F16(&w16), n, Some(&b)),
+        ] {
+            let d = got.iter().zip(&want).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
+            assert!(d < 1e-3, "max diff {d}");
+        }
     }
 
     #[test]

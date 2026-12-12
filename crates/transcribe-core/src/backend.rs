@@ -85,3 +85,32 @@ pub fn init_gpu() {
         init_setup::<AutoGraphicsApi>(&WgpuDevice::default(), options);
     });
 }
+
+/// Keep glibc from handing freed heap back to the kernel between ops.
+///
+/// Inference allocates and frees multi-megabyte temporaries on every tensor
+/// op; with glibc's defaults each one is trimmed back to the OS and faulted in
+/// again (munmap/brk showed up as ~10% of main-thread samples). Raising the
+/// trim threshold and top padding measured ~20% faster on whisper-tiny and
+/// ~10% on moonshine-tiny (CPU), neutral on the other models.
+///
+/// Called once from model loading. `TRANSCRIBE_MALLOC=default` leaves the
+/// allocator untouched; no-op on non-glibc targets.
+pub fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::sync::Once;
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            if std::env::var("TRANSCRIBE_MALLOC").as_deref() == Ok("default") {
+                return;
+            }
+            // SAFETY: mallopt only adjusts allocator tunables.
+            unsafe {
+                libc::mallopt(libc::M_MMAP_THRESHOLD, 32 << 20);
+                libc::mallopt(libc::M_TRIM_THRESHOLD, i32::MAX);
+                libc::mallopt(libc::M_TOP_PAD, 256 << 20);
+            }
+        });
+    }
+}

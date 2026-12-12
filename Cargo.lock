@@ -3227,6 +3227,7 @@ dependencies = [
  "burn",
  "fancy-regex",
  "half",
+ "libc",
  "memmap2",
  "symphonia",
  "thiserror 2.0.21",

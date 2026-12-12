@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
+use transcribe_core::backend::Cpu;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;
 use burn::tensor::{Int, Tensor, TensorData};
@@ -309,16 +310,18 @@ struct EncBlock<B: Backend> {
 struct DecBlock<B: Backend> {
     norm_attn_w: Tensor<B, 1>,
     norm_ffn_w: Tensor<B, 1>,
-    attn_q_w_t: Tensor<B, 2>,
-    attn_k_w_t: Tensor<B, 2>,
-    attn_v_w_t: Tensor<B, 2>,
-    attn_o_w_t: Tensor<B, 2>,
-    ffn_gate_w_t: Tensor<B, 2>,
-    ffn_up_w_t: Tensor<B, 2>,
-    ffn_down_w_t: Tensor<B, 2>,
+    attn_q: crate::fast_linear::FastLinear<B>,
+    attn_k: crate::fast_linear::FastLinear<B>,
+    attn_v: crate::fast_linear::FastLinear<B>,
+    attn_o: crate::fast_linear::FastLinear<B>,
+    ffn_gate: crate::fast_linear::FastLinear<B>,
+    ffn_up: crate::fast_linear::FastLinear<B>,
+    ffn_down: crate::fast_linear::FastLinear<B>,
 }
 
-struct VoxtralWeights<B: Backend> {
+/// Encoder and projector weights live on `B`; the LLM decoder on `D` (the
+/// host backend in practice, see [`crate::to_backend`]).
+struct VoxtralWeights<B: Backend, D: Backend> {
     conv0_w: Tensor<B, 3>, // [d_model, n_mels, 3]
     conv0_b: Tensor<B, 1>,
     conv1_w: Tensor<B, 3>, // [d_model, d_model, 3]
@@ -331,10 +334,10 @@ struct VoxtralWeights<B: Backend> {
     proj_linear_1_w_t: Tensor<B, 2>, // [proj_in, dec_hidden]
     proj_linear_2_w_t: Tensor<B, 2>, // [dec_hidden, dec_hidden]
 
-    token_embd: Tensor<B, 2>, // [vocab, dec_hidden]
-    output_w_t: Tensor<B, 2>, // [dec_hidden, vocab] (UNTIED)
-    dec_blocks: Vec<DecBlock<B>>,
-    dec_norm_w: Tensor<B, 1>,
+    token_embd: Tensor<D, 2>, // [vocab, dec_hidden]
+    output: crate::fast_linear::FastLinear<D>, // dec_hidden -> vocab (UNTIED)
+    dec_blocks: Vec<DecBlock<D>>,
+    dec_norm_w: Tensor<D, 1>,
 }
 
 fn load_1d<B: Backend>(
@@ -514,8 +517,9 @@ pub struct Voxtral<B: Backend> {
     tok: Tokenizer,
     specials: PromptSpecials,
     mel: MelFrontend,
-    w: VoxtralWeights<B>,
+    w: VoxtralWeights<B, Cpu>,
     device: B::Device,
+    dec_device: <Cpu as Backend>::Device,
 }
 
 struct KvLayer<B: Backend> {
@@ -607,8 +611,9 @@ impl<B: Backend> Voxtral<B> {
         let proj_linear_1_w_t = load_linear_t(gguf, "proj.linear_1.weight", hp.proj_in, dh, device)?;
         let proj_linear_2_w_t = load_linear_t(gguf, "proj.linear_2.weight", dh, dh, device)?;
 
-        let token_embd = load_2d(gguf, "dec.token_embd.weight", hp.dec_vocab_size, dh, device)?;
-        let output_w_t = load_linear_t(gguf, "dec.output.weight", dh, hp.dec_vocab_size, device)?;
+        let dec_device = <Cpu as Backend>::Device::default();
+        let token_embd = load_2d(gguf, "dec.token_embd.weight", hp.dec_vocab_size, dh, &dec_device)?;
+        let output = crate::fast_linear::FastLinear::load(gguf, "dec.output.weight", None, dh, hp.dec_vocab_size, &dec_device)?;
 
         let q_out = hp.dec_n_heads * hp.dec_head_dim;
         let kv_out = hp.dec_n_kv_heads * hp.dec_head_dim;
@@ -617,18 +622,18 @@ impl<B: Backend> Voxtral<B> {
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
         for i in 0..hp.dec_n_layers {
             dec_blocks.push(DecBlock {
-                norm_attn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_attn.weight"), dh, device)?,
-                norm_ffn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_ffn.weight"), dh, device)?,
-                attn_q_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.attn.q.weight"), dh, q_out, device)?,
-                attn_k_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.attn.k.weight"), dh, kv_out, device)?,
-                attn_v_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.attn.v.weight"), dh, kv_out, device)?,
-                attn_o_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.attn.o.weight"), q_out, dh, device)?,
-                ffn_gate_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.gate.weight"), dh, im, device)?,
-                ffn_up_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.up.weight"), dh, im, device)?,
-                ffn_down_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.down.weight"), im, dh, device)?,
+                norm_attn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_attn.weight"), dh, &dec_device)?,
+                norm_ffn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_ffn.weight"), dh, &dec_device)?,
+                attn_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.attn.q.weight"), None, dh, q_out, &dec_device)?,
+                attn_k: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.attn.k.weight"), None, dh, kv_out, &dec_device)?,
+                attn_v: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.attn.v.weight"), None, dh, kv_out, &dec_device)?,
+                attn_o: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.attn.o.weight"), None, q_out, dh, &dec_device)?,
+                ffn_gate: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.gate.weight"), None, dh, im, &dec_device)?,
+                ffn_up: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.up.weight"), None, dh, im, &dec_device)?,
+                ffn_down: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.down.weight"), None, im, dh, &dec_device)?,
             });
         }
-        let dec_norm_w = load_1d(gguf, "dec.output_norm.weight", dh, device)?;
+        let dec_norm_w = load_1d(gguf, "dec.output_norm.weight", dh, &dec_device)?;
 
         Ok(Self {
             hp,
@@ -647,11 +652,12 @@ impl<B: Backend> Voxtral<B> {
                 proj_linear_1_w_t,
                 proj_linear_2_w_t,
                 token_embd,
-                output_w_t,
+                output,
                 dec_blocks,
                 dec_norm_w,
             },
             device: device.clone(),
+            dec_device,
         })
     }
 
@@ -708,15 +714,15 @@ impl<B: Backend> Voxtral<B> {
         p.mm(self.w.proj_linear_2_w_t.clone())
     }
 
-    fn embed_tokens(&self, ids: &[i32]) -> Tensor<B, 2> {
-        let idx: Tensor<B, 1, Int> = Tensor::from_data(
+    fn embed_tokens(&self, ids: &[i32]) -> Tensor<Cpu, 2> {
+        let idx: Tensor<Cpu, 1, Int> = Tensor::from_data(
             TensorData::new(ids.iter().map(|&v| v as i64).collect::<Vec<_>>(), [ids.len()]),
-            &self.device,
+            &self.dec_device,
         );
         self.w.token_embd.clone().select(0, idx)
     }
 
-    fn decode_forward(&self, mut x: Tensor<B, 2>, pos_start: usize, kv: &mut [KvLayer<B>]) -> Tensor<B, 1> {
+    fn decode_forward(&self, mut x: Tensor<Cpu, 2>, pos_start: usize, kv: &mut [KvLayer<Cpu>]) -> Tensor<Cpu, 1> {
         let [t, _] = x.dims();
         let n_heads = self.hp.dec_n_heads;
         let n_kv = self.hp.dec_n_kv_heads;
@@ -726,13 +732,13 @@ impl<B: Backend> Voxtral<B> {
 
         for (il, b) in self.w.dec_blocks.iter().enumerate() {
             let y = rms_norm_2d(x.clone(), &b.norm_attn_w, self.hp.dec_rms_norm_eps);
-            let q = y.clone().mm(b.attn_q_w_t.clone()).reshape([t, n_heads, hd]);
-            let k = y.clone().mm(b.attn_k_w_t.clone()).reshape([t, n_kv, hd]);
-            let v = y.mm(b.attn_v_w_t.clone()).reshape([t, n_kv, hd]);
+            let q = b.attn_q.forward(y.clone()).reshape([t, n_heads, hd]);
+            let k = b.attn_k.forward(y.clone()).reshape([t, n_kv, hd]);
+            let v = b.attn_v.forward(y).reshape([t, n_kv, hd]);
 
-            let q = apply_rope_neox(q, pos_start, self.hp.dec_rope_theta, &self.device)
+            let q = apply_rope_neox(q, pos_start, self.hp.dec_rope_theta, &self.dec_device)
                 .swap_dims(0, 1);
-            let k = apply_rope_neox(k, pos_start, self.hp.dec_rope_theta, &self.device)
+            let k = apply_rope_neox(k, pos_start, self.hp.dec_rope_theta, &self.dec_device)
                 .swap_dims(0, 1);
             let v = v.swap_dims(0, 1);
 
@@ -749,20 +755,18 @@ impl<B: Backend> Voxtral<B> {
 
             let mut scores = q.mm(k_rep.swap_dims(1, 2)) * scale;
             if t > 1 {
-                scores = scores + causal_mask(t, t_kv, pos_start, &self.device);
+                scores = scores + causal_mask(t, t_kv, pos_start, &self.dec_device);
             }
             let probs = softmax(scores, 2);
-            let o = probs
-                .mm(v_rep)
-                .swap_dims(0, 1)
-                .reshape([t, n_heads * hd])
-                .mm(b.attn_o_w_t.clone());
+            let o = b.attn_o.forward(
+                crate::contiguous(probs.mm(v_rep).swap_dims(0, 1)).reshape([t, n_heads * hd]),
+            );
             x = x + o;
 
             let y = rms_norm_2d(x.clone(), &b.norm_ffn_w, self.hp.dec_rms_norm_eps);
-            let gate = silu(y.clone().mm(b.ffn_gate_w_t.clone()));
-            let up = y.mm(b.ffn_up_w_t.clone());
-            let ffn = (gate * up).mm(b.ffn_down_w_t.clone());
+            let gate = silu(b.ffn_gate.forward(y.clone()));
+            let up = b.ffn_up.forward(y);
+            let ffn = b.ffn_down.forward(gate * up);
             x = x + ffn;
         }
 
@@ -772,9 +776,7 @@ impl<B: Backend> Voxtral<B> {
             x
         };
         let normed = rms_norm_2d(last, &self.w.dec_norm_w, self.hp.dec_rms_norm_eps);
-        normed
-            .mm(self.w.output_w_t.clone())
-            .reshape([self.hp.dec_vocab_size])
+        self.w.output.forward(normed).reshape([self.hp.dec_vocab_size])
     }
 
     fn build_prompt(&self, n_audio: usize, params: &RunParams) -> Result<(Vec<i32>, usize, usize), SessionError> {
@@ -862,7 +864,8 @@ impl<B: Backend> Session for Voxtral<B> {
             );
             audio_embeds_chunks.push(self.encode_chunk(mel_t));
         }
-        let audio_embeds = Tensor::cat(audio_embeds_chunks, 0);
+        let audio_embeds =
+            crate::to_backend::<2, B, Cpu>(Tensor::cat(audio_embeds_chunks, 0), &self.dec_device);
         let [n_audio_total, _] = audio_embeds.dims();
 
         let (prompt_ids, prefix_len, suffix_len) = self.build_prompt(n_audio_total, params)?;
@@ -892,7 +895,7 @@ impl<B: Backend> Session for Voxtral<B> {
         }
         let prefill_x = Tensor::cat(parts, 0);
 
-        let mut kv: Vec<KvLayer<B>> = (0..self.hp.dec_n_layers)
+        let mut kv: Vec<KvLayer<Cpu>> = (0..self.hp.dec_n_layers)
             .map(|_| KvLayer { k: None, v: None })
             .collect();
 

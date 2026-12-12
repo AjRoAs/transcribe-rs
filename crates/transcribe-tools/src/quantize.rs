@@ -706,36 +706,8 @@ fn main() {
     for name in gguf.tensor_names() {
         let info = gguf.tensor(name).unwrap();
         let f32data = gguf.load_f32(name).unwrap_or_default();
-        let is_2d = info.dims.len() == 2;
-        let quantize = is_2d
-            && !matches!(target, Target::F16)
-            && (info.dims[0] % block_for(target)) == 0;
-        let (ttype, bytes) = if quantize {
-            let qbytes = match target {
-                Target::Q4_0 => quantize_q4_0(&f32data),
-                Target::Q4_1 => quantize_q4_1(&f32data),
-                Target::Q5_0 => quantize_q5_0(&f32data),
-                Target::Q5_1 => quantize_q5_1(&f32data),
-                Target::Q8_0 => quantize_q8_0(&f32data),
-                Target::Q4K => quantize_q4_k(&f32data),
-                Target::Q5K => quantize_q5_k(&f32data),
-                Target::Q6K => quantize_q6_k(&f32data),
-                Target::F16 => Vec::new(),
-            };
-            (target.ggml_type(), qbytes)
-        } else if matches!(target, Target::F16) {
-            let mut b = Vec::with_capacity(f32data.len() * 2);
-            for v in &f32data {
-                b.extend_from_slice(&f16::from_f32(*v).to_le_bytes());
-            }
-            (GgmlType::F16, b)
-        } else {
-            let mut b = Vec::with_capacity(f32data.len() * 4);
-            for v in &f32data {
-                b.extend_from_slice(&v.to_le_bytes());
-            }
-            (GgmlType::F32, b)
-        };
+        let ttype = pick_type(target, &info.dims, info.dtype, cli.keep_1d_f32);
+        let bytes = encode(ttype, &f32data);
         let offset = (data.len() + 31) & !31;
         infos.push((name.to_string(), info.dims.clone(), ttype, offset as u64));
         // pad to 32
@@ -769,6 +741,56 @@ fn main() {
     eprintln!("escrito {} ({mb:.1} MB) [{}]", out_path.display(), cli.r#type);
 }
 
+/// Storage type for one tensor.
+///
+/// 2-D tensors are quantized to `target`; when the row length does not fit a
+/// 256-element K-quant superblock they fall back to the 32-element type of
+/// similar size (as llama.cpp does) instead of being inflated to f32.
+/// Everything else keeps its source precision: an F16 tensor is written as
+/// F16, never widened (`keep_1d_f32` forces 1-D tensors to f32).
+fn pick_type(target: Target, dims: &[usize], src: GgmlType, keep_1d_f32: bool) -> GgmlType {
+    let keep = if matches!(src, GgmlType::F16) && !(keep_1d_f32 && dims.len() == 1) {
+        GgmlType::F16
+    } else {
+        GgmlType::F32
+    };
+    if matches!(target, Target::F16) {
+        return if keep_1d_f32 && dims.len() == 1 { GgmlType::F32 } else { GgmlType::F16 };
+    }
+    if dims.len() != 2 {
+        return keep;
+    }
+    let row = dims[0];
+    if row % block_for(target) == 0 {
+        return target.ggml_type();
+    }
+    if row % 32 != 0 {
+        return keep;
+    }
+    match target {
+        Target::Q4K => GgmlType::Q5_0,
+        Target::Q5K => GgmlType::Q5_1,
+        Target::Q6K => GgmlType::Q8_0,
+        _ => keep,
+    }
+}
+
+/// Serialize `x` as `ttype` (one of the types [`pick_type`] returns).
+fn encode(ttype: GgmlType, x: &[f32]) -> Vec<u8> {
+    match ttype {
+        GgmlType::Q4_0 => quantize_q4_0(x),
+        GgmlType::Q4_1 => quantize_q4_1(x),
+        GgmlType::Q5_0 => quantize_q5_0(x),
+        GgmlType::Q5_1 => quantize_q5_1(x),
+        GgmlType::Q8_0 => quantize_q8_0(x),
+        GgmlType::Q4K => quantize_q4_k(x),
+        GgmlType::Q5K => quantize_q5_k(x),
+        GgmlType::Q6K => quantize_q6_k(x),
+        GgmlType::F16 => x.iter().flat_map(|v| f16::from_f32(*v).to_le_bytes()).collect(),
+        _ => x.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    }
+}
+
 fn block_for(t: Target) -> usize {
     match t {
         Target::Q4_0 | Target::Q4_1 | Target::Q5_0 | Target::Q5_1 | Target::Q8_0 => 32,
@@ -779,6 +801,25 @@ fn block_for(t: Target) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pick_type_falls_back_without_inflating() {
+        use GgmlType as G;
+        let t = |g: G| g.id();
+        // K-quant fits: row length is a multiple of 256.
+        assert_eq!(t(pick_type(Target::Q4K, &[512, 8], G::F16, false)), t(G::Q4K));
+        // Row of 384: no 256 superblock, but 32-element blocks fit.
+        assert_eq!(t(pick_type(Target::Q4K, &[384, 8], G::F16, false)), t(G::Q5_0));
+        assert_eq!(t(pick_type(Target::Q5K, &[384, 8], G::F16, false)), t(G::Q5_1));
+        assert_eq!(t(pick_type(Target::Q6K, &[384, 8], G::F16, false)), t(G::Q8_0));
+        // Nothing fits: keep the source precision, do not widen F16 to F32.
+        assert_eq!(t(pick_type(Target::Q4K, &[80, 8], G::F16, false)), t(G::F16));
+        assert_eq!(t(pick_type(Target::Q8_0, &[80, 8], G::F32, false)), t(G::F32));
+        // Non-2D tensors are never quantized.
+        assert_eq!(t(pick_type(Target::Q8_0, &[384], G::F16, false)), t(G::F16));
+        assert_eq!(t(pick_type(Target::Q8_0, &[384], G::F16, true)), t(G::F32));
+        assert_eq!(t(pick_type(Target::Q8_0, &[3, 80, 384], G::F16, false)), t(G::F16));
+    }
+
     use super::*;
 
     fn make_gguf_single_tensor(name: &str, dims: &[usize], dtype: GgmlType, raw: &[u8]) -> Vec<u8> {

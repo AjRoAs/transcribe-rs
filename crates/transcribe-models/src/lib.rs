@@ -184,6 +184,7 @@ pub use transcribe_core::{
 
 /// Load a model from a GGUF file onto the given backend.
 pub fn load_model(path: &Path, backend: BackendKind) -> Result<Box<dyn Session>, SessionError> {
+    transcribe_core::backend::tune_allocator();
     let gguf = GgufFile::open(path)?;
     let arch = gguf.require_str("general.architecture").map_err(|e| match e {
         GgufError::MissingKey(_) => {
