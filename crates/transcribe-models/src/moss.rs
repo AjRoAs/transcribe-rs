@@ -787,7 +787,7 @@ impl<B: Backend> Moss<B> {
             let v = linear(h, &blk.attn_v_w, &blk.attn_v_b)
                 .reshape([t_enc, nh, hd])
                 .swap_dims(0, 1);
-            let attn = softmax(q.mm(k.swap_dims(1, 2)) * scale, 2);
+            let attn = softmax(q.mm_scaled(k.swap_dims(1, 2), scale), 2);
             let o = attn.mm(v).swap_dims(0, 1).reshape([t_enc, ed]);
             x = x + linear(o, &blk.attn_out_w, &blk.attn_out_b);
 
@@ -882,7 +882,7 @@ impl<B: Backend> Moss<B> {
             let k_rep = repeat_kv(k_all, n_rep);
             let v_rep = repeat_kv(v_all, n_rep);
 
-            let mut scores = q.mm(k_rep.swap_dims(1, 2)) * scale;
+            let mut scores = q.mm_scaled(k_rep.swap_dims(1, 2), scale);
             if t > 1 {
                 let mut mask = vec![0.0f32; t * t_k];
                 for row in 0..t {

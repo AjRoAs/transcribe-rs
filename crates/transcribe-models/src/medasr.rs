@@ -448,7 +448,7 @@ impl<B: Backend> MedAsr<B> {
         let q = q.swap_dims(0, 1);
         let k_t = k.swap_dims(0, 1).swap_dims(1, 2); // [H, hd, T]
         let v = v.swap_dims(0, 1);
-        let scores = softmax(q.mm(k_t) * scale, 2);
+        let scores = softmax(q.mm_scaled(k_t, scale), 2);
         let o = scores.mm(v).swap_dims(0, 1).reshape([t, d]);
         x = x + o.mm(b.attn_o_t.clone());
 

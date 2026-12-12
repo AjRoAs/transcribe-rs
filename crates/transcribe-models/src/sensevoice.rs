@@ -200,7 +200,7 @@ pub(crate) fn sanm_attention<B: Backend>(
     let kh = k.reshape([t, n_heads, head_dim]).swap_dims(0, 1); // [H, T, D_h]
     let vh = v.reshape([t, n_heads, head_dim]).swap_dims(0, 1); // [H, T, D_h]
 
-    let scores = qh.mm(kh.swap_dims(1, 2)) * scale; // [H, T, T]
+    let scores = qh.mm_scaled(kh.swap_dims(1, 2), scale); // [H, T, T]
     let attn = softmax(scores, 2);
     let o = attn.mm(vh); // [H, T, D_h]
     let o = o.swap_dims(0, 1).reshape([t, d_model]);

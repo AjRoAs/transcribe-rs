@@ -6,12 +6,12 @@
 use crate::fast_ops::Mm;
 use std::time::Instant;
 
-use crate::fast_ops::{gelu, silu, softmax};
+use crate::fast_ops::{gelu, softmax};
 use burn::tensor::backend::Backend;
 use transcribe_core::backend::Cpu;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Int, Tensor, TensorData};
+use burn::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
@@ -292,24 +292,19 @@ fn lang_name_for(bcp47: Option<&str>) -> &str {
 struct EncBlock<B: Backend> {
     norm_attn_w: Tensor<B, 1>,
     norm_attn_b: Tensor<B, 1>,
-    attn_q_w_t: Tensor<B, 2>,
-    attn_q_b: Tensor<B, 1>,
-    attn_k_w_t: Tensor<B, 2>,
-    attn_v_w_t: Tensor<B, 2>,
-    attn_v_b: Tensor<B, 1>,
-    attn_out_w_t: Tensor<B, 2>,
-    attn_out_b: Tensor<B, 1>,
+    attn_q: crate::fast_linear::FastLinear<B>,
+    attn_k: crate::fast_linear::FastLinear<B>,
+    attn_v: crate::fast_linear::FastLinear<B>,
+    attn_out: crate::fast_linear::FastLinear<B>,
     norm_ffn_w: Tensor<B, 1>,
     norm_ffn_b: Tensor<B, 1>,
-    fc1_w_t: Tensor<B, 2>,
-    fc1_b: Tensor<B, 1>,
-    fc2_w_t: Tensor<B, 2>,
-    fc2_b: Tensor<B, 1>,
+    fc1: crate::fast_linear::FastLinear<B>,
+    fc2: crate::fast_linear::FastLinear<B>,
 }
 
 struct DecBlock<B: Backend> {
-    norm_attn_w: Tensor<B, 1>,
-    norm_ffn_w: Tensor<B, 1>,
+    norm_attn_w: Vec<f32>,
+    norm_ffn_w: Vec<f32>,
     attn_q: crate::fast_linear::FastLinear<B>,
     attn_k: crate::fast_linear::FastLinear<B>,
     attn_v: crate::fast_linear::FastLinear<B>,
@@ -334,10 +329,10 @@ struct VoxtralWeights<B: Backend, D: Backend> {
     proj_linear_1_w_t: Tensor<B, 2>, // [proj_in, dec_hidden]
     proj_linear_2_w_t: Tensor<B, 2>, // [dec_hidden, dec_hidden]
 
-    token_embd: Tensor<D, 2>, // [vocab, dec_hidden]
+    token_embd: Vec<half::f16>, // [vocab, dec_hidden] row-major, half precision (0.8 GB less than f32)
     output: crate::fast_linear::FastLinear<D>, // dec_hidden -> vocab (UNTIED)
     dec_blocks: Vec<DecBlock<D>>,
-    dec_norm_w: Tensor<D, 1>,
+    dec_norm_w: Vec<f32>,
 }
 
 fn load_1d<B: Backend>(
@@ -431,72 +426,7 @@ fn layer_norm_2d<B: Backend>(
     normed * w.clone().reshape([1, d]) + b.clone().reshape([1, d])
 }
 
-fn rms_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B, 2> {
-    let var = x.clone().powf_scalar(2.0).mean_dim(1);
-    let normed = x / (var + eps).sqrt();
-    let [_, d] = normed.dims();
-    normed * w.clone().reshape([1, d])
-}
-
-fn apply_rope_neox<B: Backend>(
-    x: Tensor<B, 3>,
-    pos_start: usize,
-    rope_theta: f32,
-    device: &B::Device,
-) -> Tensor<B, 3> {
-    let [t, n_heads, head_dim] = x.dims();
-    let half = head_dim / 2;
-    let mut cos_vals = Vec::with_capacity(t * half);
-    let mut sin_vals = Vec::with_capacity(t * half);
-    for p in 0..t {
-        let pos = (pos_start + p) as f64;
-        for i in 0..half {
-            let inv_freq = (rope_theta as f64).powf(-2.0 * (i as f64) / (head_dim as f64));
-            let angle = pos * inv_freq;
-            cos_vals.push(angle.cos() as f32);
-            sin_vals.push(angle.sin() as f32);
-        }
-    }
-    let cos: Tensor<B, 3> = Tensor::from_data(TensorData::new(cos_vals, [t, 1, half]), device);
-    let sin: Tensor<B, 3> = Tensor::from_data(TensorData::new(sin_vals, [t, 1, half]), device);
-
-    let x0 = x.clone().slice([0..t, 0..n_heads, 0..half]);
-    let x1 = x.slice([0..t, 0..n_heads, half..head_dim]);
-    let r0 = x0.clone() * cos.clone() - x1.clone() * sin.clone();
-    let r1 = x0 * sin + x1 * cos;
-    Tensor::cat(vec![r0, r1], 2)
-}
-
-fn repeat_kv<B: Backend>(x: Tensor<B, 3>, n_rep: usize) -> Tensor<B, 3> {
-    if n_rep == 1 {
-        return x;
-    }
-    let [n_kv, seq, hd] = x.dims();
-    x.reshape([n_kv, 1, seq, hd])
-        .repeat_dim(1, n_rep)
-        .reshape([n_kv * n_rep, seq, hd])
-}
-
-fn causal_mask<B: Backend>(
-    t_q: usize,
-    t_kv: usize,
-    pos_offset: usize,
-    device: &B::Device,
-) -> Tensor<B, 3> {
-    let mut mask = vec![0.0f32; t_q * t_kv];
-    for q in 0..t_q {
-        let abs_q = pos_offset + q;
-        for k in 0..t_kv {
-            if k > abs_q {
-                mask[q * t_kv + k] = -1.0e9f32;
-            }
-        }
-    }
-    Tensor::from_data(TensorData::new(mask, [1, t_q, t_kv]), device)
-}
-
-fn argmax_1d<B: Backend>(logits: Tensor<B, 1>) -> i32 {
-    let data: Vec<f32> = logits.into_data().to_vec().unwrap();
+fn argmax_1d(data: &[f32]) -> i32 {
     let mut best_i = 0usize;
     let mut best_v = f32::NEG_INFINITY;
     for (i, &v) in data.iter().enumerate() {
@@ -519,12 +449,39 @@ pub struct Voxtral<B: Backend> {
     mel: MelFrontend,
     w: VoxtralWeights<B, Cpu>,
     device: B::Device,
-    dec_device: <Cpu as Backend>::Device,
+    /// RoPE inverse frequencies of the decoder, one per rotated pair.
+    rope_inv_freq: Vec<f64>,
 }
 
-struct KvLayer<B: Backend> {
-    k: Option<Tensor<B, 3>>, // [n_kv_heads, seq, head_dim]
-    v: Option<Tensor<B, 3>>,
+/// Decoder KV cache of one layer: per KV head, `[seq, head_dim]` row-major,
+/// appended in place every step.
+struct HostKv {
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+}
+
+/// `x / sqrt(mean(x^2) + eps) * w` per row of `dim`.
+fn rms_norm_rows(x: &[f32], dim: usize, w: &[f32], eps: f32) -> Vec<f32> {
+    let mut out = Vec::with_capacity(x.len());
+    for row in x.chunks_exact(dim) {
+        let ms = row.iter().map(|v| v * v).sum::<f32>() / dim as f32;
+        let inv = 1.0 / (ms + eps).sqrt();
+        out.extend(row.iter().zip(w).map(|(v, g)| v * inv * g));
+    }
+    out
+}
+
+fn softmax_row(row: &mut [f32]) {
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f32;
+    for v in row.iter_mut() {
+        *v = (*v - max).exp();
+        sum += *v;
+    }
+    let inv = 1.0 / sum;
+    for v in row.iter_mut() {
+        *v *= inv;
+    }
 }
 
 impl<B: Backend> Voxtral<B> {
@@ -586,24 +543,24 @@ impl<B: Backend> Voxtral<B> {
         let ln_post_w = load_1d(gguf, "enc.ln_post.weight", d, device)?;
         let ln_post_b = load_1d(gguf, "enc.ln_post.bias", d, device)?;
 
+        // Host: 4-bit weights stay packed; device: transposed f32 tensors.
+        let lin = |stem: &str, bias: bool, i: usize, o: usize| {
+            let b = format!("{stem}.bias");
+            crate::fast_linear::FastLinear::<B>::load(gguf, &format!("{stem}.weight"), bias.then_some(b.as_str()), i, o, device)
+        };
         let mut enc_blocks = Vec::with_capacity(hp.enc_n_layers);
         for i in 0..hp.enc_n_layers {
             enc_blocks.push(EncBlock {
                 norm_attn_w: load_1d(gguf, &format!("enc.blocks.{i}.norm_attn.weight"), d, device)?,
                 norm_attn_b: load_1d(gguf, &format!("enc.blocks.{i}.norm_attn.bias"), d, device)?,
-                attn_q_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.q.weight"), d, d, device)?,
-                attn_q_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.q.bias"), d, device)?,
-                attn_k_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.k.weight"), d, d, device)?,
-                attn_v_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.v.weight"), d, d, device)?,
-                attn_v_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.v.bias"), d, device)?,
-                attn_out_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.out.weight"), d, d, device)?,
-                attn_out_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.out.bias"), d, device)?,
+                attn_q: lin(&format!("enc.blocks.{i}.attn.q"), true, d, d)?,
+                attn_k: lin(&format!("enc.blocks.{i}.attn.k"), false, d, d)?,
+                attn_v: lin(&format!("enc.blocks.{i}.attn.v"), true, d, d)?,
+                attn_out: lin(&format!("enc.blocks.{i}.attn.out"), true, d, d)?,
                 norm_ffn_w: load_1d(gguf, &format!("enc.blocks.{i}.norm_ffn.weight"), d, device)?,
                 norm_ffn_b: load_1d(gguf, &format!("enc.blocks.{i}.norm_ffn.bias"), d, device)?,
-                fc1_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.ffn.fc1.weight"), d, ff, device)?,
-                fc1_b: load_1d(gguf, &format!("enc.blocks.{i}.ffn.fc1.bias"), ff, device)?,
-                fc2_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.ffn.fc2.weight"), ff, d, device)?,
-                fc2_b: load_1d(gguf, &format!("enc.blocks.{i}.ffn.fc2.bias"), d, device)?,
+                fc1: lin(&format!("enc.blocks.{i}.ffn.fc1"), true, d, ff)?,
+                fc2: lin(&format!("enc.blocks.{i}.ffn.fc2"), true, ff, d)?,
             });
         }
 
@@ -612,7 +569,27 @@ impl<B: Backend> Voxtral<B> {
         let proj_linear_2_w_t = load_linear_t(gguf, "proj.linear_2.weight", dh, dh, device)?;
 
         let dec_device = <Cpu as Backend>::Device::default();
-        let token_embd = load_2d(gguf, "dec.token_embd.weight", hp.dec_vocab_size, dh, &dec_device)?;
+        let token_embd: Vec<half::f16> = {
+            let v = gguf.load_f32("dec.token_embd.weight")?;
+            if v.len() != hp.dec_vocab_size * dh {
+                return Err(SessionError::Other(format!(
+                    "voxtral: dec.token_embd.weight len {} != {}*{dh}",
+                    v.len(),
+                    hp.dec_vocab_size
+                )));
+            }
+            v.iter().map(|&x| half::f16::from_f32(x)).collect()
+        };
+        let host_1d = |name: &str| -> Result<Vec<f32>, SessionError> {
+            let v = gguf.load_f32(name)?;
+            if v.len() != dh {
+                return Err(SessionError::Other(format!("voxtral: tensor {name} len {} != {dh}", v.len())));
+            }
+            Ok(v)
+        };
+        let rope_inv_freq: Vec<f64> = (0..hp.dec_head_dim / 2)
+            .map(|i| (hp.dec_rope_theta as f64).powf(-2.0 * (i as f64) / (hp.dec_head_dim as f64)))
+            .collect();
         let output = crate::fast_linear::FastLinear::load(gguf, "dec.output.weight", None, dh, hp.dec_vocab_size, &dec_device)?;
 
         let q_out = hp.dec_n_heads * hp.dec_head_dim;
@@ -622,8 +599,8 @@ impl<B: Backend> Voxtral<B> {
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
         for i in 0..hp.dec_n_layers {
             dec_blocks.push(DecBlock {
-                norm_attn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_attn.weight"), dh, &dec_device)?,
-                norm_ffn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_ffn.weight"), dh, &dec_device)?,
+                norm_attn_w: host_1d(&format!("dec.blocks.{i}.norm_attn.weight"))?,
+                norm_ffn_w: host_1d(&format!("dec.blocks.{i}.norm_ffn.weight"))?,
                 attn_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.attn.q.weight"), None, dh, q_out, &dec_device)?,
                 attn_k: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.attn.k.weight"), None, dh, kv_out, &dec_device)?,
                 attn_v: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.attn.v.weight"), None, dh, kv_out, &dec_device)?,
@@ -633,7 +610,7 @@ impl<B: Backend> Voxtral<B> {
                 ffn_down: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.down.weight"), None, im, dh, &dec_device)?,
             });
         }
-        let dec_norm_w = load_1d(gguf, "dec.output_norm.weight", dh, &dec_device)?;
+        let dec_norm_w = host_1d("dec.output_norm.weight")?;
 
         Ok(Self {
             hp,
@@ -657,7 +634,7 @@ impl<B: Backend> Voxtral<B> {
                 dec_norm_w,
             },
             device: device.clone(),
-            dec_device,
+            rope_inv_freq,
         })
     }
 
@@ -680,30 +657,23 @@ impl<B: Backend> Voxtral<B> {
 
         for b in &self.w.enc_blocks {
             let y = layer_norm_2d(x.clone(), &b.norm_attn_w, &b.norm_attn_b, K_ENC_LN_EPS);
-            let q = y.clone().mm(b.attn_q_w_t.clone()) + b.attn_q_b.clone().reshape([1, d_model]);
-            let k = y.clone().mm(b.attn_k_w_t.clone());
-            let v = y.mm(b.attn_v_w_t.clone()) + b.attn_v_b.clone().reshape([1, d_model]);
+            let q = b.attn_q.forward(y.clone());
+            let k = b.attn_k.forward(y.clone());
+            let v = b.attn_v.forward(y);
 
             let q = q.reshape([t_enc, n_heads, head_dim]).swap_dims(0, 1);
             let k = k.reshape([t_enc, n_heads, head_dim]).swap_dims(0, 1);
             let v = v.reshape([t_enc, n_heads, head_dim]).swap_dims(0, 1);
 
-            let scores = q.mm(k.swap_dims(1, 2)) * scale;
+            let scores = q.mm_scaled(k.swap_dims(1, 2), scale);
             let probs = softmax(scores, 2);
-            let o = probs
-                .mm(v)
-                .swap_dims(0, 1)
-                .reshape([t_enc, d_model])
-                .mm(b.attn_out_w_t.clone())
-                + b.attn_out_b.clone().reshape([1, d_model]);
+            let o = b
+                .attn_out
+                .forward(crate::contiguous(probs.mm(v).swap_dims(0, 1)).reshape([t_enc, d_model]));
             x = x + o;
 
             let y = layer_norm_2d(x.clone(), &b.norm_ffn_w, &b.norm_ffn_b, K_ENC_LN_EPS);
-            let ffn = gelu(
-                y.mm(b.fc1_w_t.clone()) + b.fc1_b.clone().reshape([1, self.hp.enc_ffn_dim]),
-            )
-            .mm(b.fc2_w_t.clone())
-                + b.fc2_b.clone().reshape([1, d_model]);
+            let ffn = b.fc2.forward(gelu(b.fc1.forward(y)));
             x = x + ffn;
         }
 
@@ -714,69 +684,150 @@ impl<B: Backend> Voxtral<B> {
         p.mm(self.w.proj_linear_2_w_t.clone())
     }
 
-    fn embed_tokens(&self, ids: &[i32]) -> Tensor<Cpu, 2> {
-        let idx: Tensor<Cpu, 1, Int> = Tensor::from_data(
-            TensorData::new(ids.iter().map(|&v| v as i64).collect::<Vec<_>>(), [ids.len()]),
-            &self.dec_device,
-        );
-        self.w.token_embd.clone().select(0, idx)
+    /// Embedding rows of `ids`, appended to `out`.
+    fn embed_tokens(&self, ids: &[i32], out: &mut Vec<f32>) {
+        let dh = self.hp.dec_hidden;
+        for &id in ids {
+            let row = &self.w.token_embd[id as usize * dh..(id as usize + 1) * dh];
+            out.extend(row.iter().map(|v| v.to_f32()));
+        }
     }
 
-    fn decode_forward(&self, mut x: Tensor<Cpu, 2>, pos_start: usize, kv: &mut [KvLayer<Cpu>]) -> Tensor<Cpu, 1> {
-        let [t, _] = x.dims();
+    /// One decoder pass over `t` new positions starting at `pos_start`,
+    /// entirely on host slices; returns the logits of the last position.
+    ///
+    /// The per-token path used to go through tensors: re-concatenating the
+    /// KV cache, repeating it per query head and rebuilding RoPE tables cost
+    /// more than the 4-bit weight products themselves.
+    fn decode_forward(&self, mut x: Vec<f32>, pos_start: usize, kv: &mut [HostKv]) -> Vec<f32> {
+        use rayon::prelude::*;
+        let dh = self.hp.dec_hidden;
+        let t = x.len() / dh;
         let n_heads = self.hp.dec_n_heads;
         let n_kv = self.hp.dec_n_kv_heads;
         let hd = self.hp.dec_head_dim;
         let n_rep = n_heads / n_kv;
         let scale = 1.0 / (hd as f32).sqrt();
+        let eps = self.hp.dec_rms_norm_eps;
+        let seq = pos_start + t;
 
-        for (il, b) in self.w.dec_blocks.iter().enumerate() {
-            let y = rms_norm_2d(x.clone(), &b.norm_attn_w, self.hp.dec_rms_norm_eps);
-            let q = b.attn_q.forward(y.clone()).reshape([t, n_heads, hd]);
-            let k = b.attn_k.forward(y.clone()).reshape([t, n_kv, hd]);
-            let v = b.attn_v.forward(y).reshape([t, n_kv, hd]);
-
-            let q = apply_rope_neox(q, pos_start, self.hp.dec_rope_theta, &self.dec_device)
-                .swap_dims(0, 1);
-            let k = apply_rope_neox(k, pos_start, self.hp.dec_rope_theta, &self.dec_device)
-                .swap_dims(0, 1);
-            let v = v.swap_dims(0, 1);
-
-            let (k_all, v_all) = match (kv[il].k.take(), kv[il].v.take()) {
-                (Some(pk), Some(pv)) => (Tensor::cat(vec![pk, k], 1), Tensor::cat(vec![pv, v], 1)),
-                _ => (k, v),
-            };
-            let [_, t_kv, _] = k_all.dims();
-            kv[il].k = Some(k_all.clone());
-            kv[il].v = Some(v_all.clone());
-
-            let k_rep = repeat_kv(k_all, n_rep);
-            let v_rep = repeat_kv(v_all, n_rep);
-
-            let mut scores = q.mm(k_rep.swap_dims(1, 2)) * scale;
-            if t > 1 {
-                scores = scores + causal_mask(t, t_kv, pos_start, &self.dec_device);
+        // RoPE (NeoX halves) for the new positions.
+        let half = hd / 2;
+        let mut cos = Vec::with_capacity(t * half);
+        let mut sin = Vec::with_capacity(t * half);
+        for p in 0..t {
+            let pos = (pos_start + p) as f64;
+            for inv in &self.rope_inv_freq {
+                let angle = pos * inv;
+                cos.push(angle.cos() as f32);
+                sin.push(angle.sin() as f32);
             }
-            let probs = softmax(scores, 2);
-            let o = b.attn_o.forward(
-                crate::contiguous(probs.mm(v_rep).swap_dims(0, 1)).reshape([t, n_heads * hd]),
-            );
-            x = x + o;
+        }
+        let rope = |v: &mut [f32], heads: usize| {
+            for (p, row) in v.chunks_exact_mut(heads * hd).enumerate() {
+                let (c, s) = (&cos[p * half..(p + 1) * half], &sin[p * half..(p + 1) * half]);
+                for h in row.chunks_exact_mut(hd) {
+                    let (x0, x1) = h.split_at_mut(half);
+                    for i in 0..half {
+                        let (a, b) = (x0[i], x1[i]);
+                        x0[i] = a * c[i] - b * s[i];
+                        x1[i] = a * s[i] + b * c[i];
+                    }
+                }
+            }
+        };
 
-            let y = rms_norm_2d(x.clone(), &b.norm_ffn_w, self.hp.dec_rms_norm_eps);
-            let gate = silu(b.ffn_gate.forward(y.clone()));
-            let up = b.ffn_up.forward(y);
-            let ffn = b.ffn_down.forward(gate * up);
-            x = x + ffn;
+        for (b, cache) in self.w.dec_blocks.iter().zip(kv.iter_mut()) {
+            let y = rms_norm_rows(&x, dh, &b.norm_attn_w, eps);
+            let mut q = b.attn_q.forward_host(&y, t);
+            let mut k = b.attn_k.forward_host(&y, t);
+            let v = b.attn_v.forward_host(&y, t);
+            rope(&mut q, n_heads);
+            rope(&mut k, n_kv);
+            for g in 0..n_kv {
+                for p in 0..t {
+                    let o = (p * n_kv + g) * hd;
+                    cache.k[g].extend_from_slice(&k[o..o + hd]);
+                    cache.v[g].extend_from_slice(&v[o..o + hd]);
+                }
+            }
+
+            let mut attn = vec![0.0f32; t * n_heads * hd];
+            if t == 1 {
+                let mut scores = vec![0.0f32; seq];
+                for h in 0..n_heads {
+                    let (kg, vg) = (&cache.k[h / n_rep], &cache.v[h / n_rep]);
+                    let qh = &q[h * hd..(h + 1) * hd];
+                    for (sc, kr) in scores.iter_mut().zip(kg.chunks_exact(hd)) {
+                        *sc = crate::fast_linear::dot(qh, kr) * scale;
+                    }
+                    softmax_row(&mut scores);
+                    let out = &mut attn[h * hd..(h + 1) * hd];
+                    for (&pj, vr) in scores.iter().zip(vg.chunks_exact(hd)) {
+                        for (o, &vv) in out.iter_mut().zip(vr) {
+                            *o += pj * vv;
+                        }
+                    }
+                }
+            } else {
+                // Prefill: per head, scores = Q_h K_g^T and out = P V_g as GEMMs.
+                let heads: Vec<Vec<f32>> = (0..n_heads)
+                    .into_par_iter()
+                    .map(|h| {
+                        let (kg, vg) = (&cache.k[h / n_rep], &cache.v[h / n_rep]);
+                        let mut qh = Vec::with_capacity(t * hd);
+                        for p in 0..t {
+                            let o = (p * n_heads + h) * hd;
+                            qh.extend_from_slice(&q[o..o + hd]);
+                        }
+                        let mut scores =
+                            crate::fast_linear::matmul_f32_f32_cpu(&qh, t, hd, kg, seq, None);
+                        for (p, row) in scores.chunks_exact_mut(seq).enumerate() {
+                            let visible = pos_start + p + 1;
+                            for sc in &mut row[..visible] {
+                                *sc *= scale;
+                            }
+                            softmax_row(&mut row[..visible]);
+                            row[visible..].fill(0.0);
+                        }
+                        let mut vt = vec![0.0f32; hd * seq];
+                        for (j, vr) in vg.chunks_exact(hd).enumerate() {
+                            for (d, &vv) in vr.iter().enumerate() {
+                                vt[d * seq + j] = vv;
+                            }
+                        }
+                        crate::fast_linear::matmul_f32_f32_cpu(&scores, t, seq, &vt, hd, None)
+                    })
+                    .collect();
+                for (h, oh) in heads.iter().enumerate() {
+                    for p in 0..t {
+                        let o = (p * n_heads + h) * hd;
+                        attn[o..o + hd].copy_from_slice(&oh[p * hd..(p + 1) * hd]);
+                    }
+                }
+            }
+            let o = b.attn_o.forward_host(&attn, t);
+            for (xv, ov) in x.iter_mut().zip(&o) {
+                *xv += ov;
+            }
+
+            let y = rms_norm_rows(&x, dh, &b.norm_ffn_w, eps);
+            let mut gate = b.ffn_gate.forward_host(&y, t);
+            let up = b.ffn_up.forward_host(&y, t);
+            let act = |(g, &u): (&mut f32, &f32)| *g = *g / (1.0 + (-*g).exp()) * u;
+            if gate.len() >= (1 << 16) {
+                gate.par_iter_mut().zip(up.par_iter()).for_each(act);
+            } else {
+                gate.iter_mut().zip(up.iter()).for_each(act);
+            }
+            let ffn = b.ffn_down.forward_host(&gate, t);
+            for (xv, fv) in x.iter_mut().zip(&ffn) {
+                *xv += fv;
+            }
         }
 
-        let last = if t > 1 {
-            x.slice([t - 1..t, 0..self.hp.dec_hidden])
-        } else {
-            x
-        };
-        let normed = rms_norm_2d(last, &self.w.dec_norm_w, self.hp.dec_rms_norm_eps);
-        self.w.output.forward(normed).reshape([self.hp.dec_vocab_size])
+        let normed = rms_norm_rows(&x[(t - 1) * dh..], dh, &self.w.dec_norm_w, eps);
+        self.w.output.forward_host(&normed, 1)
     }
 
     fn build_prompt(&self, n_audio: usize, params: &RunParams) -> Result<(Vec<i32>, usize, usize), SessionError> {
@@ -821,6 +872,7 @@ impl<B: Backend> Session for Voxtral<B> {
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
+        let run_start = Instant::now();
         if audio.is_empty() {
             return Ok(Transcript::new(String::new()));
         }
@@ -864,9 +916,9 @@ impl<B: Backend> Session for Voxtral<B> {
             );
             audio_embeds_chunks.push(self.encode_chunk(mel_t));
         }
-        let audio_embeds =
-            crate::to_backend::<2, B, Cpu>(Tensor::cat(audio_embeds_chunks, 0), &self.dec_device);
-        let [n_audio_total, _] = audio_embeds.dims();
+        let audio_embeds = crate::host_vec(&Tensor::cat(audio_embeds_chunks, 0));
+        let encode_secs = run_start.elapsed().as_secs_f64();
+        let n_audio_total = audio_embeds.len() / self.hp.dec_hidden;
 
         let (prompt_ids, prefix_len, suffix_len) = self.build_prompt(n_audio_total, params)?;
         let t_prompt = prompt_ids.len();
@@ -883,35 +935,44 @@ impl<B: Backend> Session for Voxtral<B> {
             .min(model_max - t_prompt);
 
         let t0 = Instant::now();
-        let prefix_emb = self.embed_tokens(&prompt_ids[..prefix_len]);
-        let suffix_emb = self.embed_tokens(&prompt_ids[prefix_len + n_audio_total..]);
-        let mut parts = Vec::with_capacity(3);
-        if prefix_len > 0 {
-            parts.push(prefix_emb);
-        }
-        parts.push(audio_embeds);
-        if suffix_len > 0 {
-            parts.push(suffix_emb);
-        }
-        let prefill_x = Tensor::cat(parts, 0);
+        let mut prefill_x = Vec::with_capacity(t_prompt * self.hp.dec_hidden);
+        self.embed_tokens(&prompt_ids[..prefix_len], &mut prefill_x);
+        prefill_x.extend_from_slice(&audio_embeds);
+        self.embed_tokens(&prompt_ids[prefix_len + n_audio_total..], &mut prefill_x);
+        debug_assert_eq!(suffix_len, t_prompt - prefix_len - n_audio_total);
 
-        let mut kv: Vec<KvLayer<Cpu>> = (0..self.hp.dec_n_layers)
-            .map(|_| KvLayer { k: None, v: None })
+        let mut kv: Vec<HostKv> = (0..self.hp.dec_n_layers)
+            .map(|_| HostKv {
+                k: vec![Vec::new(); self.hp.dec_n_kv_heads],
+                v: vec![Vec::new(); self.hp.dec_n_kv_heads],
+            })
             .collect();
 
         let logits = self.decode_forward(prefill_x, 0, &mut kv);
-        let mut next_tok = argmax_1d(logits);
+        let prefill_secs = t0.elapsed().as_secs_f64();
+        let mut next_tok = argmax_1d(&logits);
         let mut generated = Vec::new();
         generated.push(next_tok);
 
         let eos_id = self.specials.eos;
         let mut cur_past = t_prompt;
+        let mut step_x = Vec::with_capacity(self.hp.dec_hidden);
         while next_tok != eos_id && generated.len() < max_new {
-            let step_x = self.embed_tokens(&[next_tok]);
-            let logits = self.decode_forward(step_x, cur_past, &mut kv);
-            next_tok = argmax_1d(logits);
+            step_x.clear();
+            self.embed_tokens(&[next_tok], &mut step_x);
+            let logits = self.decode_forward(step_x.clone(), cur_past, &mut kv);
+            next_tok = argmax_1d(&logits);
             generated.push(next_tok);
             cur_past += 1;
+        }
+        if std::env::var_os("TRANSCRIBE_TIMINGS").is_some() {
+            eprintln!(
+                "voxtral timings: mel+encode={:.0} ms  prefill={:.0} ms ({t_prompt} tokens)  steps={:.0} ms ({})",
+                encode_secs * 1e3,
+                prefill_secs * 1e3,
+                (t0.elapsed().as_secs_f64() - prefill_secs) * 1e3,
+                generated.len() - 1
+            );
         }
         if generated.last() == Some(&eos_id) {
             generated.pop();
@@ -952,30 +1013,23 @@ mod tests {
     }
 
     #[test]
-    fn rope_neox_preserves_norm() {
-        let device = <Cpu as Backend>::Device::default();
-        let x: Tensor<Cpu, 3> = Tensor::from_data(
-            TensorData::new(vec![1.0f32, 2.0, 3.0, 4.0, -1.0, 0.5, 2.5, -0.5], [2, 1, 4]),
-            &device,
-        );
-        let y = apply_rope_neox(x.clone(), 5, 1e6, &device);
-        let nx: Vec<f32> = x.powf_scalar(2.0).sum_dim(2).into_data().to_vec().unwrap();
-        let ny: Vec<f32> = y.powf_scalar(2.0).sum_dim(2).into_data().to_vec().unwrap();
-        for (a, b) in nx.iter().zip(ny.iter()) {
-            assert!((a - b).abs() < 1e-4, "norm mismatch: {a} vs {b}");
-        }
+    fn rms_norm_and_softmax_rows() {
+        let y = rms_norm_rows(&[3.0, 4.0], 2, &[1.0, 2.0], 0.0);
+        let r = (12.5f32).sqrt();
+        assert!((y[0] - 3.0 / r).abs() < 1e-6 && (y[1] - 8.0 / r).abs() < 1e-6);
+        let mut p = [1.0f32, 2.0, 3.0];
+        softmax_row(&mut p);
+        assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-6 && p[2] > p[1] && p[1] > p[0]);
+        assert_eq!(argmax_1d(&p), 2);
     }
 
     #[test]
-    fn layer_norm_and_rms_norm_shapes() {
+    fn layer_norm_shape() {
         let device = <Cpu as Backend>::Device::default();
         let x: Tensor<Cpu, 2> =
             Tensor::from_data(TensorData::new(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2]), &device);
         let w: Tensor<Cpu, 1> = Tensor::from_data(TensorData::new(vec![1.0f32, 1.0], [2]), &device);
         let b: Tensor<Cpu, 1> = Tensor::from_data(TensorData::new(vec![0.0f32, 0.0], [2]), &device);
-        let ln = layer_norm_2d(x.clone(), &w, &b, 1e-5);
-        let rn = rms_norm_2d(x, &w, 1e-5);
-        assert_eq!(ln.dims(), [2, 2]);
-        assert_eq!(rn.dims(), [2, 2]);
+        assert_eq!(layer_norm_2d(x, &w, &b, 1e-5).dims(), [2, 2]);
     }
 }

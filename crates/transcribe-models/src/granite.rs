@@ -449,7 +449,7 @@ impl<B: Backend> ProjBlock<B> {
         let q = q_in.reshape([nb, nq, n_heads, hd]).swap_dims(1, 2);
         let k = k_in.reshape([nb, nk, n_heads, hd]).swap_dims(1, 2);
         let v = v_in.reshape([nb, nk, n_heads, hd]).swap_dims(1, 2);
-        let scores = q.mm(k.swap_dims(2, 3)) * scale;
+        let scores = q.mm_scaled(k.swap_dims(2, 3), scale);
         softmax(scores, 3).mm(v).swap_dims(1, 2).reshape([nb, nq, h])
     }
 

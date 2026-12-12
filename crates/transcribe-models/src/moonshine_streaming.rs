@@ -760,7 +760,7 @@ impl<B: Backend> MoonshineStreaming<B> {
                 .reshape([t, n_heads, head_dim])
                 .swap_dims(0, 1);
 
-            let scores = q.mm(k.swap_dims(1, 2)) * scale + mask;
+            let scores = q.mm_scaled(k.swap_dims(1, 2), scale) + mask;
             let attn = softmax(scores, 2);
             let ctx = attn
                 .mm(v)
@@ -882,7 +882,7 @@ impl<B: Backend> MoonshineStreaming<B> {
                     Some(prev) => Tensor::cat(vec![prev, v_new], 1),
                     None => v_new,
                 };
-                let scores = q.mm(k_all.clone().swap_dims(1, 2)) * scale;
+                let scores = q.mm_scaled(k_all.clone().swap_dims(1, 2), scale);
                 let attn = softmax(scores, 2);
                 let ctx = blk.self_out.forward(
                     attn.mm(v_all.clone()).swap_dims(0, 1).reshape([1, d_model]),
@@ -896,7 +896,7 @@ impl<B: Backend> MoonshineStreaming<B> {
                 let q = blk.cross_q.forward(y)
                     .reshape([1, n_heads, head_dim])
                     .swap_dims(0, 1);
-                let scores = q.mm(cross_k_t[il].clone()) * scale;
+                let scores = q.mm_scaled(cross_k_t[il].clone(), scale);
                 let attn = softmax(scores, 2);
                 let ctx = blk.cross_out.forward(
                     attn.mm(cross_v[il].clone()).swap_dims(0, 1).reshape([1, d_model]),

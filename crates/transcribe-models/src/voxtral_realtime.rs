@@ -745,7 +745,7 @@ impl<B: Backend> VoxtralRealtime<B> {
             let [_, t_kv, _] = k_all.dims();
 
             let mask = sw_causal_mask(t, t_kv, pos_start, k_abs_start, self.hp.enc_sliding_window, &self.device);
-            let scores = q.mm(k_all.swap_dims(1, 2)) * scale + mask;
+            let scores = q.mm_scaled(k_all.swap_dims(1, 2), scale) + mask;
             let probs = softmax(scores, 2);
             let o = probs
                 .mm(v_all)
@@ -811,7 +811,7 @@ impl<B: Backend> VoxtralRealtime<B> {
             let k_rep = repeat_kv(k_all, n_rep);
             let v_rep = repeat_kv(v_all, n_rep);
 
-            let mut scores = q.mm(k_rep.swap_dims(1, 2)) * scale;
+            let mut scores = q.mm_scaled(k_rep.swap_dims(1, 2), scale);
             if t > 1 || (pos_start + t > k_abs_start + self.hp.dec_sliding_window) {
                 scores = scores
                     + sw_causal_mask(t, t_kv, pos_start, k_abs_start, self.hp.dec_sliding_window, &self.device);

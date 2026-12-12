@@ -775,7 +775,7 @@ fn decoder_step<B: Backend>(
                 Some(prev) => Tensor::cat(vec![prev, v_new], 1),
                 None => v_new,
             };
-            let mut scores = q.mm(k_all.clone().swap_dims(1, 2)).mul_scalar(scale);
+            let mut scores = q.mm_scaled(k_all.clone().swap_dims(1, 2), scale);
             if let Some(ref mask) = causal_mask {
                 scores = scores + mask.clone();
             }
@@ -794,7 +794,7 @@ fn decoder_step<B: Backend>(
             let q = linear_2d(h, &blk.cross_q_w_t, &blk.cross_q_b)
                 .reshape([n_tok, n_heads, hd])
                 .swap_dims(0, 1);
-            let scores = q.mm(cross_kv[il].k_t.clone()).mul_scalar(scale);
+            let scores = q.mm_scaled(cross_kv[il].k_t.clone(), scale);
             let out = softmax(scores, 2)
                 .mm(cross_kv[il].v.clone())
                 .swap_dims(0, 1)

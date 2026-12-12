@@ -415,7 +415,7 @@ fn run_block<B: Backend>(
     let q = apply_rope_neox(q, hp.enc_rope_base);
     let k = apply_rope_neox(k, hp.enc_rope_base);
 
-    let attn = softmax(q.mm(k.swap_dims(1, 2)) * scale, 2);
+    let attn = softmax(q.mm_scaled(k.swap_dims(1, 2), scale), 2);
     let o = attn.mm(v).swap_dims(0, 1).reshape([t, d]);
     let x = x + linear(o, &b.attn_out_w, &b.attn_out_b);
 

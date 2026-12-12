@@ -1144,7 +1144,7 @@ impl<B: Backend> Canary<B> {
             };
             self_kv[il] = Some((k_all.clone(), v_all.clone()));
 
-            let mut scores = q.mm(k_all.swap_dims(1, 2)) * scale;
+            let mut scores = q.mm_scaled(k_all.swap_dims(1, 2), scale);
             if let Some(m) = &mask {
                 scores = scores + m.clone();
             }
@@ -1159,7 +1159,7 @@ impl<B: Backend> Canary<B> {
                 .reshape([n_tokens, h, hd])
                 .swap_dims(0, 1);
             let (ref kc_t, ref vc) = cross_kv[il];
-            let scores = q.mm(kc_t.clone()) * scale;
+            let scores = q.mm_scaled(kc_t.clone(), scale);
             let attn = softmax(scores, 2);
             let o = attn.mm(vc.clone()).swap_dims(0, 1).reshape([n_tokens, d]);
             let cross_out = blk.cross_o.forward(o);

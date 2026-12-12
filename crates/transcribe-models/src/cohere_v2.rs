@@ -1608,7 +1608,7 @@ fn run_encoder<B: Backend, D: Backend>(
             let v = h.mm(b.attn_v_w_t.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
             let q = apply_rope(rms_norm_3d(q, &b.attn_q_norm, hp.enc_rms_eps), &cos, &sin);
             let k = apply_rope(rms_norm_3d(k, &b.attn_k_norm, hp.enc_rms_eps), &cos, &sin);
-            let mut scores = q.mm(k.swap_dims(1, 2)).mul_scalar(scale);
+            let mut scores = q.mm_scaled(k.swap_dims(1, 2), scale);
             if let Some(ref mask) = attn_mask {
                 scores = scores + mask.clone();
             }
@@ -1807,7 +1807,7 @@ fn decoder_step<B: Backend, D: Backend>(
             };
             let k_rep = repeat_kv(k_all.clone(), n_rep);
             let v_rep = repeat_kv(v_all.clone(), n_rep);
-            let mut scores = q.mm(k_rep.swap_dims(1, 2)).mul_scalar(scale);
+            let mut scores = q.mm_scaled(k_rep.swap_dims(1, 2), scale);
             if let Some(ref mask) = causal_mask {
                 scores = scores + mask.clone();
             }
@@ -1821,7 +1821,7 @@ fn decoder_step<B: Backend, D: Backend>(
             let h = rms_norm_2d(x.clone(), &b.norm_cross_w, hp.dec_rms_eps);
             let q = b.cross_q.forward(h).reshape([n_tok, nh, hd]).swap_dims(0, 1);
             let q = rms_norm_3d(q, &b.cross_q_norm, hp.dec_rms_eps);
-            let scores = q.mm(cross_kv[il].k_t.clone()).mul_scalar(scale);
+            let scores = q.mm_scaled(cross_kv[il].k_t.clone(), scale);
             let out = softmax(scores, 2).mm(cross_kv[il].v.clone()).swap_dims(0, 1).reshape([n_tok, nh * hd]);
             x = x + b.cross_o.forward(out);
         }

@@ -475,7 +475,7 @@ impl<B: Backend> ProjBlock<B> {
         let q = self.cross_q.forward_3d(qn).reshape([nb, nq, n_heads, hd]).swap_dims(1, 2);
         let k = self.cross_k.forward_3d(kv.clone()).reshape([nb, nk, n_heads, hd]).swap_dims(1, 2);
         let v = self.cross_v.forward_3d(kv.clone()).reshape([nb, nk, n_heads, hd]).swap_dims(1, 2);
-        let scores = q.mm(k.swap_dims(2, 3)) * scale;
+        let scores = q.mm_scaled(k.swap_dims(2, 3), scale);
         let attn = softmax(scores, 3).mm(v).swap_dims(1, 2).reshape([nb, nq, h]);
         let query = query + self.cross_o.forward_3d(attn);
 

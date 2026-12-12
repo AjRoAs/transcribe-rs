@@ -262,7 +262,7 @@ impl<B: Backend> Qwen3Decoder<B> {
             let k_rep = repeat_kv(k_all, n_rep);
             let v_rep = repeat_kv(v_all, n_rep);
 
-            let mut scores = q.mm(k_rep.swap_dims(1, 2)) * scale;
+            let mut scores = q.mm_scaled(k_rep.swap_dims(1, 2), scale);
             if let Some(ref m) = mask {
                 scores = scores + m.clone();
             }
@@ -712,7 +712,7 @@ impl<B: Backend> Qwen3Asr<B> {
             let v = (xn.mm(blk.attn_v_w_t.clone()) + blk.attn_v_b.clone().unsqueeze::<2>())
                 .reshape([t_enc, nh, hd])
                 .swap_dims(0, 1);
-            let attn = softmax(q.mm(k.swap_dims(1, 2)) * scale, 2);
+            let attn = softmax(q.mm_scaled(k.swap_dims(1, 2), scale), 2);
             let o = attn
                 .mm(v)
                 .swap_dims(0, 1)

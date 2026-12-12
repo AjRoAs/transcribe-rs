@@ -474,6 +474,20 @@ impl GgufFile {
         Ok(out)
     }
 
+    /// 4-bit block-affine view of a tensor stored as Q4_0, Q4_1 or Q4_K, or
+    /// `None` for any other type (or an element count that is not a multiple
+    /// of 32). Lets hosts keep such weights at ~0.75 byte each instead of
+    /// widening them.
+    pub fn load_q4_blocks(&self, name: &str) -> Result<Option<Q4Blocks>, GgufError> {
+        let t = self
+            .tensor(name)
+            .ok_or_else(|| GgufError::UnknownTensor(name.to_string()))?;
+        if t.n_elements() % 32 != 0 {
+            return Ok(None);
+        }
+        Ok(q4_blocks_from_bytes(t.dtype, self.tensor_bytes(name)?))
+    }
+
     /// Load a 2-D weight tensor as f32 with optional transpose semantics
     /// (ggml stores row-major; many families want [out, in]).
     pub fn load_matrix(&self, name: &str) -> Result<(Vec<f32>, usize, usize), GgufError> {
@@ -556,6 +570,82 @@ impl<'a> Reader<'a> {
         a.copy_from_slice(s);
         Ok(i64::from_le_bytes(a))
     }
+}
+
+/// A tensor as 32-element blocks of 4-bit codes:
+/// `w[i] = scale[i / 32] * code(i) - offset[i / 32]`.
+///
+/// `codes` holds 16 bytes per block; byte `j` carries element `j` in its low
+/// nibble and element `j + 16` in its high nibble.
+#[derive(Debug, Clone, Default)]
+pub struct Q4Blocks {
+    pub codes: Vec<u8>,
+    pub scale: Vec<f32>,
+    pub offset: Vec<f32>,
+}
+
+impl Q4Blocks {
+    /// Dequantize elements `start..start + out.len()` (both multiples of 32).
+    pub fn dequantize_into(&self, start: usize, out: &mut [f32]) {
+        debug_assert!(start % 32 == 0 && out.len() % 32 == 0);
+        let b0 = start / 32;
+        for (bi, blk) in out.chunks_exact_mut(32).enumerate() {
+            let b = b0 + bi;
+            let (sc, off) = (self.scale[b], self.offset[b]);
+            let codes = &self.codes[b * 16..b * 16 + 16];
+            for j in 0..16 {
+                blk[j] = sc * (codes[j] & 0x0F) as f32 - off;
+                blk[j + 16] = sc * (codes[j] >> 4) as f32 - off;
+            }
+        }
+    }
+}
+
+fn q4_blocks_from_bytes(dtype: GgmlType, bytes: &[u8]) -> Option<Q4Blocks> {
+    let mut q = Q4Blocks::default();
+    match dtype {
+        GgmlType::Q4_0 => {
+            for b in bytes.chunks_exact(18) {
+                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+                q.codes.extend_from_slice(&b[2..18]);
+                q.scale.push(d);
+                q.offset.push(8.0 * d);
+            }
+        }
+        GgmlType::Q4_1 => {
+            for b in bytes.chunks_exact(20) {
+                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+                let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
+                q.codes.extend_from_slice(&b[4..20]);
+                q.scale.push(d);
+                q.offset.push(-m);
+            }
+        }
+        GgmlType::Q4K => {
+            for b in bytes.chunks_exact(144) {
+                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+                let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
+                let scales = &b[4..16];
+                let qs = &b[16..144];
+                for j in 0..4 {
+                    // 32 bytes: low nibbles are sub-block 2j, high nibbles 2j+1.
+                    let pair = &qs[j * 32..j * 32 + 32];
+                    for (half, shift) in [(0usize, 0u32), (1, 4)] {
+                        let (sc, m) = get_scale_min_k4(2 * j + half, scales);
+                        q.scale.push(d * sc as f32);
+                        q.offset.push(dmin * m as f32);
+                        for t in 0..16 {
+                            let lo = (pair[t] >> shift) & 0x0F;
+                            let hi = (pair[t + 16] >> shift) & 0x0F;
+                            q.codes.push(lo | (hi << 4));
+                        }
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(q)
 }
 
 // ---- dequantization (mirrors ggml-quants.c) ----------------------------
@@ -821,6 +911,51 @@ mod tests {
     fn f16_roundtrip() {
         let x = f16::from_f32(1.5);
         assert_eq!(x.to_f32(), 1.5);
+    }
+
+    #[test]
+    fn q4_blocks_match_dequantization() {
+        let rnd = |n: usize, seed: u32| -> Vec<u8> {
+            let mut x = seed;
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (x >> 24) as u8
+                })
+                .collect()
+        };
+        // Small positive f16 scales so every value stays finite.
+        let fix = |bytes: &mut [u8], block: usize, n_f16: usize| {
+            for b in bytes.chunks_exact_mut(block) {
+                for h in 0..n_f16 {
+                    let v = f16::from_f32(0.01 + (b[2 * h] as f32) / 1000.0).to_le_bytes();
+                    b[2 * h] = v[0];
+                    b[2 * h + 1] = v[1];
+                }
+            }
+        };
+        for (dtype, block, n_f16, per) in [
+            (GgmlType::Q4_0, 18usize, 1usize, 32usize),
+            (GgmlType::Q4_1, 20, 2, 32),
+            (GgmlType::Q4K, 144, 2, 256),
+        ] {
+            let mut bytes = rnd(block * 5, 7 + block as u32);
+            fix(&mut bytes, block, n_f16);
+            let mut want = Vec::new();
+            match dtype {
+                GgmlType::Q4_0 => dequant_q4_0(&bytes, &mut want),
+                GgmlType::Q4_1 => dequant_q4_1(&bytes, &mut want),
+                _ => dequant_q4_k(&bytes, &mut want),
+            }
+            assert_eq!(want.len(), per * 5);
+            let q = q4_blocks_from_bytes(dtype, &bytes).expect("4-bit type");
+            let mut got = vec![0.0f32; want.len()];
+            q.dequantize_into(0, &mut got);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!((g - w).abs() <= 1e-5 * w.abs().max(1.0), "{dtype:?} elem {i}: {g} vs {w}");
+            }
+        }
+        assert!(q4_blocks_from_bytes(GgmlType::Q8_0, &[0u8; 34]).is_none());
     }
 
     #[test]

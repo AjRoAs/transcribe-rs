@@ -646,7 +646,7 @@ fn mha_attend<B: Backend>(
 ) -> Tensor<B, 2> {
     let [n_heads, t_q, _] = q.dims();
     let scale = 1.0 / (head_dim as f32).sqrt();
-    let mut scores = q.mm(k.swap_dims(1, 2)) * scale;
+    let mut scores = q.mm_scaled(k.swap_dims(1, 2), scale);
     if let Some(m) = mask {
         scores = scores + m;
     }

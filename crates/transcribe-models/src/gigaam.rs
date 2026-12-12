@@ -1156,7 +1156,7 @@ impl<B: Backend> Gigaam<B> {
             let v = (y.mm(b.attn_v_t.clone()) + b.attn_v_b.clone().unsqueeze_dim::<2>(0))
                 .reshape([t_enc, n_heads, hd])
                 .swap_dims(0, 1);
-            let scores = softmax(q.mm(k_t) * scale, 2);
+            let scores = softmax(q.mm_scaled(k_t, scale), 2);
             let o = scores.mm(v).swap_dims(0, 1).reshape([t_enc, d]);
             let o = o.mm(b.attn_out_t.clone()) + b.attn_out_b.clone().unsqueeze_dim::<2>(0);
             x = x + o;
@@ -1300,7 +1300,7 @@ impl<B: Backend> Gigaam<B> {
                 let g_in = sigmoid(vg.clone().slice([0..t_s, dv..2 * dv]));
                 let g_out = sigmoid(vg.slice([0..t_s, 2 * dv..3 * dv]));
                 let v = (v_raw * g_in).reshape([t_s, h_cnt, vdim]).swap_dims(0, 1);
-                let scores = softmax(q.mm(k_t) * scale, 2);
+                let scores = softmax(q.mm_scaled(k_t, scale), 2);
                 let o = scores.mm(v).swap_dims(0, 1).reshape([t_s, dv]) * g_out;
                 let o = o.mm(lw.attn_out_w_t.clone()) + lw.attn_out_b.clone().unsqueeze_dim::<2>(0);
                 x = x + o;

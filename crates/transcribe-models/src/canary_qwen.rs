@@ -386,7 +386,7 @@ impl<B: Backend> CanaryQwen<B> {
 
             let k_rep = repeat_kv(k_all, n_rep);
             let v_rep = repeat_kv(v_all, n_rep);
-            let mut scores = q.mm(k_rep.swap_dims(1, 2)) * scale;
+            let mut scores = q.mm_scaled(k_rep.swap_dims(1, 2), scale);
             if let Some(m) = &mask {
                 scores = scores + m.clone();
             }

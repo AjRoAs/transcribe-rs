@@ -381,7 +381,7 @@ impl<B: Backend> FunasrNano<B> {
             let v = (y.mm(blk.attn_v_w_t.clone()) + blk.attn_v_b.clone().unsqueeze::<2>())
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
-            let attn = softmax(q.mm(k.swap_dims(1, 2)) * scale, 2);
+            let attn = softmax(q.mm_scaled(k.swap_dims(1, 2), scale), 2);
             let o = attn
                 .mm(v)
                 .swap_dims(0, 1)

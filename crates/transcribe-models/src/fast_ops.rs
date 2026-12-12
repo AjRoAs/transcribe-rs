@@ -44,6 +44,66 @@ fn use_fast<const D: usize, B: Backend>(x: &Tensor<B, D>) -> bool {
     is_cpu_backend::<B>() && x.dims().iter().product::<usize>() >= MIN_PAR_ELEMS
 }
 
+/// `dst[i] = exp(src[i] - max)`; returns the sum of `dst`.
+///
+/// Attention softmax over `[heads, T, T]` is tens of millions of `exp` per
+/// layer; the AVX2 path evaluates eight at a time (Cephes `expf` polynomial,
+/// relative error ~1e-7) instead of calling libm per element.
+pub(crate) fn exp_shifted(dst: &mut [f32], src: &[f32], max: f32) -> f32 {
+    let mut done = 0;
+    let mut sum = 0.0f32;
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: AVX2 and FMA were detected at run time.
+        (done, sum) = unsafe { exp_shifted_avx2(dst, src, max) };
+    }
+    for (o, &a) in dst[done..].iter_mut().zip(&src[done..]) {
+        *o = (a - max).exp();
+        sum += *o;
+    }
+    sum
+}
+
+/// Vector body of [`exp_shifted`]; returns how many elements it wrote and
+/// their sum. Arguments `<= -87.3` (masked scores) give exactly 0.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_shifted_avx2(dst: &mut [f32], src: &[f32], max: f32) -> (usize, f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len()) / 8 * 8;
+    let vmax = _mm256_set1_ps(max);
+    let lo = _mm256_set1_ps(-87.3);
+    let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    let ln2_hi = _mm256_set1_ps(0.693_359_4);
+    let ln2_lo = _mm256_set1_ps(-2.121_944_4e-4);
+    let one = _mm256_set1_ps(1.0);
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0;
+    while i < n {
+        let x = _mm256_sub_ps(_mm256_loadu_ps(src.as_ptr().add(i)), vmax);
+        let keep = _mm256_cmp_ps(x, lo, _CMP_GT_OQ);
+        let x = _mm256_max_ps(x, lo);
+        let k = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        let r = _mm256_fnmadd_ps(k, ln2_lo, _mm256_fnmadd_ps(k, ln2_hi, x));
+        let mut p = _mm256_set1_ps(1.987_569_1e-4);
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.398_199_9e-3));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.333_452e-3));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.166_579_6e-2));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.666_666_5e-1));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5));
+        let y = _mm256_add_ps(_mm256_fmadd_ps(p, _mm256_mul_ps(r, r), r), one);
+        let pow2 = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127)), 23);
+        let e = _mm256_and_ps(_mm256_mul_ps(y, _mm256_castsi256_ps(pow2)), keep);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), e);
+        acc = _mm256_add_ps(acc, e);
+        i += 8;
+    }
+    let s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    (n, _mm_cvtss_f32(s))
+}
+
 /// Softmax along `dim` (fast path when `dim` is the last axis).
 pub(crate) fn softmax<const D: usize, B: Backend>(x: Tensor<B, D>, dim: usize) -> Tensor<B, D> {
     if dim != D - 1 || !use_fast(&x) {
@@ -58,11 +118,7 @@ pub(crate) fn softmax<const D: usize, B: Backend>(x: Tensor<B, D>, dim: usize) -
         out.par_chunks_mut(blk).zip(src.par_chunks(blk)).for_each(|(ob, sb)| {
             for (o, s) in ob.chunks_mut(len).zip(sb.chunks(len)) {
                 let max = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0f32;
-                for (o, &a) in o.iter_mut().zip(s) {
-                    *o = (a - max).exp();
-                    sum += *o;
-                }
+                let sum = exp_shifted(o, s, max);
                 let inv = 1.0 / sum;
                 o.iter_mut().for_each(|o| *o *= inv);
             }
@@ -123,12 +179,20 @@ fn collect_mats(v: ndarray::ArrayViewD<'_, f32>, out: &mut Vec<MatRef>) {
 /// encoder-sized products). Other backends, and broadcast batch dims, go to
 /// burn.
 pub(crate) fn matmul<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tensor<B, D>) -> Tensor<B, D> {
+    matmul_scaled(a, b, 1.0)
+}
+
+/// `(a @ b) * scale`. On the host the factor rides along in the GEMM, which
+/// is free; as a separate pass over `[heads, T, T]` attention scores it was
+/// a single-threaded sweep of tens of millions of elements per layer.
+pub(crate) fn matmul_scaled<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tensor<B, D>, scale: f32) -> Tensor<B, D> {
+    let post = |t: Tensor<B, D>| if scale == 1.0 { t } else { t * scale };
     let (ad, bd) = (a.dims(), b.dims());
     if std::any::TypeId::of::<B>() == std::any::TypeId::of::<transcribe_core::backend::Gpu>() {
-        return crate::gpu_mm::matmul_dyn(a, b);
+        return post(crate::gpu_mm::matmul_dyn(a, b));
     }
     if D < 2 || !is_cpu_backend::<B>() || ad[D - 1] != bd[D - 2] {
-        return a.matmul(b);
+        return post(a.matmul(b));
     }
     // Batch dims must match, or one side must be a single matrix shared by all.
     let (na, nb): (usize, usize) = (ad[..D - 2].iter().product(), bd[..D - 2].iter().product());
@@ -137,12 +201,12 @@ pub(crate) fn matmul<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tensor<B, D
     } else if na == 1 {
         bd
     } else {
-        return a.matmul(b);
+        return post(a.matmul(b));
     };
     let (m, k, n) = (ad[D - 2], ad[D - 1], bd[D - 1]);
     let batches = na.max(nb);
     if batches * m * k * n == 0 {
-        return a.matmul(b);
+        return post(a.matmul(b));
     }
     let device = a.device();
     let mut out = vec![0.0f32; batches * m * n];
@@ -162,7 +226,7 @@ pub(crate) fn matmul<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tensor<B, D
                         dst.as_mut_ptr(), 1, n as isize, false,
                         x.ptr, x.cs, x.rs,
                         y.ptr, y.cs, y.rs,
-                        0.0f32, 1.0f32,
+                        0.0f32, scale,
                         false, false, false,
                         par,
                     );
@@ -274,12 +338,18 @@ pub(crate) fn shaw_rel_shift<B: Backend>(bd: Tensor<B, 4>, ctx: usize) -> Tensor
 /// `a.mm(b)`: [`matmul`] as a method, so model code keeps its chaining style.
 pub(crate) trait Mm {
     fn mm(self, rhs: Self) -> Self;
+    /// `self.mm(rhs) * scale`, see [`matmul_scaled`].
+    fn mm_scaled(self, rhs: Self, scale: f32) -> Self;
 }
 
 impl<const D: usize, B: Backend> Mm for Tensor<B, D> {
     #[inline]
     fn mm(self, rhs: Self) -> Self {
         matmul(self, rhs)
+    }
+    #[inline]
+    fn mm_scaled(self, rhs: Self, scale: f32) -> Self {
+        matmul_scaled(self, rhs, scale)
     }
 }
 
@@ -621,6 +691,33 @@ mod tests {
         // Few rows: delegated to burn.
         let (a, b) = (g(t([3, 20], 69), &dev), g(t([20, 50], 70), &dev));
         assert!(diff(matmul(a.clone(), b.clone()), a.matmul(b)) < 1e-3);
+    }
+
+    #[test]
+    fn exp_shifted_matches_libm() {
+        let src: Vec<f32> = (0..1003).map(|i| -(i as f32) * 0.09 + ((i * 7 % 13) as f32) * 0.01).collect();
+        let max = src.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut got = vec![0.0f32; src.len()];
+        let sum = exp_shifted(&mut got, &src, max);
+        let mut want_sum = 0.0f32;
+        for (g, &a) in got.iter().zip(&src) {
+            let w = (a - max).exp();
+            want_sum += w;
+            assert!((g - w).abs() <= 4e-7 * w + 1e-37, "exp({}) = {g}, want {w}", a - max);
+        }
+        assert!((sum - want_sum).abs() <= 1e-5 * want_sum);
+        // Masked scores vanish exactly.
+        let mut m = [1.0f32; 8];
+        exp_shifted(&mut m, &[0.0, -1.0e9, f32::NEG_INFINITY, -100.0, 0.0, 0.0, 0.0, 0.0], 0.0);
+        assert_eq!(&m[..5], &[1.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn matmul_scaled_matches_separate_scale() {
+        let (q, k) = (t([3, 5, 8], 81), t([3, 8, 6], 82));
+        let want: Vec<f32> = (q.clone().matmul(k.clone()) * 0.25).into_data().into_vec().unwrap();
+        let got: Vec<f32> = matmul_scaled(q, k, 0.25).into_data().into_vec().unwrap();
+        assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-5));
     }
 
     #[test]
