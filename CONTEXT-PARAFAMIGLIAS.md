@@ -42,14 +42,26 @@ Reglas:
   `require_str`, `tensor(name) -> Option<&TensorInfo>`, `tensor_bytes`,
   `load_f32(name) -> Result<Vec<f32>>` (dequantiza F32/F16/BF16/Q4_0/Q4_1/
   Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K), `load_matrix(name) ->
-  Result<(Vec<f32>, rows, cols)>`.
+  Result<(Vec<f32>, rows, cols)>`, `load_q4_blocks(name)` (Q4_0/Q4_1/Q4_K
+  empaquetados para los kernels enteros), `override_tensor_f32` (sustituye un
+  tensor en memoria; lo usa LoRA) y `GgufWriter` (escribe GGUF v3).
+- `src/lora.rs`: `LoraAdapter` (lee GGUF y PEFT safetensors, `save`),
+  `LoraPair::{delta, from_delta}` (SVD aleatorizada), `GgufFile::apply_lora`.
+- `src/stream.rs`: `Streamer` (texto confirmado + tentativo) para cualquier
+  `Session`; usa `Session::native_stream()` si el modelo hace streaming propio.
+- `src/prompting.rs` (`terms`, `fit_terms_and_context`, `check_plain_text`) y
+  `src/phrase_boost.rs` (Aho-Corasick para decoders greedy): vocabulario y
+  prompts compartidos entre familias.
 - `src/session.rs`: `RunParams` (task/language/prompt/timestamps/max_tokens/
   temperature/beam_width/repetition_penalty/suppress_blank/pad_to_seconds/
-  phrases), `Task`, `TimestampKind`, `Transcript{text,segments,language,
+  prefix/condition_on_prev/phrases), `Task{Transcribe,Translate,Instruct}`, `TimestampKind`, `Transcript{text,segments,language,
   tokens_per_second,decode_secs}`, `Segment{start,end,text,words,speaker}`,
   `Word{start,end,text}`, `SessionError{Gguf,UnknownArch,Unsupported,Other}`,
-  trait `Session{arch,run,supports}`, trait `StreamSession{feed,flush}`,
-  `Feature{Pnc,Itn,Diarization,Timestamps,Prompting,Streaming}`,
+  trait `Session{arch,run,supports,native_stream}`, trait
+  `StreamSession{feed,flush,append_only}`,
+  `Feature{Pnc,Itn,Diarization,Timestamps,Prompting,Streaming,Vocabulary,
+  Instruct,Prefix}` (declara en `supports()` lo que tu familia honra: la CLI
+  avisa o falla según eso),
   `stamp_result(f, n_tokens)`.
 - `src/backend.rs`: `Cpu = NdArray<f32>`, `Gpu = Wgpu<f32,i32>`,
   `BackendKind`, `list_devices`, `pick_backend`.
@@ -95,3 +107,19 @@ struct.
    qué se saltó.
 4. Decisiones y desviaciones respecto al C++ (y por qué).
 5. Pendientes que necesite el integrador (helpers de core, CLI, docs).
+
+## Rendimiento: lo que ya existe (no lo reinventes)
+- `fast_linear.rs`: `FastLinear` (CPU: pesos F16/F32/Q4 en host con Rayon y
+  AVX2/AVX-512; GPU: pesos contiguos en el dispositivo). Cárgalo con
+  `FastLinear::load`; `forward_host` para pasos de decoder.
+- `fast_ops.rs`: `matmul`, `mm`/`mm_scaled`, `softmax`, `gelu`, `attention_heads`
+  (atención fusionada), `conv2d_host`; `gpu_mm.rs`: matmul WGSL propio como
+  operación de fusión. Los decoders autoregresivos corren en host aunque el
+  encoder vaya en GPU (`host_vec`, `with_host_array`).
+- Variables de entorno de A/B: `TRANSCRIBE_GPU_MM=burn`, `TRANSCRIBE_NO_AVX512`,
+  `TRANSCRIBE_TIMINGS=1`, `TRANSCRIBE_GPU_MEMORY=subslices`,
+  `TRANSCRIBE_GPU_CONV=direct`, `TRANSCRIBE_ATTENTION=split`,
+  `TRANSCRIBE_MALLOC=default`, `CUBECL_WGPU_MAX_TASKS`.
+- Verificación: compara siempre contra el binario release de transcribe.cpp en
+  clips cortos Y largos (>30 s); `product-names.wav`, `death.wav`,
+  `cj-swimming-drop.wav` destaparon bugs que los clips cortos no.

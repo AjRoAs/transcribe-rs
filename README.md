@@ -34,6 +34,18 @@ cargo build --release
 ```
 
 
+## Quantize
+
+```bash
+./target/release/transcribe-quantize models/whisper-tiny-F16.gguf -t q4_k_m -o whisper-tiny-q4km.gguf
+```
+
+Presets: `f16 q4_0 q4_1 q5_0 q5_1 q8_0 q6_k q5_k_m q4_k_m`. Each tensor's role (linear, embedding, conv, norm...) picks its type as in transcribe.cpp's policy, so the output also loads there; K-quants fall back to Q8_0 when a row does not fit a 256 block.
+
+## Performance
+
+CPU: `gemm` crate matmul, F16/Q4 host linears with Rayon and AVX2 / AVX-512 VNNI integer kernels, fused attention, decoders on the host. GPU (wgpu / Vulkan): custom WGSL matmul registered as a fusion op, fused attention kernel, conv rewrites, decoders on the host. Both match transcribe.cpp's text on the tested clips (CPU and GPU). On the dev machine (Ryzen, 20 threads, Radeon 880M) `voxtral-q4` takes about 6 s on 11 s of audio on CPU (C++: 5.2 s) and about 6 s on GPU (C++: 2.6 s); most other models run within 1.2-2x of C++ on GPU and at or near parity on CPU. Numbers vary with the machine; measure with `transcribe-bench`. A/B switches and internals: `CONTEXT-PARAFAMIGLIAS.md`.
+
 ## Streaming and interim results
 
 ```bash
