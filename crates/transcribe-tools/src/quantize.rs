@@ -168,7 +168,13 @@ fn block_size(t: GgmlType) -> usize {
 }
 
 /// Target type of one tensor under a preset.
-fn resolve_target_type(preset: &Preset, name: &str, ne0: usize, arch: &str) -> GgmlType {
+fn resolve_target_type(preset: &Preset, name: &str, dims: &[usize], arch: &str) -> GgmlType {
+    let ne0 = dims.first().copied().unwrap_or(1);
+    // Vectors (norm scales, biases) and convolution kernels of families the
+    // reference tool does not know stay F32.
+    if dims.len() == 1 || name.starts_with("fe.conv.") || name.starts_with("pos_conv.") {
+        return GgmlType::F32;
+    }
     let fit = |mut target: GgmlType| {
         if ne0 % block_size(target) != 0 {
             target = preset.linear_fallback;
@@ -776,7 +782,7 @@ fn main() {
 
     let mut counts: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
     for info in &gguf.tensors {
-        let ttype = resolve_target_type(preset, &info.name, info.dims.first().copied().unwrap_or(1), &arch);
+        let ttype = resolve_target_type(preset, &info.name, &info.dims, &arch);
         // Same type as the source: copy the bytes, never re-encode.
         let bytes = if ttype.id() == info.dtype.id() {
             gguf.tensor_bytes(&info.name).expect("tensor").to_vec()
@@ -821,7 +827,7 @@ mod tests {
         let (q4, q6, q80) = (find_preset("Q4_K_M").unwrap(), find_preset("q6_k").unwrap(), find_preset("q8_0").unwrap());
         assert_eq!(find_preset("q4_k").unwrap().name, "q4_k_m");
         assert!(find_preset("q3_k").is_none());
-        let t = |p: &Preset, name: &str, ne0: usize| id(resolve_target_type(p, name, ne0, "whisper"));
+        let t = |p: &Preset, name: &str, ne0: usize| id(resolve_target_type(p, name, &[ne0, 8], "whisper"));
         // Linears: K-quant when the row fits a 256 block, Q8_0 otherwise,
         // F16 when not even a 32 block fits.
         assert_eq!(t(q4, "enc.blocks.0.ffn.fc1.weight", 512), id(G::Q4K));
@@ -842,8 +848,15 @@ mod tests {
         assert_eq!(t(q4, "enc.blocks.3.conv.pointwise1.weight", 512), id(G::Q4K));
         // cohere_v2 only: FFN down projections one step up.
         let name = "dec.blocks.0.ffn.down_proj.weight";
-        assert_eq!(id(resolve_target_type(q4, name, 512, "cohere_v2")), id(G::Q5K));
-        assert_eq!(id(resolve_target_type(q4, name, 512, "cohere")), id(G::Q4K));
+        assert_eq!(id(resolve_target_type(q4, name, &[512, 8], "cohere_v2")), id(G::Q5K));
+        assert_eq!(id(resolve_target_type(q4, name, &[512, 8], "cohere")), id(G::Q4K));
+        // wav2vec2: vectors and conv kernels stay F32, matrices quantize.
+        let w = |name: &str, dims: &[usize]| id(resolve_target_type(q4, name, dims, "wav2vec2"));
+        assert_eq!(w("enc.norm.weight", &[768]), id(G::F32));
+        assert_eq!(w("pos_conv.weight", &[128, 48, 768]), id(G::F32));
+        assert_eq!(w("fe.conv.3.weight", &[3, 512, 512]), id(G::F32));
+        assert_eq!(w("enc.blocks.0.ffn.fc1.weight", &[768, 3072]), id(G::Q4K));
+        assert_eq!(w("enc.blocks.0.attn.out.weight", &[768, 768]), id(G::Q8_0));
         // gigaam stage projections take the attention-output bump.
         assert_eq!(t(q4, "enc.stages.1.proj_out.weight", 512), id(G::Q8_0));
         assert_eq!(t(q4, "enc.stages.1.layers.0.proj.weight", 512), id(G::Q4K));

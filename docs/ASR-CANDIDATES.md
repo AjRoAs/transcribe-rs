@@ -15,7 +15,7 @@ Researched 2026-12-12 from model cards and search results. **Nothing here is imp
 
 ## Worth a new family, in order
 
-1. **Meta omniASR-CTC (300M-7B, Apache-2.0)**: wav2vec2-style encoder (conv feature extractor, convolutional positional embedding, Transformer) with a CTC head, 1,600+ languages. Everything it needs exists here already (conv1d, LayerNorm, MHA, greedy CTC) except the grouped positional conv. Smallest job, widest language coverage. The LLM variants (omniASR-LLM) add a decoder and are a second step.
+1. **Meta omniASR-CTC (300M-7B, Apache-2.0)**: wav2vec2-style encoder with a CTC head, 1,600+ languages. **The `wav2vec2` family now runs the same graph** (verified against PyTorch on the two Hugging Face layouts). What is missing is a converter for the fairseq2 `.pt` checkpoint (tensor names, and a SentencePiece vocabulary instead of characters); that needs `torch.load` of a pickle and was not done. The LLM variants (omniASR-LLM) add a decoder and are a second step.
 2. **FireRedASR2-AED (Apache-2.0, en/zh)**: Conformer encoder + attention decoder, the same building blocks as `canary` and `cohere`. The LLM variant would reuse the `qwen3_asr` / `granite` adapter pattern.
 3. **Kyutai STT (stt-2.6b-en, stt-1b-en_fr; CC-BY-4.0)**: streaming by design (delayed streams over the Mimi codec: conv encoder + RVQ + causal Transformer). Best fit for live use, but Mimi alone is a sizeable port and the weights ship for the `moshi` library, so it needs a conversion script too.
 4. **Dolphin (Apache-2.0; base/small/medium/large)**: E-Branchformer encoder with CTC + attention decoder, 40 Eastern languages. E-Branchformer (cgMLP branch) is the one block with no equivalent here.

@@ -5,7 +5,7 @@ Pure-Rust port of [transcribe.cpp](https://github.com/handy-computer/transcribe.
 ## Workspace
 
 - `crates/transcribe-core` — GGUF reader & dequantizer (F32/F16/BF16, Q4–Q6_K), audio decoding (`symphonia`), mel/Kaldi frontends, tokenizers, CPU/GPU backend selection, `Session` / `StreamSession` traits.
-- `crates/transcribe-models` — All 25 model families (`whisper`, `parakeet`, `moonshine`, `moonshine_streaming`, `voxtral`, `voxtral_realtime`, `canary`, `canary_qwen`, `qwen3_asr`, `cohere`, `cohere_v2`, `granite`, `granite_nar`, `granite5_ctc`, `sensevoice`, `funasr_nano`, `gigaam`, `medasr`, `sava`, `sortformer`, `moss`, `nemotron3_diar`, `ecapa_tdnn`, `silero_vad`, `smart_turn`).
+- `crates/transcribe-models` — All 25 model families plus `wav2vec2` (Hugging Face `Wav2Vec2ForCTC`; convert with `scripts/convert-wav2vec2.py`): (`whisper`, `parakeet`, `moonshine`, `moonshine_streaming`, `voxtral`, `voxtral_realtime`, `canary`, `canary_qwen`, `qwen3_asr`, `cohere`, `cohere_v2`, `granite`, `granite_nar`, `granite5_ctc`, `sensevoice`, `funasr_nano`, `gigaam`, `medasr`, `sava`, `sortformer`, `moss`, `nemotron3_diar`, `ecapa_tdnn`, `silero_vad`, `smart_turn`).
 - `crates/transcribe-cli` — `transcribe` binary (`asr`, `stream`, `vad`, `diarize`, `langid`, `turn`, `devices`).
 - `crates/transcribe-tools` — `transcribe-bench`, `transcribe-quantize` (reference per-tensor policy) and `transcribe-lora` (create, inspect, convert, merge, train adapters).
 
@@ -33,6 +33,15 @@ cargo build --release
 ./target/release/transcribe turn -m models/smart-turn-v3.2-F16.gguf --cpu audio.wav
 ```
 
+
+## wav2vec2 / CTC checkpoints
+
+```bash
+python scripts/convert-wav2vec2.py path/to/hf-checkpoint-dir models/wav2vec2-base-960h-F16.gguf --f16
+./target/release/transcribe -m models/wav2vec2-base-960h-F16.gguf --gpu audio.wav
+```
+
+Both layouts are covered and match PyTorch (`transformers`) on the tested clips: `facebook/wav2vec2-base-960h` (group-norm front end, post-LN) and `facebook/wav2vec2-large-960h-lv60-self` (layer-norm front end, pre-LN). Audio is processed in 30 s chunks. The converter folds the weight-normalized positional conv; it needs `numpy safetensors gguf` (and `torch` for `.bin` checkpoints).
 
 ## Quantize
 

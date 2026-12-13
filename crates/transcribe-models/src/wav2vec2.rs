@@ -1,0 +1,407 @@
+//! wav2vec 2.0 / CTC family (Hugging Face `Wav2Vec2ForCTC`, e.g.
+//! `facebook/wav2vec2-base-960h`, `-large-960h-lv60-self`; the XLS-R / MMS /
+//! omniASR-CTC encoders are the same graph). Convert a checkpoint with
+//! `scripts/convert-wav2vec2.py`.
+//!
+//! Raw waveform -> 7 strided Conv1d (GroupNorm on the first, or LayerNorm on
+//! each, per `feat_extract_norm`) -> LayerNorm + projection -> grouped
+//! positional Conv1d (weight-norm folded at conversion) -> Transformer
+//! (post-LN, or pre-LN with a final LayerNorm when `stable_layer_norm`) ->
+//! linear CTC head over characters.
+
+use burn::tensor::backend::Backend;
+use burn::tensor::ops::ConvOptions;
+use burn::tensor::{Tensor, TensorData};
+use transcribe_core::gguf::GgufFile;
+use transcribe_core::session::{
+    stamp_result, Feature, RunParams, Segment, Session, SessionError, Transcript, Word,
+};
+
+use crate::conv1d;
+use crate::fast_linear::FastLinear;
+use crate::fast_ops::{attention, gelu};
+
+/// Longest span encoded at once: attention is full over the clip and the
+/// model was trained on short utterances.
+const CHUNK_SECS: usize = 30;
+/// 7 convs: 320 samples (20 ms) per encoder frame.
+const NORMALIZE_EPS: f32 = 1e-7;
+
+#[derive(Debug, Clone)]
+struct HParams {
+    group_norm: bool,
+    conv_dim: Vec<usize>,
+    conv_kernel: Vec<usize>,
+    conv_stride: Vec<usize>,
+    conv_bias: bool,
+    hidden: usize,
+    n_layers: usize,
+    n_heads: usize,
+    intermediate: usize,
+    pos_kernel: usize,
+    pos_groups: usize,
+    stable: bool,
+    eps: f32,
+    proj_norm: bool,
+    do_normalize: bool,
+    sample_rate: usize,
+    blank_id: i32,
+}
+
+fn req<T>(v: Option<T>, key: &str) -> Result<T, SessionError> {
+    v.ok_or_else(|| SessionError::Other(format!("wav2vec2: missing metadata key {key}")))
+}
+
+impl HParams {
+    fn from_gguf(g: &GgufFile) -> Result<Self, SessionError> {
+        let u = |k: &str| req(g.get_u32(k), k).map(|v| v as usize);
+        let arr = |k: &str| req(g.get_uint_array(k), k).map(|v| v.into_iter().map(|x| x as usize).collect::<Vec<_>>());
+        let hp = HParams {
+            group_norm: req(g.get_str("stt.wav2vec2.feat_extract_norm"), "feat_extract_norm")? == "group",
+            conv_dim: arr("stt.wav2vec2.conv_dim")?,
+            conv_kernel: arr("stt.wav2vec2.conv_kernel")?,
+            conv_stride: arr("stt.wav2vec2.conv_stride")?,
+            conv_bias: g.get_bool("stt.wav2vec2.conv_bias").unwrap_or(false),
+            hidden: u("stt.wav2vec2.hidden_size")?,
+            n_layers: u("stt.wav2vec2.n_layers")?,
+            n_heads: u("stt.wav2vec2.n_heads")?,
+            intermediate: u("stt.wav2vec2.intermediate_size")?,
+            pos_kernel: u("stt.wav2vec2.pos_conv_kernel")?,
+            pos_groups: u("stt.wav2vec2.pos_conv_groups")?,
+            stable: g.get_bool("stt.wav2vec2.stable_layer_norm").unwrap_or(false),
+            eps: g.get_f32("stt.wav2vec2.layer_norm_eps").unwrap_or(1e-5),
+            proj_norm: g.get_bool("stt.wav2vec2.feat_proj_layer_norm").unwrap_or(true),
+            do_normalize: g.get_bool("stt.wav2vec2.do_normalize").unwrap_or(true),
+            sample_rate: u("stt.frontend.sample_rate")?,
+            blank_id: req(g.get_i32("stt.wav2vec2.blank_id").or_else(|| g.get_u32("stt.wav2vec2.blank_id").map(|v| v as i32)), "blank_id")?,
+        };
+        let n = hp.conv_dim.len();
+        if n == 0 || hp.conv_kernel.len() != n || hp.conv_stride.len() != n || hp.n_heads == 0 || hp.hidden % hp.n_heads != 0 {
+            return Err(SessionError::Other("wav2vec2: inconsistent hyper-parameters".into()));
+        }
+        Ok(hp)
+    }
+}
+
+struct Norm<B: Backend> {
+    w: Tensor<B, 1>,
+    b: Tensor<B, 1>,
+}
+
+impl<B: Backend> Norm<B> {
+    fn load(g: &GgufFile, prefix: &str, dim: usize, device: &B::Device) -> Result<Self, SessionError> {
+        Ok(Norm { w: vec1(g, &format!("{prefix}.weight"), dim, device)?, b: vec1(g, &format!("{prefix}.bias"), dim, device)? })
+    }
+
+    /// LayerNorm over the last dimension of `[T, D]`.
+    fn layer(&self, x: Tensor<B, 2>, eps: f32) -> Tensor<B, 2> {
+        let mean = x.clone().mean_dim(1);
+        let diff = x - mean;
+        let var = diff.clone().powf_scalar(2.0).mean_dim(1);
+        diff / (var + eps).sqrt() * self.w.clone().unsqueeze_dim::<2>(0) + self.b.clone().unsqueeze_dim::<2>(0)
+    }
+}
+
+fn vec1<B: Backend>(g: &GgufFile, name: &str, len: usize, device: &B::Device) -> Result<Tensor<B, 1>, SessionError> {
+    let v = g.load_f32(name)?;
+    if v.len() != len {
+        return Err(SessionError::Other(format!("wav2vec2: tensor {name} has {} values, expected {len}", v.len())));
+    }
+    Ok(Tensor::from_data(TensorData::new(v, [len]), device))
+}
+
+struct ConvLayer<B: Backend> {
+    w: Tensor<B, 3>,
+    bias: Option<Tensor<B, 1>>,
+    norm: Option<Norm<B>>,
+    stride: usize,
+}
+
+struct Block<B: Backend> {
+    q: FastLinear<B>,
+    k: FastLinear<B>,
+    v: FastLinear<B>,
+    out: FastLinear<B>,
+    norm_attn: Norm<B>,
+    fc1: FastLinear<B>,
+    fc2: FastLinear<B>,
+    norm_ffn: Norm<B>,
+}
+
+pub struct Wav2Vec2<B: Backend> {
+    hp: HParams,
+    tokens: Vec<String>,
+    conv: Vec<ConvLayer<B>>,
+    proj_norm: Option<Norm<B>>,
+    proj: FastLinear<B>,
+    /// Per group: `[hidden / groups, hidden / groups, k]`.
+    pos_w: Vec<Tensor<B, 3>>,
+    pos_b: Vec<Tensor<B, 1>>,
+    enc_norm: Norm<B>,
+    blocks: Vec<Block<B>>,
+    head: FastLinear<B>,
+    device: B::Device,
+}
+
+impl<B: Backend> Wav2Vec2<B> {
+    pub fn load(g: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
+        let hp = HParams::from_gguf(g)?;
+        let tokens: Vec<String> = req(g.get_string_array("tokenizer.ggml.tokens"), "tokenizer.ggml.tokens")?.into_iter().map(str::to_string).collect();
+        let d = hp.hidden;
+
+        let mut conv = Vec::new();
+        let mut in_ch = 1;
+        for i in 0..hp.conv_dim.len() {
+            let (out_ch, k) = (hp.conv_dim[i], hp.conv_kernel[i]);
+            let w = g.load_f32(&format!("fe.conv.{i}.weight"))?;
+            if w.len() != out_ch * in_ch * k {
+                return Err(SessionError::Other(format!("wav2vec2: fe.conv.{i}.weight has {} values, expected {out_ch}*{in_ch}*{k}", w.len())));
+            }
+            let norm = if (hp.group_norm && i == 0) || !hp.group_norm {
+                Some(Norm::load(g, &format!("fe.conv.{i}.norm"), out_ch, device)?)
+            } else {
+                None
+            };
+            conv.push(ConvLayer {
+                w: Tensor::from_data(TensorData::new(w, [out_ch, in_ch, k]), device),
+                bias: if hp.conv_bias { Some(vec1(g, &format!("fe.conv.{i}.bias"), out_ch, device)?) } else { None },
+                norm,
+                stride: hp.conv_stride[i],
+            });
+            in_ch = out_ch;
+        }
+
+        let fe_dim = in_ch;
+        let (groups, kern) = (hp.pos_groups, hp.pos_kernel);
+        let gc = d / groups;
+        let pw = g.load_f32("pos_conv.weight")?;
+        if pw.len() != d * gc * kern {
+            return Err(SessionError::Other("wav2vec2: pos_conv.weight has the wrong size".into()));
+        }
+        let pb = g.load_f32("pos_conv.bias")?;
+        let mut pos_w = Vec::new();
+        let mut pos_b = Vec::new();
+        for gi in 0..groups {
+            let w = pw[gi * gc * gc * kern..(gi + 1) * gc * gc * kern].to_vec();
+            pos_w.push(Tensor::from_data(TensorData::new(w, [gc, gc, kern]), device));
+            pos_b.push(Tensor::from_data(TensorData::new(pb[gi * gc..(gi + 1) * gc].to_vec(), [gc]), device));
+        }
+
+        let lin = |name: &str, i: usize, o: usize| FastLinear::<B>::load(g, &format!("{name}.weight"), Some(&format!("{name}.bias")), i, o, device);
+        let mut blocks = Vec::new();
+        for l in 0..hp.n_layers {
+            let p = format!("enc.blocks.{l}");
+            blocks.push(Block {
+                q: lin(&format!("{p}.attn.q"), d, d)?,
+                k: lin(&format!("{p}.attn.k"), d, d)?,
+                v: lin(&format!("{p}.attn.v"), d, d)?,
+                out: lin(&format!("{p}.attn.out"), d, d)?,
+                norm_attn: Norm::load(g, &format!("{p}.norm_attn"), d, device)?,
+                fc1: lin(&format!("{p}.ffn.fc1"), d, hp.intermediate)?,
+                fc2: lin(&format!("{p}.ffn.fc2"), hp.intermediate, d)?,
+                norm_ffn: Norm::load(g, &format!("{p}.norm_ffn"), d, device)?,
+            });
+        }
+        let proj_norm = if hp.proj_norm { Some(Norm::load(g, "proj.norm", fe_dim, device)?) } else { None };
+        Ok(Wav2Vec2 {
+            proj: lin("proj.linear", fe_dim, d)?,
+            proj_norm,
+            pos_w,
+            pos_b,
+            enc_norm: Norm::load(g, "enc.norm", d, device)?,
+            head: lin("head", d, tokens.len())?,
+            blocks,
+            conv,
+            tokens,
+            hp,
+            device: device.clone(),
+        })
+    }
+
+    /// CTC logits `[T, vocab]` for up to `CHUNK_SECS` of audio.
+    fn logits(&self, audio: &[f32]) -> Tensor<B, 2> {
+        let hp = &self.hp;
+        let mut pcm = audio.to_vec();
+        if hp.do_normalize && !pcm.is_empty() {
+            let n = pcm.len() as f64;
+            let mean = pcm.iter().map(|&v| v as f64).sum::<f64>() / n;
+            let var = pcm.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
+            let inv = 1.0 / (var as f32 + NORMALIZE_EPS).sqrt();
+            pcm.iter_mut().for_each(|v| *v = (*v - mean as f32) * inv);
+        }
+        let len = pcm.len();
+        let mut x = Tensor::<B, 3>::from_data(TensorData::new(pcm, [1, 1, len]), &self.device);
+        for (i, c) in self.conv.iter().enumerate() {
+            x = conv1d(x, c.w.clone(), c.bias.clone(), ConvOptions::new([c.stride], [0], [1], 1));
+            if let Some(n) = &c.norm {
+                if hp.group_norm {
+                    // GroupNorm with one group per channel: normalize each
+                    // channel over time.
+                    let mean = x.clone().mean_dim(2);
+                    let diff = x - mean;
+                    let var = diff.clone().powf_scalar(2.0).mean_dim(2);
+                    x = diff / (var + 1e-5).sqrt() * n.w.clone().reshape([1, n.w.dims()[0], 1]) + n.b.clone().reshape([1, n.b.dims()[0], 1]);
+                } else {
+                    let t = x.dims()[2];
+                    let y = n.layer(x.squeeze::<2>(0).transpose(), 1e-5);
+                    x = y.transpose().reshape([1, self.conv[i].w.dims()[0], t]);
+                }
+            }
+            x = gelu(x);
+        }
+        let t = x.dims()[2];
+        let mut h = crate::contiguous(x.squeeze::<2>(0).transpose()); // [T, C]
+        if let Some(n) = &self.proj_norm {
+            h = n.layer(h, hp.eps);
+        }
+        h = self.proj.forward(h);
+
+        // Positional convolution (grouped), SamePad drops the last frame.
+        let d = hp.hidden;
+        let gc = d / hp.pos_groups;
+        let hc = crate::contiguous(h.clone().transpose()).reshape([1, d, t]); // [1, D, T]
+        let pad = hp.pos_kernel / 2;
+        let parts: Vec<Tensor<B, 3>> = (0..hp.pos_groups)
+            .map(|gi| {
+                let xs = hc.clone().slice([0..1, gi * gc..(gi + 1) * gc, 0..t]);
+                let y = conv1d(xs, self.pos_w[gi].clone(), Some(self.pos_b[gi].clone()), ConvOptions::new([1], [pad], [1], 1));
+                y.slice([0..1, 0..gc, 0..t])
+            })
+            .collect();
+        let pos = gelu(Tensor::cat(parts, 1)).squeeze::<2>(0).transpose();
+        h = h + pos;
+
+        let heads = hp.n_heads;
+        let scale = ((d / heads) as f32).sqrt().recip();
+        let eps = hp.eps;
+        if hp.stable {
+            for b in &self.blocks {
+                let y = b.norm_attn.layer(h.clone(), eps);
+                h = h + b.out.forward(attention(b.q.forward(y.clone()), b.k.forward(y.clone()), b.v.forward(y), heads, scale));
+                let y = b.norm_ffn.layer(h.clone(), eps);
+                h = h + b.fc2.forward(gelu(b.fc1.forward(y)));
+            }
+            h = self.enc_norm.layer(h, eps);
+        } else {
+            h = self.enc_norm.layer(h, eps);
+            for b in &self.blocks {
+                let a = b.out.forward(attention(b.q.forward(h.clone()), b.k.forward(h.clone()), b.v.forward(h.clone()), heads, scale));
+                h = b.norm_attn.layer(h + a, eps);
+                let f = b.fc2.forward(gelu(b.fc1.forward(h.clone())));
+                h = b.norm_ffn.layer(h + f, eps);
+            }
+        }
+        self.head.forward(h)
+    }
+}
+
+/// Greedy CTC over `logits: [t, vocab]`: collapse repeats, drop blanks and the
+/// special tokens (ids 1-3: `<s>`, `</s>`, `<unk>`). A blank between two equal
+/// tokens keeps both.
+fn greedy_ctc(logits: &[f32], t: usize, vocab: usize, blank: i32) -> (Vec<i32>, Vec<usize>) {
+    let (mut ids, mut frames) = (Vec::new(), Vec::new());
+    let mut prev = -1i32;
+    for f in 0..t {
+        let row = &logits[f * vocab..(f + 1) * vocab];
+        let best = row.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &x)| if x > a.1 { (i, x) } else { a }).0 as i32;
+        if best != prev && best != blank && !(1..=3).contains(&best) {
+            ids.push(best);
+            frames.push(f);
+        }
+        prev = best;
+    }
+    (ids, frames)
+}
+
+impl<B: Backend> Session for Wav2Vec2<B> {
+    fn arch(&self) -> &'static str {
+        "wav2vec2"
+    }
+
+    fn supports(&self, feature: Feature) -> bool {
+        matches!(feature, Feature::Timestamps)
+    }
+
+    fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
+        if audio.is_empty() {
+            return Ok(Transcript::new(String::new()));
+        }
+        let chunk = CHUNK_SECS * self.hp.sample_rate;
+        // 320 samples per encoder frame.
+        let secs_per_frame = 320.0 / self.hp.sample_rate as f64;
+        let mut n_tokens = 0usize;
+        let mut res = stamp_result(
+            || {
+                let mut words: Vec<Word> = Vec::new();
+                let mut cur: Option<Word> = None;
+                for (ci, part) in audio.chunks(chunk).enumerate() {
+                    if part.len() < 400 {
+                        continue;
+                    }
+                    let logits_t = self.logits(part);
+                    let t = logits_t.dims()[0];
+                    let logits: Vec<f32> = crate::host_vec(&logits_t);
+                    let (ids, frames) = greedy_ctc(&logits, t, self.tokens.len(), self.hp.blank_id);
+                    n_tokens += ids.len();
+                    let offset = (ci * chunk) as f64 / self.hp.sample_rate as f64;
+                    for (&id, &f) in ids.iter().zip(&frames) {
+                        let piece = self.tokens.get(id as usize).map(String::as_str).unwrap_or("");
+                        let (start, end) = (offset + f as f64 * secs_per_frame, offset + (f + 1) as f64 * secs_per_frame);
+                        if piece == "|" {
+                            words.extend(cur.take());
+                        } else {
+                            match cur.as_mut() {
+                                Some(w) => {
+                                    w.text.push_str(piece);
+                                    w.end = end;
+                                }
+                                None => cur = Some(Word { start, end, text: piece.to_string() }),
+                            }
+                        }
+                    }
+                    // A chunk boundary ends the word in progress.
+                    words.extend(cur.take());
+                }
+                words.extend(cur.take());
+                let text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+                let seg = Segment {
+                    start: words.first().map_or(0.0, |w| w.start),
+                    end: words.last().map_or(0.0, |w| w.end),
+                    text: text.clone(),
+                    words,
+                    speaker: None,
+                };
+                Ok(Transcript {
+                    text,
+                    segments: if n_tokens > 0 { vec![seg] } else { Vec::new() },
+                    language: params.language.clone(),
+                    tokens_per_second: 0.0,
+                    decode_secs: 0.0,
+                })
+            },
+            1,
+        )?;
+        if res.decode_secs > 0.0 {
+            res.tokens_per_second = n_tokens as f64 / res.decode_secs;
+        }
+        Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greedy_collapses_repeats_but_keeps_doubles_across_a_blank() {
+        // vocab 7: 0 blank, 1-3 specials, 4 '|', 5 'a', 6 'b'
+        let seq = [5, 5, 0, 5, 6, 6, 2, 4, 6, 0, 0];
+        let mut logits = vec![0.0f32; seq.len() * 7];
+        for (t, &id) in seq.iter().enumerate() {
+            logits[t * 7 + id] = 1.0;
+        }
+        let (ids, frames) = greedy_ctc(&logits, seq.len(), 7, 0);
+        assert_eq!(ids, vec![5, 5, 6, 4, 6]);
+        assert_eq!(frames, vec![0, 3, 4, 7, 8]);
+    }
+}
