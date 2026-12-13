@@ -119,7 +119,7 @@ struct.
 - Variables de entorno de A/B: `TRANSCRIBE_GPU_MM=burn`, `TRANSCRIBE_NO_AVX512`,
   `TRANSCRIBE_TIMINGS=1`, `TRANSCRIBE_GPU_MEMORY=subslices`,
   `TRANSCRIBE_GPU_CONV=direct`, `TRANSCRIBE_ATTENTION=split`,
-  `TRANSCRIBE_MALLOC=default`, `CUBECL_WGPU_MAX_TASKS`.
+  `TRANSCRIBE_MALLOC=default`, `TRANSCRIBE_Q4_EXACT=1` (pesos Q4 en f32, sin activaciones enteras: coincide con la ruta GPU), `CUBECL_WGPU_MAX_TASKS`.
 - Verificación: compara siempre contra el binario release de transcribe.cpp en
   clips cortos Y largos (>30 s); `product-names.wav`, `death.wav`,
   `cj-swimming-drop.wav` destaparon bugs que los clips cortos no.

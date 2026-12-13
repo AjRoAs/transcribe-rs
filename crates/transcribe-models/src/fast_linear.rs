@@ -1295,7 +1295,11 @@ impl<B: Backend> FastLinear<B> {
         out_dim: usize,
         device: &B::Device,
     ) -> Result<Self, SessionError> {
-        let q4 = if is_cpu_backend::<B>() && in_dim % 32 == 0 {
+        // TRANSCRIBE_Q4_EXACT keeps 4-bit weights dequantized to f32 and the
+        // activations unquantized: slower, but the numbers match the GPU path
+        // (the integer kernels perturb embeddings by a few percent, which
+        // only matters on degenerate input such as digital silence).
+        let q4 = if is_cpu_backend::<B>() && in_dim % 32 == 0 && std::env::var_os("TRANSCRIBE_Q4_EXACT").is_none() {
             gguf.load_q4_blocks(w_name)?
         } else {
             None
