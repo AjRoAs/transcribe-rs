@@ -7,7 +7,7 @@
 //! reshape [8*T_cat, 192] -> ReLU -> fc1 -> ReLU -> spk_head -> sigmoid
 //! -> [8*T_cat, 8] (10 ms speaker activity).
 
-use crate::fast_ops::Mm;
+use crate::fast_linear::{FastLinear, LinExt};
 use burn::tensor::activation::{relu, sigmoid};
 use crate::fast_ops::gelu;
 use burn::tensor::backend::Backend;
@@ -233,48 +233,38 @@ fn load_linear_w<B: Backend>(
     in_dim: usize,
     out_dim: usize,
     device: &B::Device,
-) -> Result<Tensor<B, 2>, SessionError> {
-    let data = gguf.load_f32(name)?;
-    if data.len() != in_dim * out_dim {
-        return Err(SessionError::Other(format!(
-            "nemotron3_diar: tensor {name} len {} != {}*{}",
-            data.len(),
-            in_dim,
-            out_dim
-        )));
-    }
-    let t: Tensor<B, 2> = Tensor::from_data(TensorData::new(data, [out_dim, in_dim]), device);
-    Ok(crate::transpose_contiguous(t))
+) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(gguf, name, None, in_dim, out_dim, device)
 }
 
 struct BlockWeights<B: Backend> {
     norm1_w: Tensor<B, 1>,
     norm1_b: Tensor<B, 1>,
-    attn_qkv_w: Tensor<B, 2>, // [d, 3*d]
-    attn_out_w: Tensor<B, 2>, // [d, d]
+    attn_qkv_w: FastLinear<B>, // [d, 3*d]
+    attn_out_w: FastLinear<B>, // [d, d]
     attn_out_b: Tensor<B, 1>,
     norm2_w: Tensor<B, 1>,
     norm2_b: Tensor<B, 1>,
-    ff_in_w: Tensor<B, 2>,  // [d, d_ff]
+    ff_in_w: FastLinear<B>,  // [d, d_ff]
     ff_in_b: Tensor<B, 1>,
-    ff_out_w: Tensor<B, 2>, // [d_ff, d]
+    ff_out_w: FastLinear<B>, // [d_ff, d]
     ff_out_b: Tensor<B, 1>,
 }
 
 struct Nemotron3DiarWeights<B: Backend> {
-    pre_encode_proj_w: Tensor<B, 2>, // [feat_in*sub, d]
+    pre_encode_proj_w: FastLinear<B>, // [feat_in*sub, d]
     embed_norm_w: Tensor<B, 1>,
     embed_norm_b: Tensor<B, 1>,
     blocks: Vec<BlockWeights<B>>,
     final_norm_w: Tensor<B, 1>,
     final_norm_b: Tensor<B, 1>,
-    enc_proj_w: Tensor<B, 2>,  // [d, hd]
+    enc_proj_w: FastLinear<B>,  // [d, hd]
     enc_proj_b: Tensor<B, 1>,
     upsample_w: Tensor<B, 3>,  // [hd*up, hd, 3]
     upsample_b: Tensor<B, 1>,  // [hd*up]
-    fc1_w: Tensor<B, 2>,       // [hd, hd]
+    fc1_w: FastLinear<B>,       // [hd, hd]
     fc1_b: Tensor<B, 1>,
-    spk_head_w: Tensor<B, 2>,  // [hd, max_speakers]
+    spk_head_w: FastLinear<B>,  // [hd, max_speakers]
     spk_head_b: Tensor<B, 1>,
     sil_emb_host: Vec<f32>,    // [d]
 }
@@ -357,8 +347,8 @@ fn layer_norm<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tensor<B, 1>, e
     norm * w.clone().unsqueeze::<2>() + b.clone().unsqueeze::<2>()
 }
 
-fn linear<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 2>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
-    x.mm(w.clone()) + b.clone().unsqueeze::<2>()
+fn linear<B: Backend>(x: Tensor<B, 2>, w: &FastLinear<B>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
+    w.forward(x) + b.clone().unsqueeze::<2>()
 }
 
 /// NeoX (rotate_half) RoPE on `[H, T, D]` for positions `0..T`.
@@ -396,7 +386,7 @@ fn run_block<B: Backend>(
     let scale = 1.0 / (hd as f32).sqrt();
 
     let h = layer_norm(x.clone(), &b.norm1_w, &b.norm1_b, hp.enc_ln_eps);
-    let qkv = h.mm(b.attn_qkv_w.clone()); // [T, 3*d]
+    let qkv = h.lin(&b.attn_qkv_w); // [T, 3*d]
     let q = qkv
         .clone()
         .slice([0..t, 0..d])
@@ -779,7 +769,7 @@ impl<B: Backend> Nemotron3Diar<B> {
 
             let mel_in: Tensor<B, 2> =
                 Tensor::from_data(TensorData::new(step_mel, [t_diar, row]), &self.device);
-            let embs_t = mel_in.mm(self.weights.pre_encode_proj_w.clone()); // [T_diar, d]
+            let embs_t = mel_in.lin(&self.weights.pre_encode_proj_w); // [T_diar, d]
             let embs_b: Vec<f32> = embs_t.clone().to_data().to_vec().unwrap();
 
             let s0 = st.spkcache_n;

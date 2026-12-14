@@ -1337,6 +1337,56 @@ pub(crate) enum FastLinear<B: Backend> {
     },
 }
 
+/// LM head plus token embedding without a second widened copy of the vocab
+/// table: the head is a [`FastLinear`] (integer kernels on the host); the
+/// embedding reads the head's rows when they are tied, an [`EmbeddingTable`]
+/// in the GGUF's precision when not, and an f32 table only for device heads.
+pub(crate) struct LmEmbed<B: Backend> {
+    pub(crate) head: FastLinear<B>,
+    table: Option<EmbeddingTable>,
+    dev_table: Option<Tensor<B, 2>>,
+    dim: usize,
+    vocab: usize,
+}
+
+impl<B: Backend> LmEmbed<B> {
+    /// `embd` is the `[vocab, dim]` embedding; `head` the untied output
+    /// weight, if any.
+    pub(crate) fn load(gguf: &GgufFile, embd: &str, head: Option<&str>, dim: usize, vocab: usize, device: &B::Device) -> Result<Self, SessionError> {
+        let lm = FastLinear::load(gguf, head.unwrap_or(embd), None, dim, vocab, device)?;
+        let (table, dev_table) = match (lm.is_host(), head.is_some()) {
+            (true, false) => (None, None),
+            (true, true) => (Some(EmbeddingTable::load(gguf, embd, dim, vocab)?), None),
+            (false, _) => (None, Some(Tensor::from_data(TensorData::new(gguf.load_f32(embd)?, [vocab, dim]), device))),
+        };
+        Ok(Self { head: lm, table, dev_table, dim, vocab })
+    }
+
+    /// Embeddings of `ids` (clamped to the vocabulary), `[ids.len(), dim]`.
+    pub(crate) fn embed(&self, ids: &[i32], device: &B::Device) -> Tensor<B, 2> {
+        let clamp = |id: i32| (id.max(0) as usize).min(self.vocab - 1);
+        if let Some(t) = &self.dev_table {
+            let idx: Vec<i64> = ids.iter().map(|&id| clamp(id) as i64).collect();
+            return t.clone().select(0, Tensor::<B, 1, Int>::from_data(TensorData::new(idx, [ids.len()]), device));
+        }
+        let mut rows = Vec::with_capacity(ids.len() * self.dim);
+        for &id in ids {
+            match &self.table {
+                Some(t) => t.row_into(clamp(id), &mut rows),
+                None => {
+                    self.head.host_row(clamp(id), &mut rows);
+                }
+            }
+        }
+        Tensor::from_data(TensorData::new(rows, [ids.len(), self.dim]), device)
+    }
+
+    /// Logits `[m, vocab]` of hidden states `h: [m, dim]`.
+    pub(crate) fn logits(&self, h: Tensor<B, 2>) -> Tensor<B, 2> {
+        self.head.forward(h)
+    }
+}
+
 /// `x.lin(&w)`: [`FastLinear::forward_nd`] in method-chain position, the
 /// drop-in for `x.mm(w_t.clone())` over a pre-transposed weight.
 pub(crate) trait LinExt<B: Backend> {

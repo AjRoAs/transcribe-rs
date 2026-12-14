@@ -2,6 +2,7 @@
 //!
 //! Port of transcribe.cpp's `src/arch/cohere/`.
 
+use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
 use crate::fast_ops::{silu, softmax};
@@ -183,12 +184,8 @@ fn load_1d<B: Backend>(gguf: &GgufFile, name: &str, len: usize, dev: &B::Device)
 
 /// Linear weight stored in GGUF as ne=[in_dim, out_dim] -> Burn [out_dim, in_dim],
 /// pre-transposed to [in_dim, out_dim] so forward is `x.mm(w)`.
-fn load_linear_t<B: Backend>(gguf: &GgufFile, name: &str, in_dim: usize, out_dim: usize, dev: &B::Device) -> Result<Tensor<B, 2>, SessionError> {
-    let v = gguf.load_f32(name)?;
-    if v.len() != out_dim * in_dim {
-        return Err(SessionError::Other(format!("cohere: {name} len {} != {out_dim}*{in_dim}", v.len())));
-    }
-    Ok(crate::tensor_from_row_major_t(&v, out_dim, in_dim, dev))
+fn load_linear_t<B: Backend>(gguf: &GgufFile, name: &str, in_dim: usize, out_dim: usize, dev: &B::Device) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(gguf, name, None, in_dim, out_dim, dev)
 }
 
 fn load_conv2d<B: Backend>(gguf: &GgufFile, name: &str, shape: [usize; 4], dev: &B::Device) -> Result<Tensor<B, 4>, SessionError> {
@@ -222,47 +219,47 @@ struct PreEncodeWeights<B: Backend> {
     conv5_b: Tensor<B, 1>,
     conv6_w: Tensor<B, 4>,
     conv6_b: Tensor<B, 1>,
-    out_w_t: Tensor<B, 2>,
+    out_w_t: FastLinear<B>,
     out_b: Tensor<B, 1>,
 }
 
 struct ConformerBlockWeights<B: Backend> {
     norm_ff1_w: Tensor<B, 1>,
     norm_ff1_b: Tensor<B, 1>,
-    ff1_lin1_w_t: Tensor<B, 2>,
+    ff1_lin1_w_t: FastLinear<B>,
     ff1_lin1_b: Tensor<B, 1>,
-    ff1_lin2_w_t: Tensor<B, 2>,
+    ff1_lin2_w_t: FastLinear<B>,
     ff1_lin2_b: Tensor<B, 1>,
 
     norm_attn_w: Tensor<B, 1>,
     norm_attn_b: Tensor<B, 1>,
-    attn_q_w_t: Tensor<B, 2>,
-    attn_k_w_t: Tensor<B, 2>,
+    attn_q_w_t: FastLinear<B>,
+    attn_k_w_t: FastLinear<B>,
     attn_k_b: Tensor<B, 1>,
-    attn_v_w_t: Tensor<B, 2>,
+    attn_v_w_t: FastLinear<B>,
     attn_v_b: Tensor<B, 1>,
-    attn_out_w_t: Tensor<B, 2>,
+    attn_out_w_t: FastLinear<B>,
     attn_out_b: Tensor<B, 1>,
-    attn_pos_w_t: Tensor<B, 2>,
+    attn_pos_w_t: FastLinear<B>,
     attn_pos_u: Tensor<B, 3>, // [n_heads, 1, head_dim] (with q_b fused)
     attn_pos_v: Tensor<B, 3>, // [n_heads, 1, head_dim] (with q_b fused)
 
     norm_conv_w: Tensor<B, 1>,
     norm_conv_b: Tensor<B, 1>,
-    conv_pw1_w_t: Tensor<B, 2>,
+    conv_pw1_w_t: FastLinear<B>,
     conv_pw1_b: Tensor<B, 1>,
     conv_dw_w: Tensor<B, 3>,
     conv_dw_b: Tensor<B, 1>,
     conv_bn_scale: Tensor<B, 3>, // [1, d_model, 1]
     conv_bn_bias: Tensor<B, 3>,  // [1, d_model, 1]
-    conv_pw2_w_t: Tensor<B, 2>,
+    conv_pw2_w_t: FastLinear<B>,
     conv_pw2_b: Tensor<B, 1>,
 
     norm_ff2_w: Tensor<B, 1>,
     norm_ff2_b: Tensor<B, 1>,
-    ff2_lin1_w_t: Tensor<B, 2>,
+    ff2_lin1_w_t: FastLinear<B>,
     ff2_lin1_b: Tensor<B, 1>,
-    ff2_lin2_w_t: Tensor<B, 2>,
+    ff2_lin2_w_t: FastLinear<B>,
     ff2_lin2_b: Tensor<B, 1>,
 
     norm_out_w: Tensor<B, 1>,
@@ -272,41 +269,41 @@ struct ConformerBlockWeights<B: Backend> {
 struct DecBlockWeights<B: Backend> {
     norm_self_w: Tensor<B, 1>,
     norm_self_b: Tensor<B, 1>,
-    self_q_w_t: Tensor<B, 2>,
+    self_q_w_t: FastLinear<B>,
     self_q_b: Tensor<B, 1>,
-    self_k_w_t: Tensor<B, 2>,
+    self_k_w_t: FastLinear<B>,
     self_k_b: Tensor<B, 1>,
-    self_v_w_t: Tensor<B, 2>,
+    self_v_w_t: FastLinear<B>,
     self_v_b: Tensor<B, 1>,
-    self_out_w_t: Tensor<B, 2>,
+    self_out_w_t: FastLinear<B>,
     self_out_b: Tensor<B, 1>,
 
     norm_cross_w: Tensor<B, 1>,
     norm_cross_b: Tensor<B, 1>,
-    cross_q_w_t: Tensor<B, 2>,
+    cross_q_w_t: FastLinear<B>,
     cross_q_b: Tensor<B, 1>,
-    cross_k_w_t: Tensor<B, 2>,
+    cross_k_w_t: FastLinear<B>,
     cross_k_b: Tensor<B, 1>,
-    cross_v_w_t: Tensor<B, 2>,
+    cross_v_w_t: FastLinear<B>,
     cross_v_b: Tensor<B, 1>,
-    cross_out_w_t: Tensor<B, 2>,
+    cross_out_w_t: FastLinear<B>,
     cross_out_b: Tensor<B, 1>,
 
     norm_ff_w: Tensor<B, 1>,
     norm_ff_b: Tensor<B, 1>,
-    ff_in_w_t: Tensor<B, 2>,
+    ff_in_w_t: FastLinear<B>,
     ff_in_b: Tensor<B, 1>,
-    ff_out_w_t: Tensor<B, 2>,
+    ff_out_w_t: FastLinear<B>,
     ff_out_b: Tensor<B, 1>,
 }
 
 struct CohereWeights<B: Backend> {
     pre_encode: PreEncodeWeights<B>,
     enc_blocks: Vec<ConformerBlockWeights<B>>,
-    enc_dec_proj_w_t: Tensor<B, 2>,
+    enc_dec_proj_w_t: FastLinear<B>,
     enc_dec_proj_b: Tensor<B, 1>,
-    dec_token_w: Tensor<B, 2>,   // [vocab_size, dec_hidden]
-    dec_token_w_t: Tensor<B, 2>, // [dec_hidden, vocab_size]
+    /// Tied token embedding `[vocab_size, dec_hidden]` + LM head.
+    dec_lm: crate::fast_linear::LmEmbed<B>,
     dec_pos_enc: Tensor<B, 2>,   // [dec_max_seq, dec_hidden]
     dec_embed_norm_w: Tensor<B, 1>,
     dec_embed_norm_b: Tensor<B, 1>,
@@ -415,10 +412,8 @@ fn load_weights<B: Backend>(gguf: &GgufFile, hp: &CohereHParams, dev: &B::Device
     let enc_dec_proj_w_t = load_linear_t(gguf, "enc_dec_proj.weight", d, dh, dev)?;
     let enc_dec_proj_b = load_1d(gguf, "enc_dec_proj.bias", dh, dev)?;
 
-    let tok_v = gguf.load_f32("dec.embed.token.weight")?;
-    let vocab_size = tok_v.len() / dh;
-    let dec_token_w = Tensor::<B, 2>::from_data(TensorData::new(tok_v, [vocab_size, dh]), dev);
-    let dec_token_w_t = crate::transpose_contiguous(dec_token_w.clone());
+    let vocab_size = gguf.tensor("dec.embed.token.weight").map_or(0, |t| t.n_elements() / dh);
+    let dec_lm = crate::fast_linear::LmEmbed::load(gguf, "dec.embed.token.weight", None, dh, vocab_size, dev)?;
 
     let pos_v = gguf.load_f32("dec.embed.pos_enc")?;
     let dec_pos_enc = Tensor::<B, 2>::from_data(TensorData::new(pos_v, [hp.dec_max_seq, dh]), dev);
@@ -468,8 +463,7 @@ fn load_weights<B: Backend>(gguf: &GgufFile, hp: &CohereHParams, dev: &B::Device
         enc_blocks,
         enc_dec_proj_w_t,
         enc_dec_proj_b,
-        dec_token_w,
-        dec_token_w_t,
+        dec_lm,
         dec_pos_enc,
         dec_embed_norm_w,
         dec_embed_norm_b,
@@ -490,8 +484,8 @@ fn layer_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tensor<B, 1>
     norm * w.clone().unsqueeze::<2>() + b.clone().unsqueeze::<2>()
 }
 
-fn linear_2d<B: Backend>(x: Tensor<B, 2>, w_t: &Tensor<B, 2>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
-    x.mm(w_t.clone()) + b.clone().unsqueeze::<2>()
+fn linear_2d<B: Backend>(x: Tensor<B, 2>, w: &FastLinear<B>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
+    w.forward(x) + b.clone().unsqueeze::<2>()
 }
 
 fn sinusoidal_pos_emb<B: Backend>(t_enc: usize, d_model: usize, dev: &B::Device) -> Tensor<B, 2> {
@@ -624,7 +618,7 @@ fn run_conformer_block<B: Backend>(
     // 2. RelPos MHSA
     {
         let h = layer_norm_2d(x.clone(), &b.norm_attn_w, &b.norm_attn_b);
-        let q = h.clone().mm(b.attn_q_w_t.clone())
+        let q = h.clone().lin(&b.attn_q_w_t)
             .reshape([t_enc, n_heads, hd])
             .swap_dims(0, 1); // [H, T, hd]
         let k = linear_2d(h.clone(), &b.attn_k_w_t, &b.attn_k_b)
@@ -634,7 +628,7 @@ fn run_conformer_block<B: Backend>(
             .reshape([t_enc, n_heads, hd])
             .swap_dims(0, 1);
         let pos_len = pos_emb.dims()[0];
-        let p = pos_emb.clone().mm(b.attn_pos_w_t.clone())
+        let p = pos_emb.clone().lin(&b.attn_pos_w_t)
             .reshape([pos_len, n_heads, hd])
             .swap_dims(0, 1); // [H, 2T-1, hd]
 
@@ -730,11 +724,10 @@ fn decoder_step<B: Backend>(
     let hd = hp.dec_head_dim();
     let scale = 1.0 / (hd as f32).sqrt();
 
-    let tok_idx = Tensor::<B, 1, Int>::from_data(TensorData::new(token_ids.to_vec(), [n_tok]), dev);
     let pos_ids: Vec<i32> = (n_past..(n_past + n_tok)).map(|p| p as i32).collect();
     let pos_idx = Tensor::<B, 1, Int>::from_data(TensorData::new(pos_ids, [n_tok]), dev);
 
-    let tok_emb = weights.dec_token_w.clone().select(0, tok_idx);
+    let tok_emb = weights.dec_lm.embed(token_ids, dev);
     let pos_emb = weights.dec_pos_enc.clone().select(0, pos_idx);
     let mut x = layer_norm_2d(tok_emb + pos_emb, &weights.dec_embed_norm_w, &weights.dec_embed_norm_b);
 
@@ -813,7 +806,7 @@ fn decoder_step<B: Backend>(
     }
 
     let x = layer_norm_2d(x, &weights.dec_final_norm_w, &weights.dec_final_norm_b);
-    linear_2d(x, &weights.dec_token_w_t, &weights.head_bias)
+    weights.dec_lm.logits(x) + weights.head_bias.clone().unsqueeze::<2>()
 }
 
 fn argmax_last_row<B: Backend>(logits: Tensor<B, 2>) -> i32 {

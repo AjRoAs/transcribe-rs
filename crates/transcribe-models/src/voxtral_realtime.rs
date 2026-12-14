@@ -1177,4 +1177,3 @@ mod tests {
         assert_eq!(mask[0], 0.0, "query 0 must see key 0");
     }
 }
-

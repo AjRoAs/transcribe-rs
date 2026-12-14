@@ -9,6 +9,7 @@
 //! Parses the emergent diarized output `[t0][S01]text[t1]...` into
 //! `Segment`s with `speaker` populated and clean dediarized `Transcript.text`.
 
+use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::Mm;
 use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
@@ -463,50 +464,40 @@ fn load_linear_w<B: Backend>(
     in_dim: usize,
     out_dim: usize,
     device: &B::Device,
-) -> Result<Tensor<B, 2>, SessionError> {
-    let data = gguf.load_f32(name)?;
-    if data.len() != in_dim * out_dim {
-        return Err(SessionError::Other(format!(
-            "moss: tensor {name} len {} != {}*{}",
-            data.len(),
-            in_dim,
-            out_dim
-        )));
-    }
-    let t: Tensor<B, 2> = Tensor::from_data(TensorData::new(data, [out_dim, in_dim]), device);
-    Ok(crate::transpose_contiguous(t))
+) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(gguf, name, None, in_dim, out_dim, device)
 }
 
 struct EncBlock<B: Backend> {
     norm_attn_w: Tensor<B, 1>,
     norm_attn_b: Tensor<B, 1>,
-    attn_q_w: Tensor<B, 2>,
+    attn_q_w: FastLinear<B>,
     attn_q_b: Tensor<B, 1>,
-    attn_k_w: Tensor<B, 2>,
-    attn_v_w: Tensor<B, 2>,
+    attn_k_w: FastLinear<B>,
+    attn_v_w: FastLinear<B>,
     attn_v_b: Tensor<B, 1>,
-    attn_out_w: Tensor<B, 2>,
+    attn_out_w: FastLinear<B>,
     attn_out_b: Tensor<B, 1>,
     norm_ffn_w: Tensor<B, 1>,
     norm_ffn_b: Tensor<B, 1>,
-    ffn_fc1_w: Tensor<B, 2>,
+    ffn_fc1_w: FastLinear<B>,
     ffn_fc1_b: Tensor<B, 1>,
-    ffn_fc2_w: Tensor<B, 2>,
+    ffn_fc2_w: FastLinear<B>,
     ffn_fc2_b: Tensor<B, 1>,
 }
 
 struct DecBlock<B: Backend> {
     norm_attn_w: Tensor<B, 1>,
     norm_ffn_w: Tensor<B, 1>,
-    attn_q_w: Tensor<B, 2>,
-    attn_k_w: Tensor<B, 2>,
-    attn_v_w: Tensor<B, 2>,
-    attn_o_w: Tensor<B, 2>,
+    attn_q_w: FastLinear<B>,
+    attn_k_w: FastLinear<B>,
+    attn_v_w: FastLinear<B>,
+    attn_o_w: FastLinear<B>,
     attn_q_norm: Tensor<B, 1>,
     attn_k_norm: Tensor<B, 1>,
-    ffn_gate_w: Tensor<B, 2>,
-    ffn_up_w: Tensor<B, 2>,
-    ffn_down_w: Tensor<B, 2>,
+    ffn_gate_w: FastLinear<B>,
+    ffn_up_w: FastLinear<B>,
+    ffn_down_w: FastLinear<B>,
 }
 
 struct MossWeights<B: Backend> {
@@ -519,9 +510,9 @@ struct MossWeights<B: Backend> {
     enc_final_norm_w: Tensor<B, 1>,
     enc_final_norm_b: Tensor<B, 1>,
 
-    adaptor_fc1_w: Tensor<B, 2>,
+    adaptor_fc1_w: FastLinear<B>,
     adaptor_fc1_b: Tensor<B, 1>,
-    adaptor_fc2_w: Tensor<B, 2>,
+    adaptor_fc2_w: FastLinear<B>,
     adaptor_fc2_b: Tensor<B, 1>,
     adaptor_norm_w: Tensor<B, 1>,
     adaptor_norm_b: Tensor<B, 1>,
@@ -653,8 +644,8 @@ fn rms_norm_3d<B: Backend>(x: Tensor<B, 3>, w: &Tensor<B, 1>, eps: f32) -> Tenso
     (x / rms) * w.clone().unsqueeze::<3>()
 }
 
-fn linear<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 2>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
-    x.mm(w.clone()) + b.clone().unsqueeze::<2>()
+fn linear<B: Backend>(x: Tensor<B, 2>, w: &FastLinear<B>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
+    w.forward(x) + b.clone().unsqueeze::<2>()
 }
 
 fn apply_rope_neox_offset<B: Backend>(x: Tensor<B, 3>, pos_offset: usize, theta: f32) -> Tensor<B, 3> {
@@ -781,7 +772,7 @@ impl<B: Backend> Moss<B> {
                 .swap_dims(0, 1);
             let k = h
                 .clone()
-                .mm(blk.attn_k_w.clone())
+                .lin(&blk.attn_k_w)
                 .reshape([t_enc, nh, hd])
                 .swap_dims(0, 1);
             let v = linear(h, &blk.attn_v_w, &blk.attn_v_b)
@@ -854,16 +845,16 @@ impl<B: Backend> Moss<B> {
             let norm = rms_norm_2d(h.clone(), &blk.norm_attn_w, eps);
             let q = norm
                 .clone()
-                .mm(blk.attn_q_w.clone())
+                .lin(&blk.attn_q_w)
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
             let k = norm
                 .clone()
-                .mm(blk.attn_k_w.clone())
+                .lin(&blk.attn_k_w)
                 .reshape([t, nkv, hd])
                 .swap_dims(0, 1);
             let v = norm
-                .mm(blk.attn_v_w.clone())
+                .lin(&blk.attn_v_w)
                 .reshape([t, nkv, hd])
                 .swap_dims(0, 1);
 
@@ -895,12 +886,12 @@ impl<B: Backend> Moss<B> {
             }
             let attn = softmax(scores, 2);
             let o = attn.mm(v_rep).swap_dims(0, 1).reshape([t, nh * hd]);
-            h = h + o.mm(blk.attn_o_w.clone());
+            h = h + o.lin(&blk.attn_o_w);
 
             let fn_in = rms_norm_2d(h.clone(), &blk.norm_ffn_w, eps);
-            let gate = silu(fn_in.clone().mm(blk.ffn_gate_w.clone()));
-            let up = fn_in.mm(blk.ffn_up_w.clone());
-            h = h + (gate * up).mm(blk.ffn_down_w.clone());
+            let gate = silu(fn_in.clone().lin(&blk.ffn_gate_w));
+            let up = fn_in.lin(&blk.ffn_up_w);
+            h = h + (gate * up).lin(&blk.ffn_down_w);
         }
         let h = rms_norm_2d(h, &self.weights.dec_final_norm_w, eps);
         let last = h.slice([(t - 1)..t, 0..self.hp.dec_hidden]);

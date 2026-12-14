@@ -184,9 +184,9 @@ impl GraniteNarHParams {
     }
 }
 
+/// Linear layer over [`FastLinear`] (bias folded in).
 struct Linear<B: Backend> {
-    w_t: Tensor<B, 2>,
-    b: Option<Tensor<B, 1>>,
+    w: crate::fast_linear::FastLinear<B>,
 }
 
 impl<B: Backend> Linear<B> {
@@ -198,41 +198,15 @@ impl<B: Backend> Linear<B> {
         out_dim: usize,
         device: &B::Device,
     ) -> Result<Self, SessionError> {
-        let w_vec = gguf.load_f32(w_name)?;
-        if w_vec.len() != out_dim * in_dim {
-            return Err(SessionError::Other(format!(
-                "{w_name}: expected {} elems [{out_dim}, {in_dim}], got {}",
-                out_dim * in_dim,
-                w_vec.len()
-            )));
-        }
-        let w_t = crate::tensor_from_row_major_t(&w_vec, out_dim, in_dim, device);
-        let b = match b_name {
-            Some(bn) => {
-                let b_vec = gguf.load_f32(bn)?;
-                if b_vec.len() != out_dim {
-                    return Err(SessionError::Other(format!("{bn}: expected {out_dim} elems")));
-                }
-                Some(Tensor::<B, 1>::from_data(TensorData::new(b_vec, [out_dim]), device))
-            }
-            None => None,
-        };
-        Ok(Self { w_t, b })
+        Ok(Self { w: crate::fast_linear::FastLinear::load(gguf, w_name, b_name, in_dim, out_dim, device)? })
     }
 
     fn forward_2d(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let y = x.mm(self.w_t.clone());
-        match &self.b {
-            Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
-            None => y,
-        }
+        self.w.forward(x)
     }
 
     fn forward_3d(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
-        let [b, s, d] = x.dims();
-        let [_, out_d] = self.w_t.dims();
-        let y = self.forward_2d(x.reshape([b * s, d]));
-        y.reshape([b, s, out_d])
+        self.w.forward_nd(x)
     }
 }
 
@@ -642,7 +616,8 @@ pub struct GraniteNar<B: Backend> {
     prj_query: Tensor<B, 3>,
     prj_window_pos: Tensor<B, 3>,
     prj_blocks: Vec<ProjBlock<B>>,
-    dec_token_embd: Tensor<B, 2>,
+    /// Tied token embedding + LM head.
+    dec_lm: crate::fast_linear::LmEmbed<B>,
     dec_blocks: Vec<DecBlock<B>>,
     dec_final_norm: RmsNorm<B>,
     device: B::Device,
@@ -718,10 +693,7 @@ impl<B: Backend> GraniteNar<B> {
             prj_blocks.push(ProjBlock::load(gguf, i, &hp, device)?);
         }
 
-        let dec_token_embd = Tensor::<B, 2>::from_data(
-            TensorData::new(gguf.load_f32("dec.token_embd.weight")?, [hp.dec_vocab_size, hp.dec_hidden]),
-            device,
-        );
+        let dec_lm = crate::fast_linear::LmEmbed::load(gguf, "dec.token_embd.weight", None, hp.dec_hidden, hp.dec_vocab_size, device)?;
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
         for i in 0..hp.dec_n_layers {
             dec_blocks.push(DecBlock::load(gguf, i, &hp, device)?);
@@ -744,7 +716,7 @@ impl<B: Backend> GraniteNar<B> {
             prj_query,
             prj_window_pos,
             prj_blocks,
-            dec_token_embd,
+            dec_lm,
             dec_blocks,
             dec_final_norm,
             device: device.clone(),
@@ -937,11 +909,7 @@ impl<B: Backend> Session for GraniteNar<B> {
                 hp.dec_max_pos_emb
             )));
         }
-        let text_ids_t = Tensor::<B, 1, Int>::from_data(
-            TensorData::new(text_ids.iter().map(|&v| v as i64).collect::<Vec<_>>(), [n_text]),
-            &self.device,
-        );
-        let text_emb = self.dec_token_embd.clone().select(0, text_ids_t);
+        let text_emb = self.dec_lm.embed(&text_ids, &self.device);
         let mut dx = Tensor::cat(vec![audio_in, text_emb], 0) * hp.dec_embedding_multiplier;
         let (cos, sin) = precompute_rope_neox(t_total, hp.dec_head_dim, hp.dec_rope_theta, &self.device);
         for blk in &self.dec_blocks {
@@ -949,7 +917,7 @@ impl<B: Backend> Session for GraniteNar<B> {
         }
         let dx = self.dec_final_norm.forward(dx);
         let text_x = dx.slice([n_audio..t_total, 0..hp.dec_hidden]);
-        let logits = text_x.mm(self.dec_token_embd.clone().transpose());
+        let logits = self.dec_lm.logits(text_x);
         let row_ids_i64: Vec<i64> = logits.argmax(1).reshape([n_text]).to_data().to_vec().unwrap_or_default();
         let row_ids: Vec<i32> = row_ids_i64.into_iter().map(|v| v as i32).collect();
         let final_ids = collapse_drop_eos(&row_ids, hp.dec_eos_id);

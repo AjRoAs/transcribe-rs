@@ -165,9 +165,9 @@ impl GraniteHParams {
     }
 }
 
+/// Linear layer over [`FastLinear`] (bias folded in).
 struct Linear<B: Backend> {
-    w_t: Tensor<B, 2>,
-    b: Option<Tensor<B, 1>>,
+    w: crate::fast_linear::FastLinear<B>,
 }
 
 impl<B: Backend> Linear<B> {
@@ -179,37 +179,15 @@ impl<B: Backend> Linear<B> {
         out_dim: usize,
         device: &B::Device,
     ) -> Result<Self, SessionError> {
-        let w_vec = gguf.load_f32(w_name)?;
-        if w_vec.len() != out_dim * in_dim {
-            return Err(SessionError::Other(format!(
-                "{w_name}: expected {} elems [{out_dim}, {in_dim}], got {}",
-                out_dim * in_dim,
-                w_vec.len()
-            )));
-        }
-        let w_t = crate::tensor_from_row_major_t(&w_vec, out_dim, in_dim, device);
-        let b = match b_name {
-            Some(bn) => {
-                let b_vec = gguf.load_f32(bn)?;
-                Some(Tensor::<B, 1>::from_data(TensorData::new(b_vec, [out_dim]), device))
-            }
-            None => None,
-        };
-        Ok(Self { w_t, b })
+        Ok(Self { w: crate::fast_linear::FastLinear::load(gguf, w_name, b_name, in_dim, out_dim, device)? })
     }
 
     fn forward_2d(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let y = x.mm(self.w_t.clone());
-        match &self.b {
-            Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
-            None => y,
-        }
+        self.w.forward(x)
     }
 
     fn forward_3d(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
-        let [b, s, d] = x.dims();
-        let [_, out_d] = self.w_t.dims();
-        self.forward_2d(x.reshape([b * s, d])).reshape([b, s, out_d])
+        self.w.forward_nd(x)
     }
 }
 
@@ -740,10 +718,10 @@ pub struct Granite<B: Backend> {
     prj_linear: Linear<B>,
     prj_in_norm: LayerNorm<B>,
     prj_blocks: Vec<ProjBlock<B>>,
-    dec_token_embd: Tensor<B, 2>,
+    /// Token embedding + LM head (tied or `dec.output.weight`).
+    dec_lm: crate::fast_linear::LmEmbed<B>,
     dec_blocks: Vec<DecBlock<B>>,
     dec_final_norm: RmsNorm<B>,
-    dec_output_w_t: Option<Tensor<B, 2>>,
     device: B::Device,
 }
 
@@ -806,26 +784,19 @@ impl<B: Backend> Granite<B> {
             prj_blocks.push(ProjBlock::load(gguf, i, &hp, device)?);
         }
 
-        let dec_token_embd = Tensor::<B, 2>::from_data(
-            TensorData::new(gguf.load_f32("dec.token_embd.weight")?, [hp.dec_vocab_size, hp.dec_hidden]),
+        let dec_lm = crate::fast_linear::LmEmbed::load(
+            gguf,
+            "dec.token_embd.weight",
+            (!hp.dec_tie_word_embeddings).then_some("dec.output.weight"),
+            hp.dec_hidden,
+            hp.dec_vocab_size,
             device,
-        );
+        )?;
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
         for i in 0..hp.dec_n_layers {
             dec_blocks.push(DecBlock::load(gguf, i, &hp, device)?);
         }
         let dec_final_norm = RmsNorm::load(gguf, "dec.output_norm.weight", hp.dec_hidden, hp.dec_rms_norm_eps, device)?;
-        let dec_output_w_t = if hp.dec_tie_word_embeddings {
-            None
-        } else {
-            Some(
-                Tensor::<B, 2>::from_data(
-                    TensorData::new(gguf.load_f32("dec.output.weight")?, [hp.dec_vocab_size, hp.dec_hidden]),
-                    device,
-                )
-                .transpose(),
-            )
-        };
 
         Ok(Self {
             hparams: hp,
@@ -842,10 +813,9 @@ impl<B: Backend> Granite<B> {
             prj_linear,
             prj_in_norm,
             prj_blocks,
-            dec_token_embd,
+            dec_lm,
             dec_blocks,
             dec_final_norm,
-            dec_output_w_t,
             device: device.clone(),
         })
     }
@@ -924,10 +894,7 @@ impl<B: Backend> Granite<B> {
     }
 
     fn lm_head(&self, h: Tensor<B, 2>) -> Tensor<B, 2> {
-        let logits = match &self.dec_output_w_t {
-            Some(w_t) => h.mm(w_t.clone()),
-            None => h.mm(self.dec_token_embd.clone().transpose()),
-        };
+        let logits = self.dec_lm.logits(h);
         if self.hparams.dec_logits_scaling > 0.0 && self.hparams.dec_logits_scaling != 1.0 {
             logits / self.hparams.dec_logits_scaling
         } else {
@@ -1035,16 +1002,8 @@ impl<B: Backend> Session for Granite<B> {
             )));
         }
 
-        let prefix_t = Tensor::<B, 1, Int>::from_data(
-            TensorData::new(prefix_ids.iter().map(|&v| v as i64).collect::<Vec<_>>(), [prefix_ids.len()]),
-            &self.device,
-        );
-        let suffix_t = Tensor::<B, 1, Int>::from_data(
-            TensorData::new(suffix_ids.iter().map(|&v| v as i64).collect::<Vec<_>>(), [suffix_ids.len()]),
-            &self.device,
-        );
-        let prefix_emb = self.dec_token_embd.clone().select(0, prefix_t);
-        let suffix_emb = self.dec_token_embd.clone().select(0, suffix_t);
+        let prefix_emb = self.dec_lm.embed(&prefix_ids, &self.device);
+        let suffix_emb = self.dec_lm.embed(&suffix_ids, &self.device);
         let mut h = Tensor::cat(vec![prefix_emb, audio_embeds, suffix_emb], 0) * hp.dec_embedding_multiplier;
 
         let mut caches: Vec<Option<(Tensor<B, 3>, Tensor<B, 3>)>> = vec![None; self.dec_blocks.len()];
@@ -1066,8 +1025,7 @@ impl<B: Backend> Session for Granite<B> {
                 break;
             }
             generated.push(next_tok);
-            let tok_t = Tensor::<B, 1, Int>::from_data(TensorData::new(vec![next_tok as i64], [1]), &self.device);
-            let mut step_h = self.dec_token_embd.clone().select(0, tok_t) * hp.dec_embedding_multiplier;
+            let mut step_h = self.dec_lm.embed(&[next_tok], &self.device) * hp.dec_embedding_multiplier;
             for (blk, cache) in self.dec_blocks.iter().zip(caches.iter_mut()) {
                 step_h = blk.forward_causal(step_h, hp, n_past, cache, &self.device);
             }

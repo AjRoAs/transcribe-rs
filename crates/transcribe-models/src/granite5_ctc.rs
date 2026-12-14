@@ -176,10 +176,9 @@ impl Granite5CtcHParams {
     }
 }
 
+/// Linear layer over [`FastLinear`] (bias folded in).
 struct Linear<B: Backend> {
-    /// Stored transposed as [in_dim, out_dim] for `x @ w_t`.
-    w_t: Tensor<B, 2>,
-    b: Option<Tensor<B, 1>>,
+    w: crate::fast_linear::FastLinear<B>,
 }
 
 impl<B: Backend> Linear<B> {
@@ -191,37 +190,11 @@ impl<B: Backend> Linear<B> {
         out_dim: usize,
         device: &B::Device,
     ) -> Result<Self, SessionError> {
-        let w_vec = gguf.load_f32(w_name)?;
-        if w_vec.len() != out_dim * in_dim {
-            return Err(SessionError::Other(format!(
-                "{w_name}: expected {} elements [{out_dim}, {in_dim}], got {}",
-                out_dim * in_dim,
-                w_vec.len()
-            )));
-        }
-        let w_t = crate::tensor_from_row_major_t(&w_vec, out_dim, in_dim, device);
-        let b = match b_name {
-            Some(bn) => {
-                let b_vec = gguf.load_f32(bn)?;
-                if b_vec.len() != out_dim {
-                    return Err(SessionError::Other(format!(
-                        "{bn}: expected {out_dim} elements, got {}",
-                        b_vec.len()
-                    )));
-                }
-                Some(Tensor::<B, 1>::from_data(TensorData::new(b_vec, [out_dim]), device))
-            }
-            None => None,
-        };
-        Ok(Self { w_t, b })
+        Ok(Self { w: crate::fast_linear::FastLinear::load(gguf, w_name, b_name, in_dim, out_dim, device)? })
     }
 
     fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let y = x.mm(self.w_t.clone());
-        match &self.b {
-            Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
-            None => y,
-        }
+        self.w.forward(x)
     }
 }
 
