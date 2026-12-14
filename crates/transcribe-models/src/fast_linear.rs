@@ -1381,19 +1381,6 @@ impl<B: Backend> LmEmbed<B> {
         Tensor::from_data(TensorData::new(rows, [ids.len(), self.dim]), device)
     }
 
-    /// Embedding row of `id` (clamped) appended to `out`, for host-side
-    /// prompt assembly.
-    pub(crate) fn row_into(&self, id: i32, out: &mut Vec<f32>) {
-        let r = (id.max(0) as usize).min(self.vocab - 1);
-        match (&self.dev_table, &self.table) {
-            (Some(t), _) => out.extend(crate::host_vec(&t.clone().slice([r..r + 1, 0..self.dim]))),
-            (None, Some(t)) => t.row_into(r, out),
-            (None, None) => {
-                self.head.host_row(r, out);
-            }
-        }
-    }
-
     /// Logits `[m, vocab]` of hidden states `h: [m, dim]`.
     pub(crate) fn logits(&self, h: Tensor<B, 2>) -> Tensor<B, 2> {
         self.head.forward(h)

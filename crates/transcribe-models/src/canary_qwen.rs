@@ -3,11 +3,9 @@
 //! Port of transcribe.cpp's `src/arch/canary_qwen/` (FastConformer perception encoder
 //! + Linear(1024 -> 2048) projection + Qwen3-1.7B causal LM decoder).
 
-use crate::fast_linear::{FastLinear, LinExt, LmEmbed};
-use crate::fast_ops::Mm;
-use crate::fast_ops::{silu, softmax};
+use crate::qwen3_asr::{argmax_f32, KvCache, Qwen3DecConfig, Qwen3Decoder};
 use burn::tensor::backend::Backend;
-use burn::tensor::{Tensor, TensorData};
+use burn::tensor::Tensor;
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
@@ -16,7 +14,7 @@ use transcribe_core::session::{
 use transcribe_core::tokenizer::Tokenizer;
 
 use crate::canary::{
-    drop_nemo_padding_frame, load_linear_t, load_vec1d, predict_t_enc, FastConformerConfig,
+    drop_nemo_padding_frame, predict_t_enc, FastConformerConfig,
     FastConformerEncoder,
 };
 
@@ -153,119 +151,15 @@ fn read_hparams(gguf: &GgufFile, tok: &Tokenizer) -> Result<(CanaryQwenHParams, 
     Ok((hp, mel_cfg))
 }
 
-fn rms_norm_2d<B: Backend>(x: Tensor<B, 2>, weight: &Tensor<B, 1>, eps: f32) -> Tensor<B, 2> {
-    let ms = x.clone().powf_scalar(2.0).mean_dim(1);
-    let inv = (ms + eps).sqrt().recip();
-    x * inv * weight.clone().unsqueeze_dim::<2>(0)
-}
-
-fn rms_norm_3d<B: Backend>(x: Tensor<B, 3>, weight: &Tensor<B, 1>, eps: f32) -> Tensor<B, 3> {
-    let ms = x.clone().powf_scalar(2.0).mean_dim(2);
-    let inv = (ms + eps).sqrt().recip();
-    let [d] = weight.dims();
-    x * inv * weight.clone().reshape([1, 1, d])
-}
-
-/// NeoX-style RoPE on [H, T, D].
-fn apply_rope_neox<B: Backend>(
-    x: Tensor<B, 3>,
-    n_past: usize,
-    theta: f32,
-    device: &B::Device,
-) -> Tensor<B, 3> {
-    let [h, t, d] = x.dims();
-    let half = d / 2;
-    let mut cos_v = Vec::with_capacity(t * half);
-    let mut sin_v = Vec::with_capacity(t * half);
-    for pos in n_past..(n_past + t) {
-        let p = pos as f32;
-        for j in 0..half {
-            let freq = p / theta.powf((2 * j) as f32 / d as f32);
-            cos_v.push(freq.cos());
-            sin_v.push(freq.sin());
-        }
-    }
-    let cos = Tensor::<B, 3>::from_data(TensorData::new(cos_v, [1, t, half]), device);
-    let sin = Tensor::<B, 3>::from_data(TensorData::new(sin_v, [1, t, half]), device);
-    let x0 = x.clone().slice([0..h, 0..t, 0..half]);
-    let x1 = x.slice([0..h, 0..t, half..d]);
-    let o0 = x0.clone() * cos.clone() - x1.clone() * sin.clone();
-    let o1 = x0 * sin + x1 * cos;
-    Tensor::cat(vec![o0, o1], 2)
-}
-
-fn repeat_kv<B: Backend>(x: Tensor<B, 3>, n_rep: usize) -> Tensor<B, 3> {
-    if n_rep == 1 {
-        return x;
-    }
-    let [n_kv, t, d] = x.dims();
-    x.unsqueeze_dim::<4>(1)
-        .repeat_dim(1, n_rep)
-        .reshape([n_kv * n_rep, t, d])
-}
-
-fn causal_mask<B: Backend>(n_tokens: usize, n_kv: usize, n_past: usize, device: &B::Device) -> Tensor<B, 3> {
-    let mut data = vec![0.0f32; n_tokens * n_kv];
-    for q in 0..n_tokens {
-        let max_k = n_past + q;
-        for k in (max_k + 1)..n_kv {
-            data[q * n_kv + k] = -1e9;
-        }
-    }
-    Tensor::<B, 3>::from_data(TensorData::new(data, [1, n_tokens, n_kv]), device)
-}
-
-struct QwenDecBlock<B: Backend> {
-    norm_attn_w: Tensor<B, 1>,
-    norm_ffn_w: Tensor<B, 1>,
-    attn_q_w_t: FastLinear<B>,
-    attn_k_w_t: FastLinear<B>,
-    attn_v_w_t: FastLinear<B>,
-    attn_o_w_t: FastLinear<B>,
-    attn_q_norm: Tensor<B, 1>,
-    attn_k_norm: Tensor<B, 1>,
-    ffn_gate_w_t: FastLinear<B>,
-    ffn_up_w_t: FastLinear<B>,
-    ffn_down_w_t: FastLinear<B>,
-}
-
-impl<B: Backend> QwenDecBlock<B> {
-    fn load(
-        gguf: &GgufFile,
-        idx: usize,
-        hp: &CanaryQwenHParams,
-        device: &B::Device,
-    ) -> Result<Self, SessionError> {
-        let hidden = hp.dec_hidden;
-        let kv_dim = hp.dec_n_kv_heads * hp.dec_head_dim;
-        let inter = hp.dec_intermediate;
-        let p = |s: &str| format!("dec.blocks.{idx}.{s}");
-        Ok(Self {
-            norm_attn_w: load_vec1d(gguf, &p("norm_attn.weight"), hidden, device)?,
-            norm_ffn_w: load_vec1d(gguf, &p("norm_ffn.weight"), hidden, device)?,
-            attn_q_w_t: load_linear_t(gguf, &p("attn.q.weight"), hidden, hidden, device)?,
-            attn_k_w_t: load_linear_t(gguf, &p("attn.k.weight"), hidden, kv_dim, device)?,
-            attn_v_w_t: load_linear_t(gguf, &p("attn.v.weight"), hidden, kv_dim, device)?,
-            attn_o_w_t: load_linear_t(gguf, &p("attn.o.weight"), hidden, hidden, device)?,
-            attn_q_norm: load_vec1d(gguf, &p("attn.q_norm.weight"), hp.dec_head_dim, device)?,
-            attn_k_norm: load_vec1d(gguf, &p("attn.k_norm.weight"), hp.dec_head_dim, device)?,
-            ffn_gate_w_t: load_linear_t(gguf, &p("ffn.gate.weight"), hidden, inter, device)?,
-            ffn_up_w_t: load_linear_t(gguf, &p("ffn.up.weight"), hidden, inter, device)?,
-            ffn_down_w_t: load_linear_t(gguf, &p("ffn.down.weight"), inter, hidden, device)?,
-        })
-    }
-}
-
 pub struct CanaryQwen<B: Backend> {
     device: B::Device,
     hp: CanaryQwenHParams,
     tok: Tokenizer,
     mel: MelFrontend,
     encoder: FastConformerEncoder<B>,
-    /// Tied token embedding `[vocab, hidden]` + LM head.
-    dec_lm: LmEmbed<B>,
-    dec_blocks: Vec<QwenDecBlock<B>>,
-    dec_final_norm_w: Tensor<B, 1>,
+    /// Qwen3 LLM (shared with qwen3_asr / funasr_nano: host KV cache and
+    /// integer-kernel linears on CPU).
+    decoder: Qwen3Decoder<B>,
     prompt_prefix_ids: Vec<i32>,
     prompt_suffix_ids: Vec<i32>,
 }
@@ -303,13 +197,22 @@ impl<B: Backend> CanaryQwen<B> {
         let encoder =
             FastConformerEncoder::load(gguf, enc_cfg, Some(hp.perception_output_dim), device)?;
 
-        let dec_lm = LmEmbed::load(gguf, "dec.token_embd.weight", None, hp.dec_hidden, hp.dec_vocab_size, device)?;
-        let dec_final_norm_w = load_vec1d(gguf, "dec.output_norm.weight", hp.dec_hidden, device)?;
-
-        let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
-        for i in 0..hp.dec_n_layers {
-            dec_blocks.push(QwenDecBlock::load(gguf, i, &hp, device)?);
-        }
+        let decoder = Qwen3Decoder::load(
+            gguf,
+            Qwen3DecConfig {
+                n_layers: hp.dec_n_layers,
+                hidden: hp.dec_hidden,
+                intermediate: hp.dec_intermediate,
+                n_heads: hp.dec_n_heads,
+                n_kv_heads: hp.dec_n_kv_heads,
+                head_dim: hp.dec_head_dim,
+                vocab_size: hp.dec_vocab_size,
+                rms_norm_eps: hp.dec_rms_norm_eps,
+                rope_theta: hp.dec_rope_theta,
+            },
+            "dec.blocks",
+            device,
+        )?;
 
         Ok(Self {
             device: device.clone(),
@@ -317,98 +220,15 @@ impl<B: Backend> CanaryQwen<B> {
             tok,
             mel,
             encoder,
-            dec_lm,
-            dec_blocks,
-            dec_final_norm_w,
+            decoder,
             prompt_prefix_ids,
             prompt_suffix_ids,
         })
     }
 
-    fn decode_embeds(
-        &self,
-        mut x: Tensor<B, 2>,
-        n_past: usize,
-        kv_cache: &mut [Option<(Tensor<B, 3>, Tensor<B, 3>)>],
-    ) -> i32 {
-        let [n_tokens, hidden] = x.dims();
-        let nh = self.hp.dec_n_heads;
-        let nkv = self.hp.dec_n_kv_heads;
-        let hd = self.hp.dec_head_dim;
-        let n_rep = nh / nkv;
-        let scale = 1.0f32 / (hd as f32).sqrt();
-        let eps = self.hp.dec_rms_norm_eps;
-        let n_kv = n_past + n_tokens;
-        let mask = if n_tokens > 1 {
-            Some(causal_mask(n_tokens, n_kv, n_past, &self.device))
-        } else {
-            None
-        };
-
-        for (il, blk) in self.dec_blocks.iter().enumerate() {
-            let xn = rms_norm_2d(x.clone(), &blk.norm_attn_w, eps);
-            let q = xn
-                .clone()
-                .lin(&blk.attn_q_w_t)
-                .reshape([n_tokens, nh, hd])
-                .swap_dims(0, 1);
-            let k = xn
-                .clone()
-                .lin(&blk.attn_k_w_t)
-                .reshape([n_tokens, nkv, hd])
-                .swap_dims(0, 1);
-            let v_new = xn
-                .lin(&blk.attn_v_w_t)
-                .reshape([n_tokens, nkv, hd])
-                .swap_dims(0, 1);
-
-            let q = rms_norm_3d(q, &blk.attn_q_norm, eps);
-            let k = rms_norm_3d(k, &blk.attn_k_norm, eps);
-            let q = apply_rope_neox(q, n_past, self.hp.dec_rope_theta, &self.device);
-            let k_new = apply_rope_neox(k, n_past, self.hp.dec_rope_theta, &self.device);
-
-            let (k_all, v_all) = match kv_cache[il].take() {
-                Some((kp, vp)) => (
-                    Tensor::cat(vec![kp, k_new], 1),
-                    Tensor::cat(vec![vp, v_new], 1),
-                ),
-                None => (k_new, v_new),
-            };
-            kv_cache[il] = Some((k_all.clone(), v_all.clone()));
-
-            let k_rep = repeat_kv(k_all, n_rep);
-            let v_rep = repeat_kv(v_all, n_rep);
-            let mut scores = q.mm_scaled(k_rep.swap_dims(1, 2), scale);
-            if let Some(m) = &mask {
-                scores = scores + m.clone();
-            }
-            let attn = softmax(scores, 2);
-            let o = attn.mm(v_rep).swap_dims(0, 1).reshape([n_tokens, hidden]);
-            let o = o.lin(&blk.attn_o_w_t);
-            x = x + o;
-
-            // SwiGLU FFN
-            let xn = rms_norm_2d(x.clone(), &blk.norm_ffn_w, eps);
-            let gate = silu(xn.clone().lin(&blk.ffn_gate_w_t));
-            let up = xn.lin(&blk.ffn_up_w_t);
-            let ff = (gate * up).lin(&blk.ffn_down_w_t);
-            x = x + ff;
-        }
-
-        let x_last = x.slice([(n_tokens - 1)..n_tokens, 0..hidden]);
-        let x_last = rms_norm_2d(x_last, &self.dec_final_norm_w, eps);
-        let logits = self.dec_lm.logits(x_last);
-        let data = logits.to_data();
-        let slice = data.as_slice::<f32>().expect("f32 logits");
-        let mut best_id = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (i, &v) in slice.iter().enumerate() {
-            if v > best_val {
-                best_val = v;
-                best_id = i;
-            }
-        }
-        best_id as i32
+    /// Feed `x: [T, hidden]` at `n_past`; greedy next token.
+    fn decode_embeds(&self, x: Tensor<B, 2>, n_past: usize, kv: &mut KvCache<B>) -> Result<i32, SessionError> {
+        Ok(argmax_f32(&self.decoder.forward_last_logits(x, n_past, kv, &self.device)?))
     }
 }
 
@@ -450,8 +270,8 @@ impl<B: Backend> Session for CanaryQwen<B> {
                     self.encoder.encode(&mel_buf, mel_res.n_mels, mel_frames, &self.device);
                 let [t_enc, _] = audio_emb.dims();
 
-                let pref_emb = self.dec_lm.embed(&self.prompt_prefix_ids, &self.device);
-                let suff_emb = self.dec_lm.embed(&self.prompt_suffix_ids, &self.device);
+                let pref_emb = self.decoder.embed_ids(&self.prompt_prefix_ids, &self.device);
+                let suff_emb = self.decoder.embed_ids(&self.prompt_suffix_ids, &self.device);
                 let prompt_emb = Tensor::cat(vec![pref_emb, audio_emb, suff_emb], 0);
                 let t_prompt = self.prompt_prefix_ids.len() + t_enc + self.prompt_suffix_ids.len();
                 if t_prompt >= self.hp.dec_max_position {
@@ -461,14 +281,13 @@ impl<B: Backend> Session for CanaryQwen<B> {
                     )));
                 }
 
-                let mut kv_cache: Vec<Option<(Tensor<B, 3>, Tensor<B, 3>)>> =
-                    vec![None; self.dec_blocks.len()];
+                let mut kv_cache = KvCache::new(self.hp.dec_n_layers);
                 let max_new = params
                     .max_tokens
                     .unwrap_or(K_GEN_RESERVE)
                     .min(self.hp.dec_max_position.saturating_sub(t_prompt));
 
-                let mut next = self.decode_embeds(prompt_emb, 0, &mut kv_cache);
+                let mut next = self.decode_embeds(prompt_emb, 0, &mut kv_cache)?;
                 let mut generated = Vec::new();
                 let mut n_past = t_prompt;
                 while next != self.hp.eos_token_id && generated.len() < max_new {
@@ -476,8 +295,8 @@ impl<B: Backend> Session for CanaryQwen<B> {
                     if generated.len() >= max_new {
                         break;
                     }
-                    let emb = self.dec_lm.embed(&[next], &self.device);
-                    next = self.decode_embeds(emb, n_past, &mut kv_cache);
+                    let emb = self.decoder.embed_ids(&[next], &self.device);
+                    next = self.decode_embeds(emb, n_past, &mut kv_cache)?;
                     n_past += 1;
                 }
                 n_generated = generated.len();
@@ -503,39 +322,5 @@ impl<B: Backend> Session for CanaryQwen<B> {
             tr.tokens_per_second = n_generated as f64 / tr.decode_secs;
         }
         Ok(tr)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use transcribe_core::backend::Cpu;
-
-    #[test]
-    fn rope_neox_preserves_norm() {
-        let device = <Cpu as Backend>::Device::default();
-        let x = Tensor::<Cpu, 3>::from_data(
-            TensorData::new(vec![1.0f32, 2.0, 3.0, 4.0, -1.0, 0.5, 2.5, -0.5], [1, 2, 4]),
-            &device,
-        );
-        let y = apply_rope_neox(x.clone(), 5, 1_000_000.0, &device);
-        let nx: Vec<f32> = x.powf_scalar(2.0).sum_dim(2).to_data().as_slice::<f32>().unwrap().to_vec();
-        let ny: Vec<f32> = y.powf_scalar(2.0).sum_dim(2).to_data().as_slice::<f32>().unwrap().to_vec();
-        for (a, b) in nx.iter().zip(ny.iter()) {
-            assert!((a - b).abs() < 1e-4, "norm changed: {a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn repeat_kv_expands_heads() {
-        let device = <Cpu as Backend>::Device::default();
-        let x = Tensor::<Cpu, 3>::from_data(
-            TensorData::new(vec![1.0f32, 2.0, 3.0, 4.0], [2, 1, 2]),
-            &device,
-        );
-        let y = repeat_kv(x, 2);
-        assert_eq!(y.dims(), [4, 1, 2]);
-        let s = y.to_data().as_slice::<f32>().unwrap().to_vec();
-        assert_eq!(s, vec![1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0]);
     }
 }

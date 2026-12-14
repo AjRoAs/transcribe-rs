@@ -10,8 +10,8 @@
 //! `Segment`s with `speaker` populated and clean dediarized `Transcript.text`.
 
 use crate::fast_linear::{FastLinear, LinExt};
-use crate::fast_ops::Mm;
-use crate::fast_ops::{gelu, silu, softmax};
+use crate::fast_ops::{gelu, silu};
+use crate::qwen3_asr::{argmax_f32, KvCache, Qwen3DecConfig, Qwen3Decoder};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;
@@ -486,20 +486,6 @@ struct EncBlock<B: Backend> {
     ffn_fc2_b: Tensor<B, 1>,
 }
 
-struct DecBlock<B: Backend> {
-    norm_attn_w: Tensor<B, 1>,
-    norm_ffn_w: Tensor<B, 1>,
-    attn_q_w: FastLinear<B>,
-    attn_k_w: FastLinear<B>,
-    attn_v_w: FastLinear<B>,
-    attn_o_w: FastLinear<B>,
-    attn_q_norm: Tensor<B, 1>,
-    attn_k_norm: Tensor<B, 1>,
-    ffn_gate_w: FastLinear<B>,
-    ffn_up_w: FastLinear<B>,
-    ffn_down_w: FastLinear<B>,
-}
-
 struct MossWeights<B: Backend> {
     conv0_w: Tensor<B, 3>,
     conv0_b: Tensor<B, 1>,
@@ -517,10 +503,8 @@ struct MossWeights<B: Backend> {
     adaptor_norm_w: Tensor<B, 1>,
     adaptor_norm_b: Tensor<B, 1>,
 
-    /// Tied token embedding `[vocab_size, dec_hidden]` + LM head.
-    dec_lm: crate::fast_linear::LmEmbed<B>,
-    dec_blocks: Vec<DecBlock<B>>,
-    dec_final_norm_w: Tensor<B, 1>,
+    /// Qwen3 causal LM (shared decoder: host KV cache, integer kernels).
+    decoder: Qwen3Decoder<B>,
 }
 
 impl<B: Backend> MossWeights<B> {
@@ -529,9 +513,6 @@ impl<B: Backend> MossWeights<B> {
         let ffn = hp.enc_ffn_dim;
         let nm = hp.enc_num_mel_bins;
         let dh = hp.dec_hidden;
-        let di = hp.dec_intermediate;
-        let q_out = hp.dec_n_heads * hp.dec_head_dim;
-        let kv_out = hp.dec_n_kv_heads * hp.dec_head_dim;
 
         let c0 = gguf.load_f32("enc.conv.0.weight")?;
         let conv0_w = Tensor::from_data(TensorData::new(c0, [ed, nm, 3]), device);
@@ -574,26 +555,22 @@ impl<B: Backend> MossWeights<B> {
         let adaptor_norm_w = load_1d(gguf, "adaptor.norm_out.weight", device)?;
         let adaptor_norm_b = load_1d(gguf, "adaptor.norm_out.bias", device)?;
 
-        let dec_lm = crate::fast_linear::LmEmbed::load(gguf, "dec.token_embd.weight", None, dh, hp.dec_vocab_size, device)?;
-
-        let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
-        for i in 0..hp.dec_n_layers {
-            let p = format!("dec.blocks.{i}");
-            dec_blocks.push(DecBlock {
-                norm_attn_w: load_1d(gguf, &format!("{p}.norm_attn.weight"), device)?,
-                norm_ffn_w: load_1d(gguf, &format!("{p}.norm_ffn.weight"), device)?,
-                attn_q_w: load_linear_w(gguf, &format!("{p}.attn.q.weight"), dh, q_out, device)?,
-                attn_k_w: load_linear_w(gguf, &format!("{p}.attn.k.weight"), dh, kv_out, device)?,
-                attn_v_w: load_linear_w(gguf, &format!("{p}.attn.v.weight"), dh, kv_out, device)?,
-                attn_o_w: load_linear_w(gguf, &format!("{p}.attn.o.weight"), q_out, dh, device)?,
-                attn_q_norm: load_1d(gguf, &format!("{p}.attn.q_norm.weight"), device)?,
-                attn_k_norm: load_1d(gguf, &format!("{p}.attn.k_norm.weight"), device)?,
-                ffn_gate_w: load_linear_w(gguf, &format!("{p}.ffn.gate.weight"), dh, di, device)?,
-                ffn_up_w: load_linear_w(gguf, &format!("{p}.ffn.up.weight"), dh, di, device)?,
-                ffn_down_w: load_linear_w(gguf, &format!("{p}.ffn.down.weight"), di, dh, device)?,
-            });
-        }
-        let dec_final_norm_w = load_1d(gguf, "dec.output_norm.weight", device)?;
+        let decoder = Qwen3Decoder::load(
+            gguf,
+            Qwen3DecConfig {
+                n_layers: hp.dec_n_layers,
+                hidden: dh,
+                intermediate: hp.dec_intermediate,
+                n_heads: hp.dec_n_heads,
+                n_kv_heads: hp.dec_n_kv_heads,
+                head_dim: hp.dec_head_dim,
+                vocab_size: hp.dec_vocab_size,
+                rms_norm_eps: hp.dec_rms_norm_eps,
+                rope_theta: hp.dec_rope_theta,
+            },
+            "dec.blocks",
+            device,
+        )?;
 
         Ok(Self {
             conv0_w,
@@ -610,9 +587,7 @@ impl<B: Backend> MossWeights<B> {
             adaptor_fc2_b,
             adaptor_norm_w,
             adaptor_norm_b,
-            dec_lm,
-            dec_blocks,
-            dec_final_norm_w,
+            decoder,
         })
     }
 }
@@ -628,67 +603,10 @@ fn layer_norm<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tensor<B, 1>, e
     (diff / (var + eps).sqrt()) * w.clone().unsqueeze::<2>() + b.clone().unsqueeze::<2>()
 }
 
-fn rms_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B, 2> {
-    let rms = (x.clone().powf_scalar(2.0).mean_dim(1) + eps).sqrt();
-    (x / rms) * w.clone().unsqueeze::<2>()
-}
-
-fn rms_norm_3d<B: Backend>(x: Tensor<B, 3>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B, 3> {
-    let rms = (x.clone().powf_scalar(2.0).mean_dim(2) + eps).sqrt();
-    (x / rms) * w.clone().unsqueeze::<3>()
-}
-
 fn linear<B: Backend>(x: Tensor<B, 2>, w: &FastLinear<B>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
     w.forward(x) + b.clone().unsqueeze::<2>()
 }
 
-fn apply_rope_neox_offset<B: Backend>(x: Tensor<B, 3>, pos_offset: usize, theta: f32) -> Tensor<B, 3> {
-    let [h, t, d] = x.dims();
-    let half = d / 2;
-    let device = x.device();
-    let mut cos_v = Vec::with_capacity(t * half);
-    let mut sin_v = Vec::with_capacity(t * half);
-    for step in 0..t {
-        let pos = (pos_offset + step) as f32;
-        for i in 0..half {
-            let freq = 1.0f32 / theta.powf((2 * i) as f32 / d as f32);
-            let ang = pos * freq;
-            cos_v.push(ang.cos());
-            sin_v.push(ang.sin());
-        }
-    }
-    let cos: Tensor<B, 3> = Tensor::from_data(TensorData::new(cos_v, [1, t, half]), &device);
-    let sin: Tensor<B, 3> = Tensor::from_data(TensorData::new(sin_v, [1, t, half]), &device);
-    let x1 = x.clone().slice([0..h, 0..t, 0..half]);
-    let x2 = x.slice([0..h, 0..t, half..d]);
-    let y1 = x1.clone() * cos.clone() - x2.clone() * sin.clone();
-    let y2 = x2 * cos + x1 * sin;
-    Tensor::cat(vec![y1, y2], 2)
-}
-
-fn repeat_kv<B: Backend>(x: Tensor<B, 3>, n_rep: usize) -> Tensor<B, 3> {
-    if n_rep == 1 {
-        return x;
-    }
-    let [h_kv, t, d] = x.dims();
-    x.unsqueeze_dim::<4>(1)
-        .repeat_dim(1, n_rep)
-        .reshape([h_kv * n_rep, t, d])
-}
-
-struct KvCache<B: Backend> {
-    k: Vec<Option<Tensor<B, 3>>>, // [n_kv_heads, T_past, head_dim]
-    v: Vec<Option<Tensor<B, 3>>>,
-}
-
-impl<B: Backend> KvCache<B> {
-    fn new(n_layers: usize) -> Self {
-        Self {
-            k: vec![None; n_layers],
-            v: vec![None; n_layers],
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Model & Session
@@ -825,75 +743,9 @@ impl<B: Backend> Moss<B> {
         y.to_data().to_vec().unwrap()
     }
 
-    fn decoder_step(&self, x: Tensor<B, 2>, pos_offset: usize, cache: &mut KvCache<B>) -> Tensor<B, 2> {
-        let [t, _] = x.dims();
-        let nh = self.hp.dec_n_heads;
-        let nkv = self.hp.dec_n_kv_heads;
-        let hd = self.hp.dec_head_dim;
-        let n_rep = nh / nkv;
-        let scale = 1.0 / (hd as f32).sqrt();
-        let eps = self.hp.dec_rms_norm_eps;
-
-        let mut h = x;
-        for (i, blk) in self.weights.dec_blocks.iter().enumerate() {
-            let norm = rms_norm_2d(h.clone(), &blk.norm_attn_w, eps);
-            let q = norm
-                .clone()
-                .lin(&blk.attn_q_w)
-                .reshape([t, nh, hd])
-                .swap_dims(0, 1);
-            let k = norm
-                .clone()
-                .lin(&blk.attn_k_w)
-                .reshape([t, nkv, hd])
-                .swap_dims(0, 1);
-            let v = norm
-                .lin(&blk.attn_v_w)
-                .reshape([t, nkv, hd])
-                .swap_dims(0, 1);
-
-            let q = apply_rope_neox_offset(rms_norm_3d(q, &blk.attn_q_norm, eps), pos_offset, self.hp.dec_rope_theta);
-            let k = apply_rope_neox_offset(rms_norm_3d(k, &blk.attn_k_norm, eps), pos_offset, self.hp.dec_rope_theta);
-
-            let (k_all, v_all) = match (cache.k[i].take(), cache.v[i].take()) {
-                (Some(pk), Some(pv)) => (Tensor::cat(vec![pk, k], 1), Tensor::cat(vec![pv, v], 1)),
-                _ => (k, v),
-            };
-            let t_k = k_all.dims()[1];
-            cache.k[i] = Some(k_all.clone());
-            cache.v[i] = Some(v_all.clone());
-
-            let k_rep = repeat_kv(k_all, n_rep);
-            let v_rep = repeat_kv(v_all, n_rep);
-
-            let mut scores = q.mm_scaled(k_rep.swap_dims(1, 2), scale);
-            if t > 1 {
-                let mut mask = vec![0.0f32; t * t_k];
-                for row in 0..t {
-                    let cur_pos = pos_offset + row;
-                    for col in (cur_pos + 1)..t_k {
-                        mask[row * t_k + col] = f32::NEG_INFINITY;
-                    }
-                }
-                let mask_t: Tensor<B, 3> = Tensor::from_data(TensorData::new(mask, [1, t, t_k]), &self.device);
-                scores = scores + mask_t;
-            }
-            let attn = softmax(scores, 2);
-            let o = attn.mm(v_rep).swap_dims(0, 1).reshape([t, nh * hd]);
-            h = h + o.lin(&blk.attn_o_w);
-
-            let fn_in = rms_norm_2d(h.clone(), &blk.norm_ffn_w, eps);
-            let gate = silu(fn_in.clone().lin(&blk.ffn_gate_w));
-            let up = fn_in.lin(&blk.ffn_up_w);
-            h = h + (gate * up).lin(&blk.ffn_down_w);
-        }
-        let h = rms_norm_2d(h, &self.weights.dec_final_norm_w, eps);
-        let last = h.slice([(t - 1)..t, 0..self.hp.dec_hidden]);
-        self.weights.dec_lm.logits(last)
-    }
-
-    fn embed_token(&self, id: u32, out: &mut Vec<f32>) {
-        self.weights.dec_lm.row_into(id.min(i32::MAX as u32) as i32, out);
+    /// Greedy next token after feeding `x: [T, hidden]` at `pos_offset`.
+    fn decoder_step(&self, x: Tensor<B, 2>, pos_offset: usize, cache: &mut KvCache<B>) -> Result<u32, SessionError> {
+        Ok(argmax_f32(&self.weights.decoder.forward_last_logits(x, pos_offset, cache, &self.device)?) as u32)
     }
 }
 
@@ -917,10 +769,8 @@ impl<B: Backend> Session for Moss<B> {
 
         let (prompt_ids, audio_positions) = build_prompt_tokens(&self.hp, audio_seq_len);
         let prompt_len = prompt_ids.len();
-        let mut prompt_emb = Vec::with_capacity(prompt_len * dh);
-        for &id in &prompt_ids {
-            self.embed_token(id, &mut prompt_emb);
-        }
+        let ids: Vec<i32> = prompt_ids.iter().map(|&id| id.min(i32::MAX as u32) as i32).collect();
+        let mut prompt_emb = crate::host_vec(&self.weights.decoder.embed_ids(&ids, &self.device));
         for (j, &pos) in audio_positions.iter().enumerate() {
             if j < audio_seq_len && pos < prompt_len {
                 prompt_emb[pos * dh..(pos + 1) * dh].copy_from_slice(&enc_host[j * dh..(j + 1) * dh]);
@@ -929,27 +779,18 @@ impl<B: Backend> Session for Moss<B> {
 
         let mut cache = KvCache::new(self.hp.dec_n_layers);
         let x0: Tensor<B, 2> = Tensor::from_data(TensorData::new(prompt_emb, [prompt_len, dh]), &self.device);
-        let mut logits = self.decoder_step(x0, 0, &mut cache);
+        let mut next_id = self.decoder_step(x0, 0, &mut cache)?;
         let mut pos = prompt_len;
 
         let max_new = params.max_tokens.unwrap_or(512);
         let mut generated: Vec<u32> = Vec::new();
         for _ in 0..max_new {
-            let logits_v: Vec<f32> = logits.to_data().to_vec().unwrap();
-            let next_id = logits_v
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(self.hp.eos_token_id);
             if next_id == self.hp.eos_token_id {
                 break;
             }
             generated.push(next_id);
-            let mut emb = Vec::with_capacity(self.hp.dec_hidden);
-            self.embed_token(next_id, &mut emb);
-            let xt: Tensor<B, 2> = Tensor::from_data(TensorData::new(emb, [1, dh]), &self.device);
-            logits = self.decoder_step(xt, pos, &mut cache);
+            let xt = self.weights.decoder.embed_ids(&[next_id.min(i32::MAX as u32) as i32], &self.device);
+            next_id = self.decoder_step(xt, pos, &mut cache)?;
             pos += 1;
         }
 
