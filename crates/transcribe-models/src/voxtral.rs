@@ -329,7 +329,7 @@ struct VoxtralWeights<B: Backend, D: Backend> {
     proj_linear_1_w_t: Tensor<B, 2>, // [proj_in, dec_hidden]
     proj_linear_2_w_t: Tensor<B, 2>, // [dec_hidden, dec_hidden]
 
-    token_embd: Vec<half::f16>, // [vocab, dec_hidden] row-major, half precision (0.8 GB less than f32)
+    token_embd: crate::fast_linear::EmbeddingTable, // [vocab, dec_hidden], in the GGUF's precision
     output: crate::fast_linear::FastLinear<D>, // dec_hidden -> vocab (UNTIED)
     dec_blocks: Vec<DecBlock<D>>,
     dec_norm_w: Vec<f32>,
@@ -569,17 +569,7 @@ impl<B: Backend> Voxtral<B> {
         let proj_linear_2_w_t = load_linear_t(gguf, "proj.linear_2.weight", dh, dh, device)?;
 
         let dec_device = <Cpu as Backend>::Device::default();
-        let token_embd: Vec<half::f16> = {
-            let v = gguf.load_f32("dec.token_embd.weight")?;
-            if v.len() != hp.dec_vocab_size * dh {
-                return Err(SessionError::Other(format!(
-                    "voxtral: dec.token_embd.weight len {} != {}*{dh}",
-                    v.len(),
-                    hp.dec_vocab_size
-                )));
-            }
-            v.iter().map(|&x| half::f16::from_f32(x)).collect()
-        };
+        let token_embd = crate::fast_linear::EmbeddingTable::load(gguf, "dec.token_embd.weight", dh, hp.dec_vocab_size)?;
         let host_1d = |name: &str| -> Result<Vec<f32>, SessionError> {
             let v = gguf.load_f32(name)?;
             if v.len() != dh {
@@ -678,10 +668,8 @@ impl<B: Backend> Voxtral<B> {
 
     /// Embedding rows of `ids`, appended to `out`.
     fn embed_tokens(&self, ids: &[i32], out: &mut Vec<f32>) {
-        let dh = self.hp.dec_hidden;
         for &id in ids {
-            let row = &self.w.token_embd[id as usize * dh..(id as usize + 1) * dh];
-            out.extend(row.iter().map(|v| v.to_f32()));
+            self.w.token_embd.row_into(id as usize, out);
         }
     }
 

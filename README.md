@@ -72,11 +72,11 @@ Measured on CPU against the `transformers` fp32 oracles (`scripts/verify/cmp.py`
 | `cohere-transcribe-2.0` (2B) | 4.1 GB BF16 | 2.2 GB — exact (4/4: en/es/de/zh) | 1.6 GB — exact (4/4) | 1.4 GB — exact (4/4; `--words` ≤10 ms on en/es) |
 | `cohere-transcribe-2.0-nano` | 899 MB BF16 | 504 MB — exact en/es/de, 0 WER zh | 369 MB — exact en/es/de, 0 WER zh | 320 MB — exact en/es/de, 1 punct diff zh |
 | `TranscribePsy2-0.6B` | 2.4 GB F32 (1.2 GB F16: exact) | 706 MB — exact (4/4: en/es/de/dots) | 524 MB — exact (4/4) | 463 MB — exact (4/4) |
-| `odesa-1-mini` (1.7B) | 3.9 GB F16 | 2.1 GB — exact (3/3: jfk/es/dots) | 1.5 GB — 0 WER (3/3) | 1.3 GB — en 0 WER, empty on auto-lang `fleurs-es` |
+| `odesa-1-mini` (1.7B) | 3.9 GB F16 | 2.1 GB — exact (3/3: jfk/es/dots) | 1.5 GB — 0 WER (3/3) | 1.3 GB — en 0 WER; empty on `fleurs-es` and `dots`, same as transcribe.cpp |
 
 ## Performance
 
-CPU: `gemm` crate matmul, F16/Q4 host linears with Rayon and AVX2 / AVX-512 VNNI integer kernels, fused attention, decoders on the host. GPU (wgpu / Vulkan): custom WGSL matmul (`gpu_mm.rs`, packed-F16 `FastLinear::DeviceF16` enabled by default; `TRANSCRIBE_GPU_F16=0` to disable), fused attention kernel, conv rewrites, decoders on the host. Both match transcribe.cpp's text on the tested clips. Numbers vary with the machine; measure with `transcribe-bench`. A/B switches and internals: `CONTEXT-PARAFAMIGLIAS.md`.
+CPU: `gemm` crate matmul, host linears with Rayon and AVX2 / AVX-512 VNNI integer kernels for every quant type the presets emit (`Q4_0/1`, `Q5_0/1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`; F16 kept as is), GGUF pages released once a tensor is converted, fused attention, decoders on the host. GPU (wgpu / Vulkan): custom WGSL matmul (`gpu_mm.rs`, packed-F16 `FastLinear::DeviceF16` enabled by default; `TRANSCRIBE_GPU_F16=0` to disable), fused attention kernel, conv rewrites, decoders on the host. Both match transcribe.cpp's text on the tested clips. Numbers vary with the machine; measure with `transcribe-bench`. A/B switches and internals: `CONTEXT-PARAFAMIGLIAS.md`.
 
 ### CPU benchmark: `transcribe-rs` vs `transcribe.cpp` (`jfk.wav`, 11.0 s, 20-thread Ryzen)
 
@@ -84,47 +84,48 @@ Measured with `transcribe-bench --only cpu` (Rust) vs Release `transcribe-bench 
 
 | Model | Arch | Size | Rust | C++ | Rust/C++ | Rust RTFx | Rust RSS | C++ RSS |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| `moonshine-tiny-F16` | `moonshine` | 56 MB | 0.11 s | 0.11 s | **0.99x** | 100.0x | 235 MB | 151 MB |
-| `moonshine-streaming-tiny-F16` | `moonshine_streaming` | 86 MB | 0.11 s | 0.09 s | 1.22x | 100.0x | 288 MB | 229 MB |
-| `whisper-tiny-F16` | `whisper` | 76 MB | 0.21 s | 0.22 s | **0.96x** | 52.6x | 302 MB | 186 MB |
-| `parakeet-tdt_ctc-110m-F16` | `parakeet` | 219 MB | 0.21 s | 0.11 s | 1.88x | 52.6x | 700 MB | 413 MB |
-| `sava-F32` | `sava` | 98 MB | 0.24 s | n/a | — | 45.5x | 213 MB | — |
-| `medasr-F32` | `medasr` | 402 MB | 0.26 s | 0.20 s | 1.34x | 41.7x | 850 MB | 482 MB |
-| `SenseVoiceSmall-F32` | `sensevoice` | 893 MB | 0.36 s | 0.34 s | 1.06x | 30.3x | 1.9 GB | 1009 MB |
-| `canary-180m-flash-F16` | `canary` | 364 MB | 0.47 s | 0.30 s | 1.59x | 23.3x | 1.1 GB | 645 MB |
-| `gigaam-v4-e2e-rnnt-Q4_K_M` | `gigaam` | 137 MB | 0.51 s | 0.20 s | 2.54x | 21.7x | 1.1 GB | 246 MB |
-| `granite-speech-5.0-470m-turboctc-F16` | `granite5_ctc` | 904 MB | 0.52 s | 0.35 s | 1.47x | 21.3x | 2.7 GB | 1009 MB |
-| `gigaam-F16` | `gigaam` | 457 MB | 0.53 s | 0.26 s | 2.02x | 20.8x | 1.4 GB | 568 MB |
-| `cohere-transcribe-2.0-nano` (`Q4_K_M`) | `cohere_v2` | 320 MB | 0.56 s | 0.25 s | 2.28x | 19.6x | 1.1 GB | 488 MB |
-| `cohere-transcribe-2.0-nano` (`BF16`) | `cohere_v2` | 899 MB | 0.62 s | 0.71 s | **0.86x** | 17.9x | 1.9 GB | 2.8 GB |
-| `wav2vec2-base-960h-F16` | `wav2vec2` | 180 MB | 0.64 s | not in C++ | — | 17.2x | 466 MB | — |
-| `TranscribePsy2-0.6B` (`F16`) | `parakeet` | 1.2 GB | 0.71 s | 0.44 s | 1.64x | 15.4x | 3.6 GB | 1.7 GB |
-| `TranscribePsy2-0.6B` (`F32`) | `parakeet` | 2.3 GB | 0.73 s | 0.55 s | 1.31x | 15.2x | 4.8 GB | 2.5 GB |
-| `TranscribePsy2-0.6B` (`Q4_K_M`) | `parakeet` | 463 MB | 0.74 s | 0.36 s | 2.04x | 14.9x | 3.0 GB | 962 MB |
-| `cohere-transcribe-2.0` (`Q4_K_M`) | `cohere_v2` | 1.3 GB | 1.26 s | 0.62 s | 2.03x | 8.7x | 4.5 GB | 1.5 GB |
-| `cohere-transcribe-2.0` (`BF16`) | `cohere_v2` | 4.0 GB | 1.63 s | 1.92 s | **0.85x** | 6.8x | 7.9 GB | 11.8 GB |
-| `funasr-nano-BF16` | `funasr_nano` | 1.6 GB | 1.76 s | 1.06 s | 1.67x | 6.2x | 4.0 GB | 1.9 GB |
-| `Qwen3-ASR-0.6B-F16` | `qwen3_asr` | 1.5 GB | 1.94 s | 1.56 s | 1.24x | 5.7x | 3.4 GB | 2.0 GB |
-| `wav2vec2-large-960h-lv60-self-F16` | `wav2vec2` | 602 MB | 2.27 s | not in C++ | — | 4.9x | 1.3 GB | — |
-| `odesa-1-mini` (`Q8_0`) | `qwen3_asr` | 2.0 GB | 4.18 s | 2.23 s | 1.87x | 2.6x | 6.6 GB | 2.6 GB |
-| `odesa-1-mini` (`F16`) | `qwen3_asr` | 3.8 GB | 4.25 s | 3.56 s | 1.19x | 2.6x | 8.1 GB | 4.3 GB |
-| `musci-asr-1.7b` (`F16`) | `qwen3_asr` | 3.8 GB | 4.40 s | 3.91 s | 1.13x | 2.5x | 7.9 GB | 4.3 GB |
-| `odesa-1-mini` (`Q5_K_M`) | `qwen3_asr` | 1.4 GB | 4.41 s | 1.36 s | 3.24x | 2.5x | 6.1 GB | 1.9 GB |
-| `voxtral-q4` | `voxtral` | 2.8 GB | 6.43 s | 6.02 s | 1.07x | 1.7x | 7.8 GB | 3.1 GB |
+| `moonshine-tiny-F16` | `moonshine` | 56 MB | 0.12 s | 0.11 s | 1.09x | 90.9x | 194 MB | 151 MB |
+| `moonshine-streaming-tiny-F16` | `moonshine_streaming` | 86 MB | 0.12 s | 0.09 s | 1.34x | 90.9x | 230 MB | 229 MB |
+| `parakeet-tdt_ctc-110m-F16` | `parakeet` | 219 MB | 0.22 s | 0.11 s | 1.98x | 50.0x | 605 MB | 413 MB |
+| `whisper-tiny-F16` | `whisper` | 76 MB | 0.24 s | 0.22 s | 1.11x | 45.5x | 293 MB | 186 MB |
+| `sava-F32` | `sava` | 98 MB | 0.24 s | n/a | — | 45.5x | 157 MB | — |
+| `medasr-F32` | `medasr` | 402 MB | 0.26 s | 0.20 s | 1.34x | 41.7x | 535 MB | 482 MB |
+| `SenseVoiceSmall-F32` | `sensevoice` | 893 MB | 0.33 s | 0.34 s | **0.96x** | 33.3x | 1.0 GB | 1009 MB |
+| `canary-180m-flash-F16` | `canary` | 364 MB | 0.47 s | 0.30 s | 1.59x | 23.3x | 812 MB | 645 MB |
+| `cohere-transcribe-2.0-nano` (`Q4_K_M`) | `cohere_v2` | 320 MB | 0.47 s | 0.25 s | 1.92x | 23.3x | 786 MB | 488 MB |
+| `gigaam-v4-e2e-rnnt-Q4_K_M` | `gigaam` | 137 MB | 0.52 s | 0.20 s | 2.60x | 21.3x | 1.0 GB | 246 MB |
+| `wav2vec2-base-960h-F16` | `wav2vec2` | 180 MB | 0.52 s | not in C++ | — | 21.3x | 404 MB | — |
+| `granite-speech-5.0-470m-turboctc-F16` | `granite5_ctc` | 904 MB | 0.54 s | 0.35 s | 1.53x | 20.4x | 2.0 GB | 1009 MB |
+| `gigaam-F16` | `gigaam` | 457 MB | 0.54 s | 0.26 s | 2.07x | 20.4x | 1.0 GB | 568 MB |
+| `cohere-transcribe-2.0-nano` (`BF16`) | `cohere_v2` | 899 MB | 0.65 s | 0.71 s | **0.91x** | 16.9x | 1.1 GB | 2.8 GB |
+| `TranscribePsy2-0.6B` (`F16`) | `parakeet` | 1.2 GB | 0.73 s | 0.44 s | 1.67x | 15.2x | 2.7 GB | 1.7 GB |
+| `TranscribePsy2-0.6B` (`Q4_K_M`) | `parakeet` | 463 MB | 0.73 s | 0.36 s | 2.01x | 15.2x | 2.7 GB | 962 MB |
+| `TranscribePsy2-0.6B` (`F32`) | `parakeet` | 2.3 GB | 0.75 s | 0.55 s | 1.35x | 14.7x | 2.7 GB | 2.5 GB |
+| `cohere-transcribe-2.0` (`Q4_K_M`) | `cohere_v2` | 1.3 GB | 0.99 s | 0.62 s | 1.59x | 11.1x | 3.0 GB | 1.5 GB |
+| `wav2vec2-large-960h-lv60-self-F16` | `wav2vec2` | 602 MB | 1.13 s | not in C++ | — | 9.7x | 881 MB | — |
+| `cohere-transcribe-2.0` (`BF16`) | `cohere_v2` | 4.0 GB | 1.71 s | 1.92 s | **0.89x** | 6.5x | 4.3 GB | 11.8 GB |
+| `funasr-nano-BF16` | `funasr_nano` | 1.6 GB | 1.80 s | 1.06 s | 1.71x | 6.1x | 2.2 GB | 1.9 GB |
+| `Qwen3-ASR-0.6B-F16` | `qwen3_asr` | 1.5 GB | 1.98 s | 1.56 s | 1.27x | 5.6x | 1.8 GB | 2.0 GB |
+| `odesa-1-mini` (`Q5_K_M`) | `qwen3_asr` | 1.4 GB | 1.98 s | 1.36 s | 1.45x | 5.6x | 2.5 GB | 1.9 GB |
+| `odesa-1-mini` (`Q8_0`) | `qwen3_asr` | 2.0 GB | 2.41 s | 2.23 s | 1.08x | 4.6x | 2.4 GB | 2.6 GB |
+| `odesa-1-mini` (`F16`) | `qwen3_asr` | 3.8 GB | 4.52 s | 3.56 s | 1.27x | 2.4x | 4.1 GB | 4.3 GB |
+| `musci-asr-1.7b` (`F16`) | `qwen3_asr` | 3.8 GB | 4.60 s | 3.91 s | 1.18x | 2.4x | 4.1 GB | 4.3 GB |
+| `voxtral-q4` | `voxtral` | 2.8 GB | 5.91 s | 6.02 s | **0.98x** | 1.9x | 4.9 GB | 3.1 GB |
 
 Non-ASR (`transcribe <subcmd> --cpu` vs `transcribe-cli --backend cpu`, wall time including model load on `jfk.wav`):
 
 | Model | Task | Size | Rust wall | C++ wall | Rust/C++ | Rust RSS | C++ RSS |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `silero-vad-v6.2-F32` | `vad` | 1.2 MB | 0.03 s | 0.06 s | **0.43x** | 58 MB | 68 MB |
-| `smart-turn-v3.2-F16` | `turn` | 16.7 MB | 0.10 s | 0.08 s | 1.23x | 129 MB | 88 MB |
-| `lang-id-voxlingua107-ecapa-Q8_0` | `langid` | 25.5 MB | 0.24 s | 0.21 s | 1.16x | 240 MB | 164 MB |
-| `sortformer-q8_0` | `diarize` | 133 MB | 0.67 s | 0.30 s | 2.23x | 638 MB | 273 MB |
-| `sortformer-f16` | `diarize` | 226 MB | 1.10 s | 0.48 s | 2.27x | 732 MB | 365 MB |
+| `silero-vad-v6.2-F32` | `vad` | 1.2 MB | 0.05 s | 0.06 s | **0.75x** | 57 MB | 68 MB |
+| `smart-turn-v3.2-F16` | `turn` | 16.7 MB | 0.07 s | 0.08 s | **0.89x** | 127 MB | 88 MB |
+| `lang-id-voxlingua107-ecapa-Q8_0` | `langid` | 25.5 MB | 0.24 s | 0.21 s | 1.17x | 241 MB | 164 MB |
+| `sortformer-q8_0` | `diarize` | 133 MB | 0.54 s | 0.30 s | 1.80x | 603 MB | 273 MB |
+| `sortformer-f16` | `diarize` | 226 MB | 0.73 s | 0.48 s | 1.51x | 601 MB | 365 MB |
 
 Notes:
-- Rust beats C++ on `cohere-transcribe-2.0` (`BF16`, 0.85x time / 7.9 GB vs 11.8 GB RSS), `cohere-transcribe-2.0-nano` (`BF16`, 0.86x), `whisper-tiny` (0.96x), `moonshine-tiny` (0.99x), and `silero-vad` (0.43x), and stays within 1.06x–1.34x on `SenseVoiceSmall`, `voxtral-q4`, `musci-asr-1.7b`, `odesa-1-mini` (`F16`), `Qwen3-ASR-0.6B`, and `TranscribePsy2-0.6B` (`F32`).
-- `Q5_K_M` and `Q8_0` are slower and use more RAM than C++ because `FastLinear` currently has native integer kernels for `Q4_0`/`Q4_K` only and dequantizes `Q5_K`/`Q8_0` to F16 at load time.
+- Rust beats C++ on `cohere-transcribe-2.0` (`BF16`, 0.89x time / 4.3 GB vs 11.8 GB RSS), `cohere-transcribe-2.0-nano` (`BF16`, 0.91x / 1.1 GB vs 2.8 GB), `SenseVoiceSmall` (0.96x), `voxtral-q4` (0.98x), `silero-vad` and `smart-turn`, and stays within 1.08x–1.35x on `odesa-1-mini` (`Q8_0`/`F16`), `musci-asr-1.7b`, `Qwen3-ASR-0.6B`, `whisper-tiny`, `moonshine` and `TranscribePsy2-0.6B` (`F32`). RSS is now at or below C++ on the `qwen3_asr` family (`Q8_0` 2.4 vs 2.6 GB, `F16` 4.1 vs 4.3 GB).
+- Quantized models run on native integer kernels (`Q5_K`/`Q6_K`/`Q8_0` used to be widened to F16 at load): `odesa-1-mini` `Q5_K_M` went from 4.41 s / 6.1 GB to 1.98 s / 2.5 GB, `Q8_0` from 4.18 s / 6.6 GB to 2.41 s / 2.4 GB, `voxtral-q4` from 6.43 s / 7.8 GB to 5.91 s / 4.9 GB. Activation sums for the block offsets follow ggml's `bsums`, so outputs match transcribe.cpp more closely than the old widened path (e.g. `odesa-1-mini` `Q4_K_M`). `TRANSCRIBE_QUANT_EXACT=1` restores the exact f32 path.
+- The largest remaining gaps (`gigaam`, `parakeet`/`TranscribePsy2`, `canary`, `sortformer`) are conformer encoders still built on burn's `load_linear_t` instead of `FastLinear`.
 
 ### GPU benchmark (`wgpu` / Vulkan vs `transcribe.cpp`)
 

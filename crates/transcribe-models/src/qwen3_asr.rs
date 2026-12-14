@@ -71,8 +71,10 @@ pub(crate) struct Qwen3DecBlock<B: Backend> {
 
 pub(crate) struct Qwen3Decoder<B: Backend> {
     pub cfg: Qwen3DecConfig,
-    /// Host copy `[vocab_size, hidden]` in f16 for O(1) embedding lookup (half RAM of f32).
-    pub token_embd_cpu: Vec<half::f16>,
+    /// Host copy `[vocab_size, hidden]` in f16 for O(1) embedding lookup, only
+    /// when the tied `lm_head` lives on a device: on the host the lookup reads
+    /// the head's own storage (a 151k-token vocabulary is 0.6 GB in f16).
+    pub token_embd_cpu: Option<Vec<half::f16>>,
     /// Tied LM head (`FastLinear`: F16/Q4+Rayon on CPU, packed F16 on GPU).
     pub lm_head: crate::fast_linear::FastLinear<B>,
     pub blocks: Vec<Qwen3DecBlock<B>>,
@@ -196,16 +198,13 @@ impl<B: Backend> Qwen3Decoder<B> {
         layer_prefix: &str,
         device: &B::Device,
     ) -> Result<Self, SessionError> {
-        let token_embd_cpu = {
-            let (emb_data, ne0, ne1) = gguf.load_matrix("dec.token_embd.weight")?;
-            if ne0 != cfg.hidden || ne1 != cfg.vocab_size {
-                return Err(SessionError::Other(format!(
-                    "dec.token_embd.weight: expected [{}, {}], got [{ne0}, {ne1}]",
-                    cfg.hidden, cfg.vocab_size
-                )));
-            }
-            emb_data.iter().map(|&x| half::f16::from_f32(x)).collect()
-        };
+        let dims = gguf.tensor("dec.token_embd.weight").map(|t| t.dims.clone()).unwrap_or_default();
+        if dims != [cfg.hidden, cfg.vocab_size] {
+            return Err(SessionError::Other(format!(
+                "dec.token_embd.weight: expected [{}, {}], got {dims:?}",
+                cfg.hidden, cfg.vocab_size
+            )));
+        }
         let lm_head = crate::fast_linear::FastLinear::load(
             gguf,
             "dec.token_embd.weight",
@@ -214,6 +213,11 @@ impl<B: Backend> Qwen3Decoder<B> {
             cfg.vocab_size,
             device,
         )?;
+        let token_embd_cpu = if lm_head.is_host() {
+            None
+        } else {
+            Some(gguf.load_f32("dec.token_embd.weight")?.iter().map(|&x| half::f16::from_f32(x)).collect())
+        };
 
         let q_out = cfg.n_heads * cfg.head_dim;
         let kv_out = cfg.n_kv_heads * cfg.head_dim;
@@ -260,7 +264,12 @@ impl<B: Backend> Qwen3Decoder<B> {
         let mut buf = Vec::with_capacity(ids.len() * h);
         for &id in ids {
             let row = (id.max(0) as usize).min(self.cfg.vocab_size - 1);
-            buf.extend(self.token_embd_cpu[row * h..(row + 1) * h].iter().map(|v| v.to_f32()));
+            match &self.token_embd_cpu {
+                Some(t) => buf.extend(t[row * h..(row + 1) * h].iter().map(|v| v.to_f32())),
+                None => {
+                    self.lm_head.host_row(row, &mut buf);
+                }
+            }
         }
         Tensor::from_data(TensorData::new(buf, [ids.len(), h]), device)
     }

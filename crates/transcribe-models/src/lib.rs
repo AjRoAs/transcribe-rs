@@ -12,6 +12,7 @@ pub mod ecapa_tdnn;
 pub(crate) mod fast_linear;
 pub(crate) mod fast_ops;
 pub(crate) mod gpu_mm;
+pub(crate) mod quant_cpu;
 pub mod funasr_nano;
 pub mod gigaam;
 pub mod granite;

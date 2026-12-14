@@ -109,9 +109,16 @@ struct.
 5. Pendientes que necesite el integrador (helpers de core, CLI, docs).
 
 ## Rendimiento: lo que ya existe (no lo reinventes)
-- `fast_linear.rs`: `FastLinear` (CPU: pesos F16/F32/Q4 en host con Rayon y
-  AVX2/AVX-512; GPU: pesos contiguos en el dispositivo). Cárgalo con
-  `FastLinear::load`; `forward_host` para pasos de decoder.
+- `fast_linear.rs`: `FastLinear` (CPU: pesos en host con Rayon y AVX2/AVX-512:
+  F16/F32, Q4_0/Q4_1/Q4_K y Q5_0/Q5_1/Q5_K como `HostW::Q4` (plano del 5º
+  bit en `Q4Blocks::hi`), Q6_K y Q8_0 nativos en `quant_cpu.rs`; GPU: pesos
+  contiguos en el dispositivo). Cárgalo con `FastLinear::load`;
+  `forward_host` para pasos de decoder. Embeddings: `EmbeddingTable` (tabla en
+  la precisión del GGUF) o `FastLinear::host_row` si están atados al `lm_head`.
+- `gguf.rs`: `load_quant` → `QuantBlocks` (layout de los kernels enteros);
+  `load_f32`/`load_quant`/`load_f16` liberan las páginas del tensor del mmap
+  (`madvise(MADV_DONTNEED)`) una vez convertido: el RSS no carga el archivo
+  entero además de la copia.
 - `fast_ops.rs`: `matmul`, `mm`/`mm_scaled`, `softmax`, `gelu`, `attention_heads`
   (atención fusionada), `conv2d_host`; `gpu_mm.rs`: matmul WGSL propio como
   operación de fusión. Los decoders autoregresivos corren en host aunque el
@@ -119,7 +126,12 @@ struct.
 - Variables de entorno de A/B: `TRANSCRIBE_GPU_MM=burn`, `TRANSCRIBE_NO_AVX512`,
   `TRANSCRIBE_TIMINGS=1`, `TRANSCRIBE_GPU_MEMORY=subslices`,
   `TRANSCRIBE_GPU_CONV=direct`, `TRANSCRIBE_ATTENTION=split`,
-  `TRANSCRIBE_MALLOC=default`, `TRANSCRIBE_Q4_EXACT=1` (pesos Q4 en f32, sin activaciones enteras: coincide con la ruta GPU), `CUBECL_WGPU_MAX_TASKS`.
+  `TRANSCRIBE_MALLOC=default`, `TRANSCRIBE_QUANT_EXACT=1` (alias
+  `TRANSCRIBE_Q4_EXACT`: todo peso cuantizado en f32, sin activaciones
+  enteras: coincide con la ruta GPU), `TRANSCRIBE_QUANT_WIDEN=q6_k,q8_0`
+  (solo esos tipos a f16; bisecta qué kernel mueve un resultado),
+  `TRANSCRIBE_KEEP_MAPPED=1` (no liberar páginas del mmap),
+  `CUBECL_WGPU_MAX_TASKS`.
 - Verificación: compara siempre contra el binario release de transcribe.cpp en
   clips cortos Y largos (>30 s); `product-names.wav`, `death.wav`,
   `cj-swimming-drop.wav` destaparon bugs que los clips cortos no.

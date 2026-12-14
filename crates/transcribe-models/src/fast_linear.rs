@@ -14,7 +14,7 @@ use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
 use half::f16;
 use rayon::prelude::*;
 use transcribe_core::backend::{Cpu, Gpu};
-use transcribe_core::gguf::{GgmlType, GgufFile, Q4Blocks};
+use transcribe_core::gguf::{GgmlType, GgufFile, Q4Blocks, Q6KBlocks, Q8Blocks, QuantBlocks};
 use transcribe_core::session::SessionError;
 
 #[inline]
@@ -325,7 +325,7 @@ pub(crate) fn matmul_f32_f16_cpu(
 /// `x[i] ~= dx[b] * q[i]` with `q` in `-127..=127`, plus the exact block sums.
 /// `i8` buffer aligned to a cache line (the VNNI kernel loads it 64 bytes at
 /// a time).
-struct AlignedI8 {
+pub(crate) struct AlignedI8 {
     blocks: Vec<Line>,
     len: usize,
 }
@@ -335,7 +335,7 @@ struct AlignedI8 {
 struct Line([i8; 64]);
 
 impl AlignedI8 {
-    fn zeroed(len: usize) -> Self {
+    pub(crate) fn zeroed(len: usize) -> Self {
         Self { blocks: vec![Line([0; 64]); len.div_ceil(64)], len }
     }
 }
@@ -355,18 +355,22 @@ impl std::ops::DerefMut for AlignedI8 {
     }
 }
 
-struct QuantRows {
-    q: AlignedI8,
-    dx: Vec<f32>,
-    /// Exact sum of each 32-element block.
-    sum: Vec<f32>,
+pub(crate) struct QuantRows {
+    pub(crate) q: AlignedI8,
+    pub(crate) dx: Vec<f32>,
+    /// Sum of each 32-element block of the quantized activations
+    /// (`dx * sum(q)`). Block offsets must multiply the same activations as
+    /// the codes, or the quantization error stops cancelling: with exact sums
+    /// a Q4_K product's error grew with `scale * code` instead of with the
+    /// weight (1.5x larger, measured on real tensors). ggml's `bsums`.
+    pub(crate) sum: Vec<f32>,
     /// Sum of the quantized codes of each 32-element block.
-    bsum: Vec<i32>,
+    pub(crate) bsum: Vec<i32>,
 }
 
 /// Quantize activations in groups of `per` elements (a multiple of 32) that
-/// share one scale; `sum` is always per 32-element block.
-fn quantize_rows(x: &[f32], per: usize) -> QuantRows {
+/// share one scale; `sum` and `bsum` are always per 32-element block.
+pub(crate) fn quantize_rows(x: &[f32], per: usize) -> QuantRows {
     let groups = x.len() / per;
     let mut q = AlignedI8::zeroed(groups * per);
     let mut dx = vec![0.0f32; groups];
@@ -374,17 +378,15 @@ fn quantize_rows(x: &[f32], per: usize) -> QuantRows {
     let mut bsum = vec![0i32; groups * (per / 32)];
     let group = |((xg, qg), (d, (sg, bg))): ((&[f32], &mut [i8]), (&mut f32, (&mut [f32], &mut [i32])))| {
         let amax = xg.iter().fold(0.0f32, |a, v| a.max(v.abs()));
-        for (s, xb) in sg.iter_mut().zip(xg.chunks_exact(32)) {
-            *s = xb.iter().sum();
-        }
         if amax > 0.0 && amax.is_finite() {
             let inv = 127.0 / amax;
             *d = amax / 127.0;
             for (o, &v) in qg.iter_mut().zip(xg) {
                 *o = (v * inv).round() as i8;
             }
-            for (b, qb) in bg.iter_mut().zip(qg.chunks_exact(32)) {
+            for ((b, s), qb) in bg.iter_mut().zip(sg.iter_mut()).zip(qg.chunks_exact(32)) {
                 *b = qb.iter().map(|&v| v as i32).sum();
+                *s = *b as f32 * *d;
             }
         }
     };
@@ -402,11 +404,29 @@ fn quantize_rows(x: &[f32], per: usize) -> QuantRows {
     QuantRows { q, dx, sum, bsum }
 }
 
+/// Byte `i` of the result is `val` where bit `i` of `bits` is set, else 0:
+/// one bit plane of a 32-element block expanded to element order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn bits_to_bytes(bits: u32, val: i8) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    // Byte i takes source byte i / 8 of the word, then tests its bit i % 8.
+    let spread = _mm256_shuffle_epi8(
+        _mm256_set1_epi32(bits as i32),
+        _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0),
+    );
+    let bit = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+    let set = _mm256_cmpeq_epi8(_mm256_and_si256(spread, bit), bit);
+    _mm256_and_si256(set, _mm256_set1_epi8(val))
+}
+
 /// `sum_b scale[b] * dx[b] * <codes_b, q_b>` with integer block products
-/// (`maddubs`: 32 multiply-adds per instruction).
+/// (`maddubs`: 32 multiply-adds per instruction). `hi`: fifth-bit planes of
+/// 5-bit codes, or empty.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_q4_i8_avx2(codes: &[u8], scale: &[f32], q: &[i8], dx: &[f32]) -> f32 {
+unsafe fn dot_q4_i8_avx2(codes: &[u8], hi: &[u32], scale: &[f32], q: &[i8], dx: &[f32]) -> f32 {
     use std::arch::x86_64::*;
     let nb = scale.len();
     let mask = _mm_set1_epi8(0x0F);
@@ -416,8 +436,12 @@ unsafe fn dot_q4_i8_avx2(codes: &[u8], scale: &[f32], q: &[i8], dx: &[f32]) -> f
     for b in 0..nb {
         let v = _mm_loadu_si128(cp.add(b * 16) as *const __m128i);
         let lo = _mm_and_si128(v, mask);
-        let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
-        let c = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+        let hi_n = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+        let mut c = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi_n, 1);
+        if !hi.is_empty() {
+            // Codes <= 31: pairs <= 2*31*127, still inside i16.
+            c = _mm256_or_si256(c, bits_to_bytes(*hi.get_unchecked(b), 0x10));
+        }
         let xq = _mm256_loadu_si256(qp.add(b * 32) as *const __m256i);
         let p = _mm256_madd_epi16(_mm256_maddubs_epi16(c, xq), ones);
         let f = _mm256_set1_ps(*scale.get_unchecked(b) * *dx.get_unchecked(b));
@@ -432,20 +456,29 @@ unsafe fn dot_q4_i8_avx2(codes: &[u8], scale: &[f32], q: &[i8], dx: &[f32]) -> f
     _mm_cvtss_f32(_mm_add_ss(s2, sh2))
 }
 
+/// Integer dot of one 32-element block of 4/5-bit codes (`h`: fifth bits)
+/// with 32 quantized activations.
 #[inline]
-fn dot_q4_i8(codes: &[u8], scale: &[f32], q: &[i8], dx: &[f32], use_avx2: bool) -> f32 {
+fn block_dot_q4_scalar(c: &[u8], h: u32, qb: &[i8]) -> i32 {
+    let mut t = 0i32;
+    for j in 0..16 {
+        let lo = (c[j] & 0x0F) as i32 | (((h >> j) & 1) << 4) as i32;
+        let hi = (c[j] >> 4) as i32 | (((h >> (j + 16)) & 1) << 4) as i32;
+        t += lo * qb[j] as i32 + hi * qb[j + 16] as i32;
+    }
+    t
+}
+
+#[inline]
+fn dot_q4_i8(codes: &[u8], hi: &[u32], scale: &[f32], q: &[i8], dx: &[f32], use_avx2: bool) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if use_avx2 {
-        return unsafe { dot_q4_i8_avx2(codes, scale, q, dx) };
+        return unsafe { dot_q4_i8_avx2(codes, hi, scale, q, dx) };
     }
     let _ = use_avx2;
     let mut acc = 0.0f32;
     for (b, (&sc, &d)) in scale.iter().zip(dx).enumerate() {
-        let (c, qb) = (&codes[b * 16..b * 16 + 16], &q[b * 32..b * 32 + 32]);
-        let mut t = 0i32;
-        for j in 0..16 {
-            t += (c[j] & 0x0F) as i32 * qb[j] as i32 + (c[j] >> 4) as i32 * qb[j + 16] as i32;
-        }
+        let t = block_dot_q4_scalar(&codes[b * 16..b * 16 + 16], hi.get(b).copied().unwrap_or(0), &q[b * 32..b * 32 + 32]);
         acc += sc * d * t as f32;
     }
     acc
@@ -473,20 +506,26 @@ pub(crate) fn has_avx512_vnni() -> bool {
 /// `fac` holds `scale[b] * dx_row[b]` per row, each padded to `nb + 2`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn dot4_q4_i8_avx512(codes: &[u8], nb: usize, q: [*const i8; 4], fac: [*const f32; 4]) -> [f32; 4] {
+unsafe fn dot4_q4_i8_avx512(codes: &[u8], hi: &[u32], nb: usize, q: [*const i8; 4], fac: [*const f32; 4]) -> [f32; 4] {
     use std::arch::x86_64::*;
     let mask = _mm256_set1_epi8(0x0F);
     let idx = _mm512_set_epi32(1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0);
     let zero = _mm512_setzero_si512();
+    let five = _mm512_set1_epi8(0x10);
     let cp = codes.as_ptr();
     let mut acc = [_mm512_setzero_ps(); 4];
     for p in 0..nb / 2 {
         let v = _mm256_loadu_si256(cp.add(p * 32) as *const __m256i);
         let lo = _mm256_and_si256(v, mask);
-        let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+        let hi_n = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
         // [lo_a, lo_b, hi_a, hi_b] -> [lo_a, hi_a, lo_b, hi_b]: block a, block b.
-        let z = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
-        let c = _mm512_shuffle_i64x2(z, z, 0xD8);
+        let z = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi_n, 1);
+        let mut c = _mm512_shuffle_i64x2(z, z, 0xD8);
+        if !hi.is_empty() {
+            // Byte i of `c` is element i of the two blocks: one 64-bit mask.
+            let bits = *hi.get_unchecked(2 * p) as u64 | (*hi.get_unchecked(2 * p + 1) as u64) << 32;
+            c = _mm512_or_si512(c, _mm512_maskz_mov_epi8(bits, five));
+        }
         for r in 0..4 {
             let xq = _mm512_loadu_si512(q[r].add(p * 64) as *const __m512i);
             let prod = _mm512_dpbusd_epi32(zero, c, xq);
@@ -501,13 +540,10 @@ unsafe fn dot4_q4_i8_avx512(codes: &[u8], nb: usize, q: [*const i8; 4], fac: [*c
     if nb % 2 == 1 {
         let b = nb - 1;
         let c = std::slice::from_raw_parts(cp.add(b * 16), 16);
+        let h = hi.get(b).copied().unwrap_or(0);
         for r in 0..4 {
             let qb = std::slice::from_raw_parts(q[r].add(b * 32), 32);
-            let mut t = 0i32;
-            for j in 0..16 {
-                t += (c[j] & 0x0F) as i32 * qb[j] as i32 + (c[j] >> 4) as i32 * qb[j + 16] as i32;
-            }
-            out[r] += *fac[r].add(b) * t as f32;
+            out[r] += *fac[r].add(b) * block_dot_q4_scalar(c, h, qb) as f32;
         }
     }
     out
@@ -524,6 +560,7 @@ unsafe fn dot4_q4_i8_avx512(codes: &[u8], nb: usize, q: [*const i8; 4], fac: [*c
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_q4k_avx2<const R: usize>(
     codes: *const u8,
+    hi: *const u32,
     sc: *const u8,
     d: *const f32,
     n_sb: usize,
@@ -538,10 +575,16 @@ unsafe fn dot_q4k_avx2<const R: usize>(
         for p in 0..4 {
             let v = _mm256_loadu_si256(codes.add(sb * 128 + p * 32) as *const __m256i);
             let lo = _mm256_and_si256(v, mask);
-            let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+            let hi_n = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
             // [lo_a | lo_b], [hi_a | hi_b] -> block a, block b.
-            let ca = _mm256_permute2x128_si256(lo, hi, 0x20);
-            let cb = _mm256_permute2x128_si256(lo, hi, 0x31);
+            let mut ca = _mm256_permute2x128_si256(lo, hi_n, 0x20);
+            let mut cb = _mm256_permute2x128_si256(lo, hi_n, 0x31);
+            if !hi.is_null() {
+                // Q5_K: codes <= 31, pairs <= 2*31*127 (i16); scaled pairs
+                // <= 2*7874*63 per lane, eight times per superblock (i32).
+                ca = _mm256_or_si256(ca, bits_to_bytes(*hi.add(sb * 8 + p * 2), 0x10));
+                cb = _mm256_or_si256(cb, bits_to_bytes(*hi.add(sb * 8 + p * 2 + 1), 0x10));
+            }
             let sa = _mm256_set1_epi16(*sc.add(sb * 8 + p * 2) as i16);
             let sb_ = _mm256_set1_epi16(*sc.add(sb * 8 + p * 2 + 1) as i16);
             for r in 0..R {
@@ -628,82 +671,37 @@ unsafe fn q4k_band_vnni(
 /// element order (`dst`: row stride `k`).
 fn unpack_q4_rows(w: &Q4Blocks, r0: usize, rows: usize, k: usize, dst: &mut [u8]) {
     let nb = k / 32;
-    for (src, out) in w.codes[r0 * nb * 16..(r0 + rows) * nb * 16].chunks_exact(16).zip(dst.chunks_exact_mut(32)) {
+    for (b, (src, out)) in w.codes[r0 * nb * 16..(r0 + rows) * nb * 16].chunks_exact(16).zip(dst.chunks_exact_mut(32)).enumerate() {
         for j in 0..16 {
             out[j] = src[j] & 0x0F;
             out[j + 16] = src[j] >> 4;
         }
+        if let Some(&h) = w.hi.get(r0 * nb + b) {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o |= (((h >> i) & 1) << 4) as u8;
+            }
+        }
     }
 }
 
-/// [`matmul_f32_q4_cpu`] for Q4_K weights with AVX-512 VNNI and at least
-/// eight activation and weight rows (encoders, LLM prefill).
+/// [`matmul_f32_q4_cpu`] for Q4_K/Q5_K weights with AVX-512 VNNI and at
+/// least eight activation and weight rows (encoders, LLM prefill).
 #[cfg(target_arch = "x86_64")]
 fn matmul_f32_q4k_vnni(x: &[f32], m: usize, k: usize, w: &Q4Blocks, n: usize, bias: Option<&[f32]>) -> Vec<f32> {
-    /// Weight rows per task (a multiple of 8): unpacked, they stay in L2.
-    const W_ROWS: usize = 32;
     let (nb, n_sb) = (k / 32, k / 256);
-    let xq = quantize_rows(&x[..m * k], 256);
-    // Transposed activations, per band of 16 rows (zero rows pad the last).
-    let bands = m.div_ceil(16);
-    let mut xt = AlignedI8::zeroed(bands * k * 16);
-    let mut dxt = vec![0.0f32; bands * n_sb * 16];
-    xt.par_chunks_mut(k * 16).zip(dxt.par_chunks_mut(n_sb * 16)).enumerate().for_each(|(band, (xb, db))| {
-        for j in 0..16.min(m - band * 16) {
-            let row = band * 16 + j;
-            for (kg, src) in xq.q[row * k..(row + 1) * k].chunks_exact(4).enumerate() {
-                xb[kg * 64 + j * 4..kg * 64 + j * 4 + 4].copy_from_slice(src);
-            }
-            for (sb, &dx) in xq.dx[row * n_sb..(row + 1) * n_sb].iter().enumerate() {
-                db[sb * 16 + j] = dx;
-            }
-        }
-    });
-    let mut out = q4_offset_term(&xq.sum, &w.offset, m, n, nb);
-    let optr = SendPtr(out.as_mut_ptr());
-    (0..n.div_ceil(W_ROWS)).into_par_iter().for_each_init(
-        || vec![0u8; W_ROWS * k],
-        |wu, ci| {
-            // The last task is shifted back to a full multiple of 8 rows and
-            // skips the rows the previous task already wrote.
-            let end = ((ci + 1) * W_ROWS).min(n);
-            let first = ci * W_ROWS;
-            let r0 = end - (end - first).next_multiple_of(8);
-            unpack_q4_rows(w, r0, end - r0, k, wu);
-            let mut res = [[0.0f32; 16]; 8];
-            for band in 0..bands {
-                let cols = 16.min(m - band * 16);
-                for g in (0..end - r0).step_by(8) {
-                    let r = r0 + g;
-                    // SAFETY: VNNI was detected by the caller; `wu` holds rows
-                    // `r..r + 8`, `sc`/`d` are consecutive rows of `w`, and
-                    // `xt`/`dxt` hold a full band.
-                    unsafe {
-                        q4k_band_vnni(
-                            wu[g * k..].as_ptr(),
-                            k,
-                            w.k_sc[r * nb..].as_ptr(),
-                            w.k_d[r * n_sb..].as_ptr(),
-                            xt[band * k * 16..].as_ptr(),
-                            dxt[band * n_sb * 16..].as_ptr(),
-                            &mut res,
-                        );
-                    }
-                    for (t, row) in res.iter().enumerate() {
-                        if r + t < first {
-                            continue;
-                        }
-                        let b = bias.map_or(0.0, |b| b[r + t]);
-                        for (j, &v) in row[..cols].iter().enumerate() {
-                            // SAFETY: this task alone writes columns `first..end`.
-                            unsafe { *optr.get().add((band * 16 + j) * n + r + t) += b + v };
-                        }
-                    }
-                }
-            }
-        },
-    );
-    out
+    crate::quant_cpu::band_matmul_vnni(
+        x,
+        m,
+        k,
+        n,
+        bias,
+        256,
+        |xq| q4_offset_term(&xq.sum, &w.offset, m, n, nb),
+        |r0, rows, dst| unpack_q4_rows(w, r0, rows, k, dst),
+        // SAFETY: VNNI was detected by the caller; the band holds rows
+        // `r..r + 8` and `sc`/`d` are consecutive rows of `w`.
+        |wu, r, xt, dxt, res| unsafe { q4k_band_vnni(wu.as_ptr(), k, w.k_sc[r * nb..].as_ptr(), w.k_d[r * n_sb..].as_ptr(), xt, dxt, res) },
+    )
 }
 
 /// `-sum_b offset[r][b] * xsum[i][b]` for every output, as `[m, n]`: a small
@@ -749,6 +747,7 @@ fn matmul_f32_q4k_avx2(x: &[f32], m: usize, k: usize, w: &Q4Blocks, n: usize, bi
             for r in r0..r1 {
                 let b = bias.map_or(0.0, |b| b[r]);
                 let (codes, sc, d) = (w.codes[r * nb * 16..].as_ptr(), w.k_sc[r * nb..].as_ptr(), w.k_d[r * n_sb..].as_ptr());
+                let hi = if w.hi.is_empty() { std::ptr::null() } else { w.hi[r * nb..].as_ptr() };
                 let qp = |i: usize| xq.q[i * k..].as_ptr();
                 let dp = |i: usize| xq.dx[i * n_sb..].as_ptr();
                 let mut mi = m0;
@@ -757,7 +756,7 @@ fn matmul_f32_q4k_avx2(x: &[f32], m: usize, k: usize, w: &Q4Blocks, n: usize, bi
                 // and this task alone writes columns `r0..r1` of `out`.
                 while mi + 8 <= m1 {
                     let dots = unsafe {
-                        dot_q4k_avx2::<8>(codes, sc, d, n_sb, std::array::from_fn(|j| qp(mi + j)), std::array::from_fn(|j| dp(mi + j)))
+                        dot_q4k_avx2::<8>(codes, hi, sc, d, n_sb, std::array::from_fn(|j| qp(mi + j)), std::array::from_fn(|j| dp(mi + j)))
                     };
                     for (j, &dj) in dots.iter().enumerate() {
                         unsafe { *optr.get().add((mi + j) * n + r) += b + dj };
@@ -765,7 +764,7 @@ fn matmul_f32_q4k_avx2(x: &[f32], m: usize, k: usize, w: &Q4Blocks, n: usize, bi
                     mi += 8;
                 }
                 while mi < m1 {
-                    let [dj] = unsafe { dot_q4k_avx2::<1>(codes, sc, d, n_sb, [qp(mi)], [dp(mi)]) };
+                    let [dj] = unsafe { dot_q4k_avx2::<1>(codes, hi, sc, d, n_sb, [qp(mi)], [dp(mi)]) };
                     // Few rows (decoder steps) are bound by how many bytes
                     // of weights they read: the offsets come from the 6-bit
                     // minimums (1 byte per block) and the code sums.
@@ -838,6 +837,7 @@ pub(crate) fn matmul_f32_q4_cpu(
             for dr in 0..rows {
                 let r = r0 + dr;
                 let codes = &w.codes[r * nb * 16..(r + 1) * nb * 16];
+                let hi: &[u32] = if w.hi.is_empty() { &[] } else { &w.hi[r * nb..(r + 1) * nb] };
                 let scale = &w.scale[r * nb..(r + 1) * nb];
                 let offset = &w.offset[r * nb..(r + 1) * nb];
                 let b = bias.map_or(0.0, |b| b[r]);
@@ -855,7 +855,7 @@ pub(crate) fn matmul_f32_q4_cpu(
                     let qp = |j: usize| xq.q[row(j) * k..].as_ptr();
                     let fp = |j: usize| fac[j * (nb + 2)..].as_ptr();
                     let d = unsafe {
-                        dot4_q4_i8_avx512(codes, nb, [qp(0), qp(1), qp(2), qp(3)], [fp(0), fp(1), fp(2), fp(3)])
+                        dot4_q4_i8_avx512(codes, hi, nb, [qp(0), qp(1), qp(2), qp(3)], [fp(0), fp(1), fp(2), fp(3)])
                     };
                     for (j, &dj) in d.iter().enumerate().take(m1 - mi) {
                         let x = mi + j;
@@ -864,7 +864,7 @@ pub(crate) fn matmul_f32_q4_cpu(
                     mi += 4;
                 }
                 for mi in mi..m1 {
-                    let d = dot_q4_i8(codes, scale, &xq.q[mi * k..(mi + 1) * k], &xq.dx[mi * nb..(mi + 1) * nb], use_avx2);
+                    let d = dot_q4_i8(codes, hi, scale, &xq.q[mi * k..(mi + 1) * k], &xq.dx[mi * nb..(mi + 1) * nb], use_avx2);
                     chunk[dr * m + mi] = b + d - dot(offset, &xq.sum[mi * nb..(mi + 1) * nb]);
                 }
             }
@@ -898,7 +898,7 @@ pub(crate) fn matmul_f32_q4_cpu(
 /// which three cores already saturate; on the full pool the extra workers
 /// only slowed the step down (measured on a 3B decoder: 29 ms of FFN
 /// products per step with 3-10 threads, 40-45 ms with 20).
-fn step_pool() -> &'static rayon::ThreadPool {
+pub(crate) fn step_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let threads = (rayon::current_num_threads() / 4).clamp(2, 6);
@@ -1180,12 +1180,12 @@ pub(crate) fn gemm_cpu(
 }
 
 #[derive(Clone, Copy)]
-struct SendPtr(*mut f32);
+pub(crate) struct SendPtr(pub(crate) *mut f32);
 // SAFETY: tasks write disjoint elements through this pointer (see `gemm_cpu`).
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 impl SendPtr {
-    fn get(self) -> *mut f32 {
+    pub(crate) fn get(self) -> *mut f32 {
         self.0
     }
 }
@@ -1200,10 +1200,106 @@ pub(crate) enum HostW {
     F16(Vec<f16>),
     /// Full precision, for F32 sources that f16 cannot represent exactly.
     F32(Vec<f32>),
-    /// 4-bit block codes exactly as stored in a Q4_0/Q4_1/Q4_K GGUF
-    /// (~0.75 byte per weight). An LLM decoder step is bound by how fast the
-    /// weights stream through memory, so this is ~2.7x less traffic than f16.
+    /// 4/5-bit block codes as stored in a Q4_0/Q4_1/Q4_K/Q5_0/Q5_1/Q5_K
+    /// GGUF (~0.6-0.9 byte per weight). An LLM decoder step is bound by how
+    /// fast the weights stream through memory, so this is 2-3x less traffic
+    /// than f16.
     Q4(Q4Blocks),
+    /// Q6_K codes (~0.82 byte per weight), see [`crate::quant_cpu`].
+    Q6K(Q6KBlocks),
+    /// Q8_0 bytes (~1.06 byte per weight), see [`crate::quant_cpu`].
+    Q8(Q8Blocks),
+}
+
+impl HostW {
+    /// Row `r` of this `[_, k]` weight, dequantized, appended to `out`.
+    fn row_into(&self, r: usize, k: usize, out: &mut Vec<f32>) {
+        let start = out.len();
+        match self {
+            HostW::F16(w) => out.extend(w[r * k..(r + 1) * k].iter().map(|v| v.to_f32())),
+            HostW::F32(w) => out.extend_from_slice(&w[r * k..(r + 1) * k]),
+            HostW::Q4(q) => {
+                out.resize(start + k, 0.0);
+                q.dequantize_into(r * k, &mut out[start..]);
+            }
+            HostW::Q6K(q) => {
+                out.resize(start + k, 0.0);
+                q.dequantize_into(r * k, &mut out[start..]);
+            }
+            HostW::Q8(q) => {
+                out.resize(start + k, 0.0);
+                q.dequantize_into(r * k, &mut out[start..]);
+            }
+        }
+    }
+
+    /// `x @ W^T + bias` for `x: [m, k]` and this `[n, k]` weight.
+    fn matmul(&self, x: &[f32], m: usize, k: usize, n: usize, bias: Option<&[f32]>) -> Vec<f32> {
+        match self {
+            HostW::F16(w) => matmul_f32_f16_cpu(x, m, k, w, n, bias),
+            HostW::F32(w) => matmul_f32_f32_cpu(x, m, k, w, n, bias),
+            HostW::Q4(q) => matmul_f32_q4_cpu(x, m, k, q, n, bias),
+            HostW::Q6K(q) => crate::quant_cpu::matmul_f32_q6k_cpu(x, m, k, q, n, bias),
+            HostW::Q8(q) => crate::quant_cpu::matmul_f32_q8_cpu(x, m, k, q, n, bias),
+        }
+    }
+
+    /// Storage that skips the f32 round trip, or `None` to widen as usual:
+    /// quantized tensors in the integer kernels' layout, F16 tensors as they
+    /// are. A/B switches: `TRANSCRIBE_QUANT_EXACT` (alias
+    /// `TRANSCRIBE_Q4_EXACT`) widens every quantized type (exact f32 path),
+    /// `TRANSCRIBE_QUANT_WIDEN=q6_k,q8_0,...` only the listed ones (to f16).
+    fn load_native(gguf: &GgufFile, name: &str, in_dim: usize, out_dim: usize) -> Result<Option<Self>, SessionError> {
+        let t = gguf.tensor(name).ok_or_else(|| SessionError::Other(format!("missing tensor {name}")))?;
+        if t.n_elements() != in_dim * out_dim {
+            return Err(SessionError::Other(format!("{name}: len {} expected {out_dim}*{in_dim}", t.n_elements())));
+        }
+        if t.dtype == GgmlType::F16 {
+            return Ok(gguf.load_f16(name)?.map(HostW::F16));
+        }
+        static WIDEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let widen = WIDEN.get_or_init(|| {
+            if std::env::var_os("TRANSCRIBE_QUANT_EXACT").is_some() || std::env::var_os("TRANSCRIBE_Q4_EXACT").is_some() {
+                return Some("all".into());
+            }
+            std::env::var("TRANSCRIBE_QUANT_WIDEN").ok().map(|s| s.to_ascii_lowercase())
+        });
+        let listed = |w: &str| w == "all" || w.split(',').any(|x| x.trim() == t.dtype.name());
+        if widen.as_deref().is_some_and(listed) || in_dim % 32 != 0 || matches!(t.dtype, GgmlType::F32 | GgmlType::Bf16) {
+            return Ok(None);
+        }
+        // Q6_K/Q8_0 have no scalar kernels: without AVX2 they widen to f16.
+        let avx2 = has_avx2_fma();
+        Ok(match gguf.load_quant(name)? {
+            Some(QuantBlocks::Q4(q)) => Some(HostW::Q4(q)),
+            Some(QuantBlocks::Q6K(q)) if avx2 && in_dim % 256 == 0 => Some(HostW::Q6K(q)),
+            Some(QuantBlocks::Q8(q)) if avx2 => Some(HostW::Q8(q)),
+            _ => None,
+        })
+    }
+}
+
+/// Host `[rows, dim]` lookup table (token embeddings) kept in the GGUF's own
+/// precision: quantized tables stay in their block layout (~0.8 byte per
+/// value for Q6_K instead of 2), the rest is stored as f16.
+pub(crate) struct EmbeddingTable {
+    w: HostW,
+    dim: usize,
+}
+
+impl EmbeddingTable {
+    pub(crate) fn load(gguf: &GgufFile, name: &str, dim: usize, rows: usize) -> Result<Self, SessionError> {
+        let w = match HostW::load_native(gguf, name, dim, rows)? {
+            Some(w) => w,
+            None => HostW::F16(gguf.load_f32(name)?.iter().map(|&v| f16::from_f32(v)).collect()),
+        };
+        Ok(Self { w, dim })
+    }
+
+    /// Row `r`, appended to `out`.
+    pub(crate) fn row_into(&self, r: usize, out: &mut Vec<f32>) {
+        self.w.row_into(r, self.dim, out);
+    }
 }
 
 pub(crate) enum FastLinear<B: Backend> {
@@ -1301,6 +1397,24 @@ impl<B: Backend> FastLinear<B> {
         }
     }
 
+    /// Whether the weight lives in host memory (see [`Self::host_row`]).
+    pub(crate) fn is_host(&self) -> bool {
+        matches!(self, Self::Cpu { .. })
+    }
+
+    /// Weight row `r` (`in_dim` values) appended to `out`, for an embedding
+    /// lookup tied to this linear: no table of its own. Returns `false`
+    /// (nothing appended) for device storage.
+    pub(crate) fn host_row(&self, r: usize, out: &mut Vec<f32>) -> bool {
+        match self {
+            Self::Cpu { w, in_dim, .. } => {
+                w.row_into(r, *in_dim, out);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Attach (or replace) the low-rank branch. Device storage only: the
     /// host kernels have no such branch.
     pub(crate) fn set_lora(&mut self, branch: LoraBranch<B>) {
@@ -1319,31 +1433,6 @@ impl<B: Backend> FastLinear<B> {
         out_dim: usize,
         device: &B::Device,
     ) -> Result<Self, SessionError> {
-        // TRANSCRIBE_Q4_EXACT keeps 4-bit weights dequantized to f32 and the
-        // activations unquantized: slower, but the numbers match the GPU path
-        // (the integer kernels perturb embeddings by a few percent, which
-        // only matters on degenerate input such as digital silence).
-        let q4 = if is_cpu_backend::<B>() && in_dim % 32 == 0 && std::env::var_os("TRANSCRIBE_Q4_EXACT").is_none() {
-            gguf.load_q4_blocks(w_name)?
-        } else {
-            None
-        };
-        let w = match &q4 {
-            Some(q) if q.scale.len() * 32 == out_dim * in_dim => Vec::new(),
-            Some(q) => {
-                return Err(SessionError::Other(format!(
-                    "{w_name}: len {} expected {out_dim}*{in_dim}",
-                    q.scale.len() * 32
-                )))
-            }
-            None => gguf.load_f32(w_name)?,
-        };
-        if q4.is_none() && w.len() != out_dim * in_dim {
-            return Err(SessionError::Other(format!(
-                "{w_name}: len {} expected {out_dim}*{in_dim}",
-                w.len()
-            )));
-        }
         let bias = match b_name {
             Some(bn) => {
                 let b = gguf.load_f32(bn)?;
@@ -1357,8 +1446,21 @@ impl<B: Backend> FastLinear<B> {
             }
             None => None,
         };
-        if let Some(q) = q4 {
-            return Ok(Self::Cpu { w: HostW::Q4(q), bias, in_dim, out_dim });
+        // CPU: quantized weights stay in their integer-kernel layout (the
+        // exact toggle aside: the integer kernels perturb embeddings by a few
+        // percent, which only matters on degenerate input such as digital
+        // silence), F16 weights load without an f32 detour.
+        if is_cpu_backend::<B>() {
+            if let Some(w) = HostW::load_native(gguf, w_name, in_dim, out_dim)? {
+                return Ok(Self::Cpu { w, bias, in_dim, out_dim });
+            }
+        }
+        let w = gguf.load_f32(w_name)?;
+        if w.len() != out_dim * in_dim {
+            return Err(SessionError::Other(format!(
+                "{w_name}: len {} expected {out_dim}*{in_dim}",
+                w.len()
+            )));
         }
         let quantized = gguf.tensor(w_name).is_some_and(|t| {
             !matches!(t.dtype, GgmlType::F32 | GgmlType::F16)
@@ -1374,11 +1476,7 @@ impl<B: Backend> FastLinear<B> {
         match self {
             Self::Cpu { w, bias, in_dim, out_dim } => {
                 debug_assert_eq!(x.len(), m * in_dim);
-                match w {
-                    HostW::F16(w) => matmul_f32_f16_cpu(x, m, *in_dim, w, *out_dim, bias.as_deref()),
-                    HostW::F32(w) => matmul_f32_f32_cpu(x, m, *in_dim, w, *out_dim, bias.as_deref()),
-                    HostW::Q4(q) => matmul_f32_q4_cpu(x, m, *in_dim, q, *out_dim, bias.as_deref()),
-                }
+                w.matmul(x, m, *in_dim, *out_dim, bias.as_deref())
             }
             Self::Device { w_t, .. } => {
                 let k = x.len() / m;
@@ -1404,11 +1502,7 @@ impl<B: Backend> FastLinear<B> {
                 let [m, k] = x.dims();
                 debug_assert_eq!(k, *in_dim);
                 let device = x.device();
-                let y = with_host_slice(&x, |xs| match w {
-                    HostW::F16(w) => matmul_f32_f16_cpu(xs, m, k, w, *out_dim, bias.as_deref()),
-                    HostW::F32(w) => matmul_f32_f32_cpu(xs, m, k, w, *out_dim, bias.as_deref()),
-                    HostW::Q4(q) => matmul_f32_q4_cpu(xs, m, k, q, *out_dim, bias.as_deref()),
-                });
+                let y = with_host_slice(&x, |xs| w.matmul(xs, m, k, *out_dim, bias.as_deref()));
                 Tensor::from_data(TensorData::new(y, [m, *out_dim]), &device)
             }
             Self::Device { w_t, bias, lora } => {
@@ -1501,6 +1595,7 @@ mod tests {
             k_sc,
             k_dmin,
             k_m,
+            hi: Vec::new(),
         };
         let mut w = vec![0.0f32; n * k];
         q.dequantize_into(0, &mut w);
@@ -1537,6 +1632,58 @@ mod tests {
             let peak = want.iter().fold(0.0f32, |a, v| a.max(v.abs()));
             assert!(d < 0.01 * peak, "m={m} max diff {d} (peak {peak})");
         }
+    }
+
+    /// `matmul_f32_q4_cpu` against an f32 product over the dequantized
+    /// weights, for every row count in `ms` (8-bit activations: ~0.4% of
+    /// each term, averaged over k).
+    fn check_q4(q: &Q4Blocks, k: usize, n: usize, ms: &[usize]) {
+        let mut w = vec![0.0f32; n * k];
+        q.dequantize_into(0, &mut w);
+        let b: Vec<f32> = (0..n).map(|i| i as f32 * 0.01).collect();
+        for &m in ms {
+            let x: Vec<f32> = (0..m * k).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05).collect();
+            let want = matmul_f32_f32_cpu(&x, m, k, &w, n, Some(&b));
+            let got = matmul_f32_q4_cpu(&x, m, k, q, n, Some(&b));
+            let d = got.iter().zip(&want).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
+            let peak = want.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            assert!(d < 0.01 * peak, "m={m} max diff {d} (peak {peak})");
+        }
+    }
+
+    /// 5-bit codes: the fifth-bit planes reach every kernel (Q5_K: AVX2
+    /// superblock and VNNI band; Q5_0/Q5_1: per-block AVX2 and AVX-512 with an
+    /// odd block count).
+    #[test]
+    fn q5_paths_match_dequantized_weights() {
+        let planes = |nb: usize| -> Vec<u32> { (0..nb as u32).map(|i| i.wrapping_mul(2654435761) ^ 0x5A5A_0F0F).collect() };
+        let (k, n) = (512usize, 37usize);
+        let nb = n * k / 32;
+        let k_d: Vec<f32> = (0..nb / 8).map(|i| 0.002 + (i % 5) as f32 * 0.0007).collect();
+        let k_sc: Vec<u8> = (0..nb).map(|i| (i * 11 % 64) as u8).collect();
+        let k_dmin: Vec<f32> = (0..nb / 8).map(|i| 0.001 + (i % 3) as f32 * 0.0004).collect();
+        let k_m: Vec<u8> = (0..nb).map(|i| (i * 7 % 64) as u8).collect();
+        let q5k = Q4Blocks {
+            codes: (0..nb * 16).map(|i| (i * 37 % 251) as u8).collect(),
+            scale: (0..nb).map(|b| k_d[b / 8] * k_sc[b] as f32).collect(),
+            offset: (0..nb).map(|b| k_dmin[b / 8] * k_m[b] as f32).collect(),
+            k_d,
+            k_sc,
+            k_dmin,
+            k_m,
+            hi: planes(nb),
+        };
+        check_q4(&q5k, k, n, &[1, 3, 8, 13, 40, 49]);
+        let (k, n) = (96usize, 70usize);
+        let nb = n * k / 32;
+        let q5 = Q4Blocks {
+            codes: (0..nb * 16).map(|i| (i * 37 % 251) as u8).collect(),
+            scale: (0..nb).map(|i| 0.01 + (i % 7) as f32 * 0.003).collect(),
+            offset: (0..nb).map(|i| (i % 5) as f32 * 0.02 - 0.03).collect(),
+            hi: planes(nb),
+            ..Default::default()
+        };
+        check_q4(&q5, k, n, &[1, 3, 5, 40, 51]);
     }
 
     #[test]
