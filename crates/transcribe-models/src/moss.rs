@@ -517,8 +517,8 @@ struct MossWeights<B: Backend> {
     adaptor_norm_w: Tensor<B, 1>,
     adaptor_norm_b: Tensor<B, 1>,
 
-    token_embd_host: Vec<f32>, // [vocab_size, dec_hidden]
-    lm_head_w: Tensor<B, 2>,   // [dec_hidden, vocab_size] (tied)
+    /// Tied token embedding `[vocab_size, dec_hidden]` + LM head.
+    dec_lm: crate::fast_linear::LmEmbed<B>,
     dec_blocks: Vec<DecBlock<B>>,
     dec_final_norm_w: Tensor<B, 1>,
 }
@@ -574,12 +574,7 @@ impl<B: Backend> MossWeights<B> {
         let adaptor_norm_w = load_1d(gguf, "adaptor.norm_out.weight", device)?;
         let adaptor_norm_b = load_1d(gguf, "adaptor.norm_out.bias", device)?;
 
-        let token_embd_host = gguf.load_f32("dec.token_embd.weight")?;
-        let lm_head_t: Tensor<B, 2> = Tensor::from_data(
-            TensorData::new(token_embd_host.clone(), [hp.dec_vocab_size, dh]),
-            device,
-        );
-        let lm_head_w = crate::transpose_contiguous(lm_head_t);
+        let dec_lm = crate::fast_linear::LmEmbed::load(gguf, "dec.token_embd.weight", None, dh, hp.dec_vocab_size, device)?;
 
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
         for i in 0..hp.dec_n_layers {
@@ -615,8 +610,7 @@ impl<B: Backend> MossWeights<B> {
             adaptor_fc2_b,
             adaptor_norm_w,
             adaptor_norm_b,
-            token_embd_host,
-            lm_head_w,
+            dec_lm,
             dec_blocks,
             dec_final_norm_w,
         })
@@ -895,13 +889,11 @@ impl<B: Backend> Moss<B> {
         }
         let h = rms_norm_2d(h, &self.weights.dec_final_norm_w, eps);
         let last = h.slice([(t - 1)..t, 0..self.hp.dec_hidden]);
-        last.mm(self.weights.lm_head_w.clone())
+        self.weights.dec_lm.logits(last)
     }
 
-    fn embed_token(&self, id: u32) -> &[f32] {
-        let dh = self.hp.dec_hidden;
-        let idx = (id as usize).min(self.hp.dec_vocab_size - 1);
-        &self.weights.token_embd_host[idx * dh..(idx + 1) * dh]
+    fn embed_token(&self, id: u32, out: &mut Vec<f32>) {
+        self.weights.dec_lm.row_into(id.min(i32::MAX as u32) as i32, out);
     }
 }
 
@@ -927,7 +919,7 @@ impl<B: Backend> Session for Moss<B> {
         let prompt_len = prompt_ids.len();
         let mut prompt_emb = Vec::with_capacity(prompt_len * dh);
         for &id in &prompt_ids {
-            prompt_emb.extend_from_slice(self.embed_token(id));
+            self.embed_token(id, &mut prompt_emb);
         }
         for (j, &pos) in audio_positions.iter().enumerate() {
             if j < audio_seq_len && pos < prompt_len {
@@ -954,7 +946,8 @@ impl<B: Backend> Session for Moss<B> {
                 break;
             }
             generated.push(next_id);
-            let emb = self.embed_token(next_id).to_vec();
+            let mut emb = Vec::with_capacity(self.hp.dec_hidden);
+            self.embed_token(next_id, &mut emb);
             let xt: Tensor<B, 2> = Tensor::from_data(TensorData::new(emb, [1, dh]), &self.device);
             logits = self.decoder_step(xt, pos, &mut cache);
             pos += 1;

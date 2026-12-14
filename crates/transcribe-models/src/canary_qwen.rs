@@ -3,11 +3,11 @@
 //! Port of transcribe.cpp's `src/arch/canary_qwen/` (FastConformer perception encoder
 //! + Linear(1024 -> 2048) projection + Qwen3-1.7B causal LM decoder).
 
-use crate::fast_linear::{FastLinear, LinExt};
+use crate::fast_linear::{FastLinear, LinExt, LmEmbed};
 use crate::fast_ops::Mm;
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
-use burn::tensor::{Int, Tensor, TensorData};
+use burn::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
@@ -262,7 +262,8 @@ pub struct CanaryQwen<B: Backend> {
     tok: Tokenizer,
     mel: MelFrontend,
     encoder: FastConformerEncoder<B>,
-    token_w: Tensor<B, 2>, // [vocab, hidden], tied with lm_head
+    /// Tied token embedding `[vocab, hidden]` + LM head.
+    dec_lm: LmEmbed<B>,
     dec_blocks: Vec<QwenDecBlock<B>>,
     dec_final_norm_w: Tensor<B, 1>,
     prompt_prefix_ids: Vec<i32>,
@@ -302,17 +303,7 @@ impl<B: Backend> CanaryQwen<B> {
         let encoder =
             FastConformerEncoder::load(gguf, enc_cfg, Some(hp.perception_output_dim), device)?;
 
-        let (tok_v, td0, td1) = gguf.load_matrix("dec.token_embd.weight")?;
-        if td0 != hp.dec_hidden || td1 != hp.dec_vocab_size {
-            return Err(SessionError::Other(format!(
-                "canary_qwen: dec.token_embd.weight [{td0},{td1}] expected [{},{}]",
-                hp.dec_hidden, hp.dec_vocab_size
-            )));
-        }
-        let token_w = Tensor::<B, 2>::from_data(
-            TensorData::new(tok_v, [hp.dec_vocab_size, hp.dec_hidden]),
-            device,
-        );
+        let dec_lm = LmEmbed::load(gguf, "dec.token_embd.weight", None, hp.dec_hidden, hp.dec_vocab_size, device)?;
         let dec_final_norm_w = load_vec1d(gguf, "dec.output_norm.weight", hp.dec_hidden, device)?;
 
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
@@ -326,7 +317,7 @@ impl<B: Backend> CanaryQwen<B> {
             tok,
             mel,
             encoder,
-            token_w,
+            dec_lm,
             dec_blocks,
             dec_final_norm_w,
             prompt_prefix_ids,
@@ -406,7 +397,7 @@ impl<B: Backend> CanaryQwen<B> {
 
         let x_last = x.slice([(n_tokens - 1)..n_tokens, 0..hidden]);
         let x_last = rms_norm_2d(x_last, &self.dec_final_norm_w, eps);
-        let logits = x_last.mm(self.token_w.clone().transpose());
+        let logits = self.dec_lm.logits(x_last);
         let data = logits.to_data();
         let slice = data.as_slice::<f32>().expect("f32 logits");
         let mut best_id = 0usize;
@@ -459,22 +450,8 @@ impl<B: Backend> Session for CanaryQwen<B> {
                     self.encoder.encode(&mel_buf, mel_res.n_mels, mel_frames, &self.device);
                 let [t_enc, _] = audio_emb.dims();
 
-                let pref_t = Tensor::<B, 1, Int>::from_data(
-                    TensorData::new(
-                        self.prompt_prefix_ids.clone(),
-                        [self.prompt_prefix_ids.len()],
-                    ),
-                    &self.device,
-                );
-                let suff_t = Tensor::<B, 1, Int>::from_data(
-                    TensorData::new(
-                        self.prompt_suffix_ids.clone(),
-                        [self.prompt_suffix_ids.len()],
-                    ),
-                    &self.device,
-                );
-                let pref_emb = self.token_w.clone().select(0, pref_t);
-                let suff_emb = self.token_w.clone().select(0, suff_t);
+                let pref_emb = self.dec_lm.embed(&self.prompt_prefix_ids, &self.device);
+                let suff_emb = self.dec_lm.embed(&self.prompt_suffix_ids, &self.device);
                 let prompt_emb = Tensor::cat(vec![pref_emb, audio_emb, suff_emb], 0);
                 let t_prompt = self.prompt_prefix_ids.len() + t_enc + self.prompt_suffix_ids.len();
                 if t_prompt >= self.hp.dec_max_position {
@@ -499,11 +476,7 @@ impl<B: Backend> Session for CanaryQwen<B> {
                     if generated.len() >= max_new {
                         break;
                     }
-                    let id_t = Tensor::<B, 1, Int>::from_data(
-                        TensorData::new(vec![next], [1]),
-                        &self.device,
-                    );
-                    let emb = self.token_w.clone().select(0, id_t);
+                    let emb = self.dec_lm.embed(&[next], &self.device);
                     next = self.decode_embeds(emb, n_past, &mut kv_cache);
                     n_past += 1;
                 }
