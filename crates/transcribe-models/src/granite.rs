@@ -852,14 +852,21 @@ impl<B: Backend> Granite<B> {
 
     fn build_prompt_ids(&self, params: &RunParams) -> Result<(Vec<i32>, Vec<i32>), SessionError> {
         let is_plus = self.hparams.variant.contains("plus");
+        // Per-variant default instructions, verbatim from transcribe.cpp
+        // (build_granite_affixes): 4.1-2b was trained on the punctuated form
+        // and answers the generic one in lowercase without punctuation.
         let instruction = if let Some(ref p) = params.prompt {
             format!(" {p}")
         } else if params.task == Task::Translate {
-            " can you translate the speech into English?".to_string()
+            "translate the speech to English.".to_string()
         } else if matches!(params.timestamps, TimestampKind::Word) && self.hparams.cap_word_timestamps {
             " can you transcribe the speech into a written format with word-level timestamps?".to_string()
-        } else {
+        } else if self.hparams.variant == "granite-speech-4.1-2b" {
+            "transcribe the speech with proper punctuation and capitalization.".to_string()
+        } else if is_plus {
             " can you transcribe the speech into a written format?".to_string()
+        } else {
+            "can you transcribe the speech into a written format?".to_string()
         };
         // Vocabulary as IBM's keyword-list biasing: " Keywords: a, b" after
         // the instruction, for plain transcription (and translation on 4.1).

@@ -2014,10 +2014,25 @@ impl<B: Backend> Parakeet<B> {
         }
     }
 
+    /// Whether token `id` belongs in the public transcript: control and
+    /// `<unk>` pieces (nemotron-3.5 emits `<unk>` on out-of-vocabulary
+    /// audio) and `<ll-RR>` locale tags are dropped, as in transcribe.cpp.
+    fn is_public(&self, id: i32) -> bool {
+        !self.tok.is_strippable_special(id) && !is_lang_tag_piece(self.tok.token(id))
+    }
+
+    /// Decode the public tokens of `ids`, with the double/edge spaces a
+    /// dropped piece leaves collapsed.
+    fn public_text(&self, ids: &[i32]) -> String {
+        let ids: Vec<i32> = ids.iter().copied().filter(|&id| self.is_public(id)).collect();
+        self.tok.decode(&ids).split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+    }
+
     fn build_transcript(&self, tokens: &[TdtToken], params: &RunParams, time_offset_s: f64) -> Transcript {
         let frame_s = self.hp.frame_seconds();
+        let tokens: Vec<&TdtToken> = tokens.iter().filter(|t| self.is_public(t.id)).collect();
         let ids: Vec<i32> = tokens.iter().map(|t| t.id).collect();
-        let text = self.tok.decode(&ids).trim().to_string();
+        let text = self.public_text(&ids);
 
         let mut words = Vec::new();
         if !matches!(params.timestamps, TimestampKind::None) {
@@ -2025,7 +2040,7 @@ impl<B: Backend> Parakeet<B> {
             let mut cur_word = String::new();
             let mut cur_start = 0.0f64;
             let mut cur_end = 0.0f64;
-            for t in tokens {
+            for t in &tokens {
                 let piece = self.tok.token(t.id);
                 let t0 = time_offset_s + t.step_at_emit as f64 * frame_s;
                 let t1 = time_offset_s + (t.step_at_emit + t.duration_frames.max(1)) as f64 * frame_s;
@@ -2174,7 +2189,7 @@ impl<B: Backend> Parakeet<B> {
         }
         st.frame_offset += t_q_new;
 
-        let new_ids: Vec<i32> = st.emitted_tokens[prev_len..].iter().map(|t| t.id).collect();
+        let new_ids: Vec<i32> = st.emitted_tokens[prev_len..].iter().map(|t| t.id).filter(|&id| self.is_public(id)).collect();
         self.stream = Some(st);
         Ok(self.tok.decode(&new_ids))
     }
@@ -2337,7 +2352,7 @@ impl<B: Backend> StreamSession for Parakeet<B> {
             return Ok(None);
         }
         let ids: Vec<i32> = self.stream.as_ref().unwrap().emitted_tokens.iter().map(|t| t.id).collect();
-        Ok(Some(self.tok.decode(&ids).trim().to_string()))
+        Ok(Some(self.public_text(&ids)))
     }
 
     /// Emitted tokens are final.
@@ -2454,5 +2469,32 @@ mod tests {
         assert_eq!(pauses.len(), 1);
         assert!((pauses[0].0 - 0.3).abs() < 1e-6);
         assert!((pauses[0].1 - 0.6).abs() < 1e-6);
+    }
+}
+
+/// A multilingual SentencePiece locale tag `<ll-RR>` (2-3 lowercase letters,
+/// `-`, 2-4 letters), e.g. `<en-US>`: nemotron-3.5 emits one per segment.
+/// Requiring the region keeps control pieces such as `<unk>` out.
+fn is_lang_tag_piece(p: &str) -> bool {
+    let Some(inner) = p.strip_prefix('<').and_then(|q| q.strip_suffix('>')) else { return false };
+    let Some((lang, region)) = inner.split_once('-') else { return false };
+    (2..=3).contains(&lang.len())
+        && lang.bytes().all(|b| b.is_ascii_lowercase())
+        && (2..=4).contains(&region.len())
+        && region.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+#[cfg(test)]
+mod lang_tag_tests {
+    use super::is_lang_tag_piece;
+
+    #[test]
+    fn lang_tags_match_only_locale_pieces() {
+        for p in ["<en-US>", "<es-ES>", "<yue-HK>", "<zh-Hans>"] {
+            assert!(is_lang_tag_piece(p), "{p}");
+        }
+        for p in ["<unk>", "<en>", "<EN-us>", "<e-US>", "<en-U>", "<en-USAAA>", "en-US", "<en-U1>", "<en_US>"] {
+            assert!(!is_lang_tag_piece(p), "{p}");
+        }
     }
 }

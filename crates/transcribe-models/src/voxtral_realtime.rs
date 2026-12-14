@@ -1047,7 +1047,7 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
         }
         let n_generated = generated.len();
         let decode_secs = t0.elapsed().as_secs_f64();
-        let text = self.tok.decode(&generated).trim().to_string();
+        let text = self.text_of(&generated);
         let duration = audio.len() as f64 / self.hp.fe_sample_rate as f64;
         let mut tr = Transcript::new(text.clone());
         tr.decode_secs = decode_secs;
@@ -1067,12 +1067,22 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
     }
 }
 
+impl<B: Backend> VoxtralRealtime<B> {
+    /// Transcript of generated ids: the streaming control tokens the model
+    /// interleaves with words ([STREAMING_PAD], [STREAMING_WORD], ...) are
+    /// dropped, as mistral-common's skip_special_tokens and transcribe.cpp do.
+    fn text_of(&self, ids: &[i32]) -> String {
+        let ids: Vec<i32> = ids.iter().copied().filter(|&id| !self.tok.is_control(id)).collect();
+        self.tok.decode(&ids).trim().to_string()
+    }
+}
+
 impl<B: Backend> StreamSession for VoxtralRealtime<B> {
     fn feed(&mut self, audio: &[f32]) -> Result<Option<String>, SessionError> {
         self.stream.pcm.extend_from_slice(audio);
         let changed = self.stream_process(false)?;
         if changed {
-            Ok(Some(self.tok.decode(&self.stream.generated).trim().to_string()))
+            Ok(Some(self.text_of(&self.stream.generated)))
         } else {
             Ok(None)
         }
@@ -1080,7 +1090,7 @@ impl<B: Backend> StreamSession for VoxtralRealtime<B> {
 
     fn flush(&mut self) -> Result<Transcript, SessionError> {
         let _ = self.stream_process(true)?;
-        let text = self.tok.decode(&self.stream.generated).trim().to_string();
+        let text = self.text_of(&self.stream.generated);
         let duration = self.stream.pcm.len() as f64 / self.hp.fe_sample_rate as f64;
         self.stream = StreamState::new(
             self.hp.enc_n_layers,
