@@ -697,7 +697,7 @@ fn matmul_f32_q4k_vnni(x: &[f32], m: usize, k: usize, w: &Q4Blocks, n: usize, bi
         n,
         bias,
         256,
-        |xq| q4_offset_term(&xq.sum, &w.offset, m, n, nb),
+        |xq| q4_offset_term(&xq.sum, &w.offsets(0, n * nb), m, n, nb),
         |r0, rows, dst| unpack_q4_rows(w, r0, rows, k, dst),
         // SAFETY: VNNI was detected by the caller; the band holds rows
         // `r..r + 8` and `sc`/`d` are consecutive rows of `w`.
@@ -739,7 +739,7 @@ fn matmul_f32_q4k_avx2(x: &[f32], m: usize, k: usize, w: &Q4Blocks, n: usize, bi
     let x_rows = ((32usize << 10) / k).clamp(8, 32).next_multiple_of(8);
     // With few rows the offset dots run inside the tasks instead.
     let offsets_by_gemm = m >= 8;
-    let mut out = if offsets_by_gemm { q4_offset_term(&xq.sum, &w.offset, m, n, nb) } else { vec![0.0f32; m * n] };
+    let mut out = if offsets_by_gemm { q4_offset_term(&xq.sum, &w.offsets(0, n * nb), m, n, nb) } else { vec![0.0f32; m * n] };
     let optr = SendPtr(out.as_mut_ptr());
     let task = |ci: usize| {
         let (r0, r1) = (ci * w_rows, ((ci + 1) * w_rows).min(n));
@@ -849,8 +849,8 @@ pub(crate) fn matmul_f32_q4_cpu(
                 let r = r0 + dr;
                 let codes = &w.codes[r * nb * 16..(r + 1) * nb * 16];
                 let hi: &[u32] = if w.hi.is_empty() { &[] } else { &w.hi[r * nb..(r + 1) * nb] };
-                let scale = &w.scale[r * nb..(r + 1) * nb];
-                let offset = &w.offset[r * nb..(r + 1) * nb];
+                let (scale, offset) = (w.scales(r * nb, nb), w.offsets(r * nb, nb));
+                let (scale, offset) = (&scale[..], &offset[..]);
                 let b = bias.map_or(0.0, |b| b[r]);
                 let mut mi = m0;
                 #[cfg(target_arch = "x86_64")]

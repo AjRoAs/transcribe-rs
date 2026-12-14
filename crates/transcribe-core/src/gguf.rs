@@ -693,12 +693,15 @@ impl<'a> Reader<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct Q4Blocks {
     pub codes: Vec<u8>,
+    /// Per-block scale and offset of the 32-element formats (empty for K
+    /// formats: read them through [`Q4Blocks::block_scale`] / `block_offset`).
     pub scale: Vec<f32>,
     pub offset: Vec<f32>,
     /// Q4_K and Q5_K only (empty otherwise): the factorizations
     /// `scale[b] = k_d[b / 8] * k_sc[b]` and `offset[b] = k_dmin[b / 8] * k_m[b]`
     /// with 6-bit integers `k_sc`, `k_m`, which let a kernel stay in integers
-    /// across a 256-element superblock.
+    /// across a 256-element superblock. Not stored expanded: that was 8 bytes
+    /// per 32 weights (a 4B model carried ~0.8 GB of it).
     pub k_d: Vec<f32>,
     pub k_sc: Vec<u8>,
     pub k_dmin: Vec<f32>,
@@ -708,13 +711,48 @@ pub struct Q4Blocks {
 }
 
 impl Q4Blocks {
+    /// Scale of block `b` (`w = scale * code - offset`).
+    #[inline]
+    pub fn block_scale(&self, b: usize) -> f32 {
+        if self.k_sc.is_empty() { self.scale[b] } else { self.k_d[b / 8] * self.k_sc[b] as f32 }
+    }
+
+    /// Offset of block `b`.
+    #[inline]
+    pub fn block_offset(&self, b: usize) -> f32 {
+        if self.k_m.is_empty() { self.offset[b] } else { self.k_dmin[b / 8] * self.k_m[b] as f32 }
+    }
+
+    /// Offsets of blocks `b0..b0 + n` (borrowed for 32-element formats).
+    pub fn offsets(&self, b0: usize, n: usize) -> std::borrow::Cow<'_, [f32]> {
+        if self.k_m.is_empty() {
+            std::borrow::Cow::Borrowed(&self.offset[b0..b0 + n])
+        } else {
+            std::borrow::Cow::Owned((b0..b0 + n).map(|b| self.block_offset(b)).collect())
+        }
+    }
+
+    /// Scales of blocks `b0..b0 + n` (borrowed for 32-element formats).
+    pub fn scales(&self, b0: usize, n: usize) -> std::borrow::Cow<'_, [f32]> {
+        if self.k_sc.is_empty() {
+            std::borrow::Cow::Borrowed(&self.scale[b0..b0 + n])
+        } else {
+            std::borrow::Cow::Owned((b0..b0 + n).map(|b| self.block_scale(b)).collect())
+        }
+    }
+
+    /// Number of 32-element blocks.
+    pub fn n_blocks(&self) -> usize {
+        self.codes.len() / 16
+    }
+
     /// Dequantize elements `start..start + out.len()` (both multiples of 32).
     pub fn dequantize_into(&self, start: usize, out: &mut [f32]) {
         debug_assert!(start % 32 == 0 && out.len() % 32 == 0);
         let b0 = start / 32;
         for (bi, blk) in out.chunks_exact_mut(32).enumerate() {
             let b = b0 + bi;
-            let (sc, off) = (self.scale[b], self.offset[b]);
+            let (sc, off) = (self.block_scale(b), self.block_offset(b));
             let codes = &self.codes[b * 16..b * 16 + 16];
             let hi = self.hi.get(b).copied().unwrap_or(0);
             for j in 0..16 {
@@ -803,8 +841,6 @@ fn q4_blocks_from_bytes(dtype: GgmlType, bytes: &[u8]) -> Option<Q4Blocks> {
                     for (half, shift) in [(0usize, 0u32), (1, 4)] {
                         let s = 2 * j + half;
                         let (sc, m) = get_scale_min_k4(s, scales);
-                        q.scale.push(d * sc as f32);
-                        q.offset.push(dmin * m as f32);
                         q.k_sc.push(sc);
                         q.k_m.push(m);
                         for t in 0..16 {
@@ -1231,8 +1267,7 @@ mod tests {
             let q = q4_blocks_from_bytes(dtype, &bytes).expect("4-bit type");
             if dtype == GgmlType::Q4K {
                 assert_eq!((q.k_d.len(), q.k_sc.len()), (5, 40));
-                assert!(q.scale.iter().enumerate().all(|(b, &s)| s == q.k_d[b / 8] * q.k_sc[b] as f32));
-                assert!(q.offset.iter().enumerate().all(|(b, &o)| o == q.k_dmin[b / 8] * q.k_m[b] as f32));
+                assert!(q.scale.is_empty() && q.offset.is_empty(), "K formats keep only the factorization");
             } else {
                 assert!(q.k_d.is_empty() && q.k_sc.is_empty());
             }
