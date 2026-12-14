@@ -1265,13 +1265,17 @@ impl HostW {
     /// `TRANSCRIBE_Q4_EXACT`) widens every quantized type (exact f32 path),
     /// `TRANSCRIBE_QUANT_WIDEN=q6_k,q8_0,attn.o.,...` only the listed types
     /// or tensors (name fragments containing a '.') to f16.
-    fn load_native(gguf: &GgufFile, name: &str, in_dim: usize, out_dim: usize) -> Result<Option<Self>, SessionError> {
+    /// `unmerged`: ignore LoRA pairs waiting on the tensor (the caller runs
+    /// them as a [`HostLora`] side branch); otherwise such tensors return
+    /// `None` and are read merged through `load_f32`.
+    fn load_native(gguf: &GgufFile, name: &str, in_dim: usize, out_dim: usize, unmerged: bool) -> Result<Option<Self>, SessionError> {
         let t = gguf.tensor(name).ok_or_else(|| SessionError::Other(format!("missing tensor {name}")))?;
         if t.n_elements() != in_dim * out_dim {
             return Err(SessionError::Other(format!("{name}: len {} expected {out_dim}*{in_dim}", t.n_elements())));
         }
         if t.dtype == GgmlType::F16 {
-            return Ok(gguf.load_f16(name)?.map(HostW::F16));
+            let h = if unmerged { gguf.load_f16_unmerged(name)? } else { gguf.load_f16(name)? };
+            return Ok(h.map(HostW::F16));
         }
         static WIDEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let widen = WIDEN.get_or_init(|| {
@@ -1291,7 +1295,8 @@ impl HostW {
         }
         // Q6_K/Q8_0 have no scalar kernels: without AVX2 they widen to f16.
         let avx2 = has_avx2_fma();
-        Ok(match gguf.load_quant(name)? {
+        let q = if unmerged { gguf.load_quant_unmerged(name)? } else { gguf.load_quant(name)? };
+        Ok(match q {
             Some(QuantBlocks::Q4(q)) => Some(HostW::Q4(q)),
             Some(QuantBlocks::Q6K(q)) if avx2 && in_dim % 256 == 0 => Some(HostW::Q6K(q)),
             Some(QuantBlocks::Q8(q)) if avx2 => Some(HostW::Q8(q)),
@@ -1310,7 +1315,7 @@ pub(crate) struct EmbeddingTable {
 
 impl EmbeddingTable {
     pub(crate) fn load(gguf: &GgufFile, name: &str, dim: usize, rows: usize) -> Result<Self, SessionError> {
-        let w = match HostW::load_native(gguf, name, dim, rows)? {
+        let w = match HostW::load_native(gguf, name, dim, rows, false)? {
             Some(w) => w,
             None => HostW::F16(gguf.load_f32(name)?.iter().map(|&v| f16::from_f32(v)).collect()),
         };
@@ -1331,6 +1336,9 @@ pub(crate) enum FastLinear<B: Backend> {
         bias: Option<Arc<[f32]>>,
         in_dim: usize,
         out_dim: usize,
+        /// LoRA adapters kept beside a quantized/half weight instead of
+        /// merged into it (the integer kernels keep running on `w`).
+        lora: Option<Arc<HostLora>>,
     },
     Device {
         w_t: Tensor<B, 2>,
@@ -1414,6 +1422,60 @@ impl<B: Backend, const D: usize> LinExt<B> for Tensor<B, D> {
     }
 }
 
+/// Inference-time LoRA beside a host weight: `y += (x @ a^T) @ b^T` with
+/// `a: [rank, in]` and `b: [out, rank]` (scale and strength folded into `b`).
+/// Several adapters on one weight stack into one pair of summed rank.
+pub(crate) struct HostLora {
+    a: Vec<f32>,
+    b: Vec<f32>,
+    rank: usize,
+}
+
+impl HostLora {
+    /// The pairs waiting on `name` (see `GgufFile::apply_lora_unmerged`).
+    fn from_pending(gguf: &GgufFile, name: &str, in_dim: usize, out_dim: usize) -> Result<Option<Self>, SessionError> {
+        let pending = gguf.lora_pending(name);
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        let rank: usize = pending.iter().map(|(p, _)| p.rank).sum();
+        let (mut a, mut b) = (Vec::with_capacity(rank * in_dim), vec![0.0f32; out_dim * rank]);
+        let mut r0 = 0;
+        for (p, strength) in pending {
+            if (p.in_dim, p.out_dim) != (in_dim, out_dim) {
+                return Err(SessionError::Other(format!("{name}: adapter is [{} x {}], the weight [{out_dim} x {in_dim}]", p.out_dim, p.in_dim)));
+            }
+            a.extend_from_slice(&p.a);
+            let s = p.scale() * strength;
+            for o in 0..out_dim {
+                for j in 0..p.rank {
+                    b[o * rank + r0 + j] = p.b[o * p.rank + j] * s;
+                }
+            }
+            r0 += p.rank;
+        }
+        Ok(Some(HostLora { a, b, rank }))
+    }
+
+    /// `y[m, out] += (x[m, in] @ a^T) @ b^T`.
+    fn add_into(&self, x: &[f32], m: usize, in_dim: usize, out_dim: usize, y: &mut [f32]) {
+        let low = matmul_f32_f32_cpu(x, m, in_dim, &self.a, self.rank, None);
+        let d = matmul_f32_f32_cpu(&low, m, self.rank, &self.b, out_dim, None);
+        y.iter_mut().zip(&d).for_each(|(y, d)| *y += d);
+    }
+
+    /// Row `r` of `b @ a` added to `row` (a tied embedding lookup).
+    fn add_row(&self, r: usize, row: &mut [f32]) {
+        let in_dim = row.len();
+        for j in 0..self.rank {
+            let c = self.b[r * self.rank + j];
+            if c != 0.0 {
+                row.iter_mut().zip(&self.a[j * in_dim..(j + 1) * in_dim]).for_each(|(o, a)| *o += c * a);
+            }
+        }
+    }
+}
+
 /// `y += scale * (x @ a_t) @ b_t` with `a_t: [in, rank]`, `b_t: [rank, out]`.
 #[derive(Clone)]
 pub(crate) struct LoraBranch<B: Backend> {
@@ -1456,6 +1518,7 @@ impl<B: Backend> FastLinear<B> {
                 bias: bias.map(Arc::from),
                 in_dim,
                 out_dim,
+                lora: None,
             }
         } else if is_gpu_backend::<B>()
             && crate::gpu_mm::use_f16_weights()
@@ -1494,8 +1557,12 @@ impl<B: Backend> FastLinear<B> {
     /// (nothing appended) for device storage.
     pub(crate) fn host_row(&self, r: usize, out: &mut Vec<f32>) -> bool {
         match self {
-            Self::Cpu { w, in_dim, .. } => {
+            Self::Cpu { w, in_dim, lora, .. } => {
+                let start = out.len();
                 w.row_into(r, *in_dim, out);
+                if let Some(l) = lora {
+                    l.add_row(r, &mut out[start..]);
+                }
                 true
             }
             _ => false,
@@ -1545,8 +1612,9 @@ impl<B: Backend> FastLinear<B> {
         // percent, which only matters on degenerate input such as digital
         // silence), F16 weights load without an f32 detour.
         if is_cpu_backend::<B>() {
-            if let Some(w) = HostW::load_native(gguf, w_name, in_dim, out_dim)? {
-                return Ok(Self::Cpu { w: Arc::new(w), bias: bias.map(Arc::from), in_dim, out_dim });
+            if let Some(w) = HostW::load_native(gguf, w_name, in_dim, out_dim, true)? {
+                let lora = HostLora::from_pending(gguf, w_name, in_dim, out_dim)?.map(Arc::new);
+                return Ok(Self::Cpu { w: Arc::new(w), bias: bias.map(Arc::from), in_dim, out_dim, lora });
             }
         }
         let w = gguf.load_f32(w_name)?;
@@ -1577,9 +1645,13 @@ impl<B: Backend> FastLinear<B> {
     /// result `[m, out_dim]`. Skips the tensor round trip of a decoder step.
     pub(crate) fn forward_host(&self, x: &[f32], m: usize) -> Vec<f32> {
         match self {
-            Self::Cpu { w, bias, in_dim, out_dim } => {
+            Self::Cpu { w, bias, in_dim, out_dim, lora } => {
                 debug_assert_eq!(x.len(), m * in_dim);
-                w.matmul(x, m, *in_dim, *out_dim, bias.as_deref())
+                let mut y = w.matmul(x, m, *in_dim, *out_dim, bias.as_deref());
+                if let Some(l) = lora {
+                    l.add_into(x, m, *in_dim, *out_dim, &mut y);
+                }
+                y
             }
             Self::Device { w_t, .. } => {
                 let k = x.len() / m;
@@ -1597,16 +1669,17 @@ impl<B: Backend> FastLinear<B> {
     /// Forward `x: [m, in_dim]` -> `[m, out_dim]`.
     pub(crate) fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
         match self {
-            Self::Cpu {
-                w,
-                bias,
-                in_dim,
-                out_dim,
-            } => {
+            Self::Cpu { w, bias, in_dim, out_dim, lora } => {
                 let [m, k] = x.dims();
                 debug_assert_eq!(k, *in_dim);
                 let device = x.device();
-                let y = with_host_slice(&x, |xs| w.matmul(xs, m, k, *out_dim, bias.as_deref()));
+                let y = with_host_slice(&x, |xs| {
+                    let mut y = w.matmul(xs, m, k, *out_dim, bias.as_deref());
+                    if let Some(l) = lora {
+                        l.add_into(xs, m, k, *out_dim, &mut y);
+                    }
+                    y
+                });
                 Tensor::from_data(TensorData::new(y, [m, *out_dim]), &device)
             }
             Self::Device { w_t, bias, lora } => {
@@ -1642,6 +1715,61 @@ impl<B: Backend> FastLinear<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An adapter on a half-precision weight runs as a side branch beside
+    /// the native storage and matches the merged weight (`load_f32`).
+    #[test]
+    fn unmerged_lora_matches_merged_weight() {
+        use transcribe_core::backend::Cpu;
+        use transcribe_core::gguf::{GgufWriter, MetaValue};
+        use transcribe_core::lora::{LoraAdapter, LoraPair};
+        let (out_dim, in_dim, m) = (48usize, 64usize, 5usize);
+        let mut seed = 7u32;
+        let mut rnd = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+                })
+                .collect()
+        };
+        let w: Vec<f32> = rnd(out_dim * in_dim);
+        let bytes: Vec<u8> = w.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect();
+        let dir = std::env::temp_dir().join(format!("lora-unmerged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut g = GgufWriter::new();
+        g.meta("general.architecture", MetaValue::String("test".into()));
+        g.tensor("lin.weight", &[in_dim, out_dim], GgmlType::F16, bytes);
+        g.write(&dir.join("m.gguf")).unwrap();
+        let mut ad = LoraAdapter::default();
+        for (name, rank) in [("lin.weight", 4usize)] {
+            ad.pairs.insert(name.into(), LoraPair { rank, in_dim, out_dim, a: rnd(rank * in_dim), b: rnd(out_dim * rank), alpha: 8.0 });
+        }
+        let mut gf = GgufFile::open(&dir.join("m.gguf")).unwrap();
+        // Two adapters on one weight stack into one branch.
+        gf.apply_lora_unmerged(&ad, 1.0).unwrap();
+        gf.apply_lora_unmerged(&ad, -0.5).unwrap();
+        let merged = gf.load_f32("lin.weight").unwrap();
+        let dev = Default::default();
+        let lin = FastLinear::<Cpu>::load(&gf, "lin.weight", None, in_dim, out_dim, &dev).unwrap();
+        assert!(matches!(&lin, FastLinear::Cpu { w, lora: Some(_), .. } if matches!(**w, HostW::F16(_))), "native storage + branch");
+        let x = rnd(m * in_dim);
+        let want = matmul_f32_f32_cpu(&x, m, in_dim, &merged, out_dim, None);
+        let got = lin.forward_host(&x, m);
+        let t = crate::host_vec(&lin.forward(Tensor::from_data(TensorData::new(x.clone(), [m, in_dim]), &dev)));
+        for (a, b) in want.iter().zip(got.iter().chain(&t).cycle()) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+        assert_eq!(got, t);
+        let mut row = Vec::new();
+        assert!(lin.host_row(3, &mut row));
+        for (a, b) in row.iter().zip(&merged[3 * in_dim..4 * in_dim]) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        // Without the unmerged path the same file reads merged everywhere.
+        assert!(gf.load_f16("lin.weight").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn storage_is_f16_only_when_exact() {

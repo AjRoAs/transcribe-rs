@@ -239,6 +239,10 @@ pub struct GgufFile {
     data_start: usize,
     /// Tensors replaced in memory (LoRA merges): name -> F32 bytes.
     overrides: HashMap<String, Vec<u8>>,
+    /// LoRA pairs not merged into quantized/half targets (see
+    /// [`GgufFile::apply_lora_unmerged`]): `load_f32` adds them on read, and
+    /// a loader that keeps the native storage takes them as a side branch.
+    lora_pending: HashMap<String, Vec<(crate::lora::LoraPair, f32)>>,
 }
 
 impl GgufFile {
@@ -285,7 +289,7 @@ impl GgufFile {
         // table (GGML_DEFAULT_ALIGNMENT).
         let data_start = (r.pos + 31) & !31usize;
 
-        Ok(GgufFile { mmap, version, kv, tensors, data_start, overrides: HashMap::new() })
+        Ok(GgufFile { mmap, version, kv, tensors, data_start, overrides: HashMap::new(), lora_pending: HashMap::new() })
     }
 
     // ---- metadata accessors -------------------------------------------
@@ -501,14 +505,43 @@ impl GgufFile {
             other => return Err(GgufError::UnsupportedType(other, 0)),
         }
         self.release(name);
+        for (pair, strength) in self.lora_pending.get(name).into_iter().flatten() {
+            let d = pair.delta(*strength);
+            out.iter_mut().zip(&d).for_each(|(w, d)| *w += d);
+        }
         Ok(out)
+    }
+
+    pub(crate) fn lora_pending_push(&mut self, name: &str, pair: crate::lora::LoraPair, strength: f32) {
+        self.lora_pending.entry(name.to_string()).or_default().push((pair, strength));
+    }
+
+    pub(crate) fn lora_pending_clear(&mut self, name: &str) {
+        self.lora_pending.remove(name);
+    }
+
+    /// LoRA pairs (with their strengths) waiting on `name`; empty when none.
+    pub fn lora_pending(&self, name: &str) -> &[(crate::lora::LoraPair, f32)] {
+        self.lora_pending.get(name).map_or(&[], |v| &v[..])
     }
 
     /// Native view of a quantized tensor for integer kernels: the 4/5-bit
     /// formats as [`Q4Blocks`], Q6_K as [`Q6KBlocks`], Q8_0 as [`Q8Blocks`].
     /// `None` for float and other types, or when the element count does not
     /// split into whole blocks.
+    ///
+    /// `None` too when LoRA pairs wait on the tensor: the caller then reads it
+    /// through [`Self::load_f32`], which merges them. A caller that applies
+    /// [`Self::lora_pending`] itself uses [`Self::load_quant_unmerged`].
     pub fn load_quant(&self, name: &str) -> Result<Option<QuantBlocks>, GgufError> {
+        if self.lora_pending.contains_key(name) {
+            return Ok(None);
+        }
+        self.load_quant_unmerged(name)
+    }
+
+    /// [`Self::load_quant`] ignoring pending LoRA pairs.
+    pub fn load_quant_unmerged(&self, name: &str) -> Result<Option<QuantBlocks>, GgufError> {
         let t = self
             .tensor(name)
             .ok_or_else(|| GgufError::UnknownTensor(name.to_string()))?;
@@ -526,7 +559,16 @@ impl GgufFile {
     }
 
     /// The tensor as `f16` when it is stored as F16 (no `f32` detour), else `None`.
+    /// `None` too when LoRA pairs wait on it (see [`Self::load_quant`]).
     pub fn load_f16(&self, name: &str) -> Result<Option<Vec<f16>>, GgufError> {
+        if self.lora_pending.contains_key(name) {
+            return Ok(None);
+        }
+        self.load_f16_unmerged(name)
+    }
+
+    /// [`Self::load_f16`] ignoring pending LoRA pairs.
+    pub fn load_f16_unmerged(&self, name: &str) -> Result<Option<Vec<f16>>, GgufError> {
         let t = self
             .tensor(name)
             .ok_or_else(|| GgufError::UnknownTensor(name.to_string()))?;

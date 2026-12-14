@@ -269,7 +269,7 @@ pub fn load_model_with(path: &Path, backend: BackendKind, opts: &LoadOptions) ->
         if let Some(base) = adapter.base_arch.as_deref().filter(|b| *b != arch) {
             return Err(SessionError::Other(format!("{}: adapter is for architecture {base}, the model is {arch}", lora.display())));
         }
-        let report = gguf.apply_lora(&adapter, *strength)?;
+        let report = gguf.apply_lora_unmerged(&adapter, *strength)?;
         if !report.missing.is_empty() {
             return Err(SessionError::Other(format!(
                 "{}: {} adapter tensor(s) are not in the model, e.g. {}",

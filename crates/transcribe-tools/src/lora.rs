@@ -10,11 +10,12 @@
 //! Adapters are GGUF files in the llama.cpp layout (`<tensor>.lora_a`,
 //! `<tensor>.lora_b`, `adapter.lora.alpha`); `transcribe --lora` loads them.
 
+mod quant_enc;
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use half::f16;
 use transcribe_core::audio::Audio;
 use transcribe_core::gguf::{GgmlType, GgufFile, GgufWriter};
 use transcribe_core::lora::{peft_name_rules, LoraAdapter, LoraPair, NameRule};
@@ -107,6 +108,11 @@ enum Command {
         lora: Vec<String>,
         #[arg(short, long)]
         output: PathBuf,
+        /// Type of the merged tensors: `keep` (each tensor's original type,
+        /// re-quantized), `f32`, `f16`, or a block type (q8_0, q6_k, q5_k,
+        /// q4_k, q5_0, q5_1, q4_0, q4_1) for every merged tensor whose rows fit it.
+        #[arg(long, default_value = "keep")]
+        quantize: String,
     },
     /// A fresh adapter (random A, zero B: a no-op until trained).
     New {
@@ -251,7 +257,21 @@ fn convert(adapter: &Path, output: &Path, arch: Option<&str>, map: &[String]) ->
     Ok(())
 }
 
-fn merge(model: &Path, loras: &[String], output: &Path) -> Res<()> {
+fn merge(model: &Path, loras: &[String], output: &Path, quantize: &str) -> Res<()> {
+    let forced = match quantize.to_ascii_lowercase().as_str() {
+        "keep" => None,
+        "f32" => Some(GgmlType::F32),
+        "f16" => Some(GgmlType::F16),
+        "q8_0" => Some(GgmlType::Q8_0),
+        "q6_k" => Some(GgmlType::Q6K),
+        "q5_k" => Some(GgmlType::Q5K),
+        "q4_k" => Some(GgmlType::Q4K),
+        "q5_0" => Some(GgmlType::Q5_0),
+        "q5_1" => Some(GgmlType::Q5_1),
+        "q4_0" => Some(GgmlType::Q4_0),
+        "q4_1" => Some(GgmlType::Q4_1),
+        other => return Err(format!("--quantize {other}: keep, f32, f16, q8_0, q6_k, q5_k, q4_k, q5_0, q5_1, q4_0 or q4_1")),
+    };
     let mut g = GgufFile::open(model).map_err(err)?;
     let arch = g.get_str("general.architecture").map(str::to_string);
     let before: Vec<GgmlType> = g.tensors.iter().map(|t| t.dtype).collect();
@@ -271,33 +291,25 @@ fn merge(model: &Path, loras: &[String], output: &Path) -> Res<()> {
     for k in keys {
         w.meta(k, g.kv[k].clone());
     }
-    let mut widened = 0;
+    let mut types = std::collections::BTreeMap::<&'static str, usize>::new();
     for (info, dtype) in g.tensors.iter().zip(&before) {
         if !changed.contains(&info.name) {
             w.tensor(&info.name, &info.dims, info.dtype, g.tensor_bytes(&info.name).map_err(err)?.to_vec());
             continue;
         }
         let data = g.load_f32(&info.name).map_err(err)?;
-        match dtype {
-            // Half-precision models stay half precision.
-            GgmlType::F16 => {
-                let bytes = data.iter().flat_map(|v| f16::from_f32(*v).to_le_bytes()).collect();
-                w.tensor(&info.name, &info.dims, GgmlType::F16, bytes);
-            }
-            GgmlType::F32 => {
-                w.tensor_f32(&info.name, &info.dims, &data);
-            }
-            _ => {
-                widened += 1;
-                w.tensor_f32(&info.name, &info.dims, &data);
-            }
-        }
+        // Block types need whole blocks along each row; otherwise keep the
+        // closest float type of the original.
+        let row = info.dims.first().copied().unwrap_or(0);
+        let fits = |t: GgmlType| t.block_bytes().is_none() || row % if matches!(t, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) { 256 } else { 32 } == 0;
+        let target = forced.unwrap_or(*dtype);
+        let target = if fits(target) && quant_enc::encodable(target) { target } else if *dtype == GgmlType::F32 { GgmlType::F32 } else { GgmlType::F16 };
+        *types.entry(target.name()).or_default() += 1;
+        w.tensor(&info.name, &info.dims, target, quant_enc::encode(target, &data));
     }
     w.write(output).map_err(err)?;
-    println!("wrote {} ({} tensors merged)", output.display(), changed.len());
-    if widened > 0 {
-        println!("  {widened} quantized tensor(s) were written as F32: re-quantize with transcribe-quantize");
-    }
+    let types: Vec<String> = types.iter().map(|(t, n)| format!("{n} {t}")).collect();
+    println!("wrote {} ({} tensors merged: {})", output.display(), changed.len(), types.join(", "));
     Ok(())
 }
 
@@ -338,7 +350,7 @@ fn main() {
         Command::Info { adapter, arch } => info(&adapter, arch.as_deref()),
         Command::Extract { base, tuned, rank, output } => extract(&base, &tuned, rank, &output),
         Command::Convert { adapter, output, arch, map } => convert(&adapter, &output, arch.as_deref(), &map),
-        Command::Merge { model, lora, output } => merge(&model, &lora, &output),
+        Command::Merge { model, lora, output, quantize } => merge(&model, &lora, &output, &quantize),
         Command::New { model, rank, alpha, targets, output } => new_adapter(&model, rank, alpha, &targets, &output),
         Command::Train { model, data, output, rank, alpha, lr, epochs, batch, targets, weight_decay, seed, language, resume } => (|| {
             let samples = read_manifest(&data, language.as_deref())?;

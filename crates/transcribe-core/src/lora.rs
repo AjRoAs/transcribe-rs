@@ -15,7 +15,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
-use crate::gguf::{GgufError, GgufFile, GgufWriter, MetaValue};
+use crate::gguf::{GgmlType, GgufError, GgufFile, GgufWriter, MetaValue};
 
 /// The low-rank update of one tensor.
 #[derive(Debug, Clone)]
@@ -446,8 +446,39 @@ impl GgufFile {
                 )));
             }
             self.override_tensor_f32(name, &w)?;
+            // `load_f32` above already added any pairs waiting on it.
+            self.lora_pending_clear(name);
             report.applied += 1;
         }
+        Ok(report)
+    }
+
+    /// As [`Self::apply_lora`], but targets stored quantized or in half
+    /// precision keep their storage: the pairs wait on the tensor. Loaders
+    /// that keep the native storage (the integer kernels) run them as a
+    /// low-rank side branch; every other read (`load_f32`) merges them, so
+    /// the result is the same model either way. F32 targets and weights
+    /// stored transposed merge right away.
+    pub fn apply_lora_unmerged(&mut self, adapter: &LoraAdapter, strength: f32) -> Result<LoraReport, GgufError> {
+        let mut eager = LoraAdapter { base_arch: adapter.base_arch.clone(), name: adapter.name.clone(), ..Default::default() };
+        let mut report = LoraReport::default();
+        for (name, pair) in &adapter.pairs {
+            let Some(t) = self.tensor(name) else {
+                report.missing.push(name.clone());
+                continue;
+            };
+            let out_dim = *t.dims.last().unwrap_or(&1);
+            let in_dim = t.n_elements() / out_dim.max(1);
+            if t.dtype != GgmlType::F32 && t.dims.len() == 2 && (pair.out_dim, pair.in_dim) == (out_dim, in_dim) {
+                self.lora_pending_push(name, pair.clone(), strength);
+                report.applied += 1;
+            } else {
+                eager.pairs.insert(name.clone(), pair.clone());
+            }
+        }
+        let r = self.apply_lora(&eager, strength)?;
+        report.applied += r.applied;
+        report.missing.extend(r.missing);
         Ok(report)
     }
 }
