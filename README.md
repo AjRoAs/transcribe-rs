@@ -43,6 +43,20 @@ python scripts/convert-wav2vec2.py path/to/hf-checkpoint-dir models/wav2vec2-bas
 
 Both layouts are covered and match PyTorch (`transformers`) on the tested clips: `facebook/wav2vec2-base-960h` (group-norm front end, post-LN) and `facebook/wav2vec2-large-960h-lv60-self` (layer-norm front end, pre-LN). Audio is processed in 30 s chunks. The converter folds the weight-normalized positional conv; it needs `numpy safetensors gguf` (and `torch` for `.bin` checkpoints).
 
+## Newer open ASR models (Open ASR Leaderboard)
+
+Both run on existing families; only the checkpoint conversion is new. Checked against `transformers` (fp32, greedy) on CPU.
+
+| Model | Family | Convert | Status |
+|---|---|---|---|
+| `CohereLabs/cohere-transcribe-2.0` (2B) and `-nano` | `cohere_v2` | `python scripts/convert-cohere_v2-hf.py MODEL_DIR out.gguf --variant cohere-transcribe-2.0` (wraps transcribe.cpp's `convert-cohere_v2.py`; needs its `scripts/` dir, default `/tmp/transcribe.cpp/scripts`, or `--reference DIR`) | text identical to `transformers` on en/es/de/zh/ar/ja clips |
+| `qvac/TranscribePsy2-0.6B` (Parakeet-TDT-0.6B-v3 fine-tune, `.nemo`) | `parakeet` | `python scripts/convert-nemo.py MODEL.nemo out.gguf --name TranscribePsy2-0.6B [--clean-mode]` (no NeMo needed; reads the archive with `torch.load(weights_only=True)`; wraps transcribe.cpp's `convert-parakeet.py`) | transcripts match Cohere Transcribe 2 on 4 clips (en, es, de); not compared with NeMo (not installed) |
+| `SperoAI/odesa-1-mini`, `oruk/orukqwen-asr-1.7b`, `Qwen/Qwen3-ASR-1.7B-hf` (and other Qwen3-ASR fine-tunes such as `Musci-research/Musci-ASR-qwen-1019`, untested) | `qwen3_asr` | `python scripts/convert-qwen3_asr.py MODEL_DIR out.gguf` (original `thinker.*` and transformers-native `model.*` layouts) | the three tested ones: text and punctuation identical to `transformers` (en/es, up to 35 s). Converting `Qwen/Qwen3-ASR-0.6B` reproduces the reference GGUF tensor for tensor |
+
+`--words` prints one `[start → end] word` line per word (stderr) for models that time words; Cohere Transcribe 2 matches the Hugging Face aligner (`align_word_timestamps`) on en, es and zh clips (word text identical, times within 10 ms). The converter stores the head's own alignment tokenizer (`stt.cohere_v2.ctc.align.*`); GGUFs without it (the shipped Nano) fall back to mapping main-tokenizer pieces, which fails on some CJK words.
+
+`qwen3_asr` attends in windows of `n_window_infer` mel frames (8 s) when the GGUF says `stt.qwen3_asr.encoder.windowed_attention` (the converter writes it; `--full-attention` writes whole-clip attention, which is what transcribe.cpp does). Clips under 8 s are identical either way; on longer ones whole-clip attention flips near-tied punctuation relative to `transformers`/vLLM. Override at run time with `TRANSCRIBE_QWEN3_WINDOWED=0|1`. The decode budget grows with the audio (12 tokens/s), so long clips are no longer cut at 448 tokens, and the conv stem runs 16 chunks at a time (a 233 s clip needs ~10 GB, it used to be OOM-killed). On CPU the Qwen3 decoder now runs on host slices with a KV cache grown in place (no per-token concatenation or per-head repeat): the same 233 s clip decodes in 156 s instead of 608 s, with identical text.
+
 ## Quantize
 
 ```bash

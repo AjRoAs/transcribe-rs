@@ -1,6 +1,6 @@
 # ASR models worth adding
 
-Researched 2026-12-12 from model cards and search results. **Nothing here is implemented or numerically verified**: transcribe.cpp has none of these families, so there is no reference to check parity against. Architecture notes come from the cards and papers, not from reading the checkpoints.
+Researched 2026-12-12 from model cards and search results; the "Already covered" rows marked **Verified** were run against `transformers` on 2026-12-13. **The families under "Worth a new family" are not implemented or numerically verified**: transcribe.cpp has none of these families, so there is no reference to check parity against. Architecture notes come from the cards and papers, not from reading the checkpoints.
 
 ## Already covered (convert the checkpoint, no new code)
 
@@ -9,8 +9,9 @@ Researched 2026-12-12 from model cards and search results. **Nothing here is imp
 | Whisper large-v3, large-v3-turbo, distil-large-v3.5 (MIT) | `whisper` | Same graph; needs a converted GGUF with the right hyper-parameters. |
 | parakeet-tdt-0.6b-v3, Nemotron speech streaming 0.6B (cache-aware FastConformer) | `parakeet` | Streaming variant takes the native `stream` path. |
 | canary-1b-v2 | `canary` | |
-| cohere-transcribe-2.0 (full size; nano is tested) | `cohere_v2` | Ranks #4 on the open ASR leaderboard (4.97 WER) at the time of writing. |
-| Qwen3-ASR 1.7B (Apache) | `qwen3_asr` | The 0.6B is tested. |
+| cohere-transcribe-2.0 (2B) and -nano (Apache) | `cohere_v2` | **Verified** (2026-12-13): text identical to `transformers` on 8 clips (en, es, de, zh, ar, ja). Convert with `scripts/convert-cohere_v2-hf.py`. #4 on the open ASR leaderboard (4.97 WER) when checked. |
+| Qwen3-ASR 1.7B (Apache), SperoAI odesa-1-mini, oruk orukqwen-asr-1.7b | `qwen3_asr` | **Verified** (odesa-1-mini, orukqwen-asr-1.7b, Qwen3-ASR-1.7B-hf: byte-identical to `transformers`). Convert with `scripts/convert-qwen3_asr.py`. Other Qwen3-ASR fine-tunes on the leaderboard (Musci-ASR-qwen-1019, oruk-fourier-2b which is CC-BY-NC) share the layout. |
+| TranscribePsy2-0.6B (qvac, Apache; Parakeet-TDT-0.6B-v3 fine-tune, 8202-token vocabulary) | `parakeet` | **Runs** via `scripts/convert-nemo.py` (reads the `.nemo` without NeMo; `--clean-mode` folds the optional clean-mode adapter). Transcripts match Cohere Transcribe 2 on 4 clips; no NeMo oracle was available, so numerics are not compared. Its own GGUF (for QVAC's engine) was not tried. |
 | Granite-Speech 4.1 2B plus | `granite` | |
 
 ## Worth a new family, in order
@@ -21,6 +22,8 @@ Researched 2026-12-12 from model cards and search results. **Nothing here is imp
 4. **Dolphin (Apache-2.0; base/small/medium/large)**: E-Branchformer encoder with CTC + attention decoder, 40 Eastern languages. E-Branchformer (cgMLP branch) is the one block with no equivalent here.
 5. **Zipformer transducers (icefall / sherpa)**: `gigaam`'s Zapformer encoder is the same lineage; a streaming Zipformer would mostly be a new loader plus chunked-cache state.
 6. **wav2vec2 / MMS CTC**: covered by item 1's work; note MMS weights are CC-BY-NC.
+
+Skipped: SperoAI odesa-1-fast (config says `SovereignAITranscribeForConditionalGeneration` with a Whisper-large-v3 audio config and custom code: not Qwen3-ASR, so a new family), TheStageAI thewhisper-large-v3-turbo (the repo lists `.enc` engine files; whether plain weights ship was not checked), ishiki-asr-1.0 (13B ensemble).
 
 Leaderboard entries that are API-only (yoob, Zoom scribe, ElevenLabs scribe, Otter, Azure, Mistral voxtral-transcribe-3...) have no weights to port. The leaderboard changes weekly; check the open-weights flag before investing.
 
