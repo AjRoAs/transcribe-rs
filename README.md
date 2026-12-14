@@ -65,6 +65,15 @@ Both run on existing families; only the checkpoint conversion is new. Checked ag
 
 Presets: `f16 q4_0 q4_1 q5_0 q5_1 q8_0 q6_k q5_k_m q4_k_m`. Each tensor's role (linear, embedding, conv, norm...) picks its type as in transcribe.cpp's policy, so the output also loads there; K-quants fall back to Q8_0 when a row does not fit a 256 block.
 
+Measured on CPU against the `transformers` fp32 oracles (`scripts/verify/cmp.py`):
+
+| Model | Ref | Q8_0 | Q5_K_M | Q4_K_M |
+|---|---|---|---|---|
+| `cohere-transcribe-2.0` (2B) | 4.1 GB BF16 | 2.2 GB — exact (4/4: en/es/de/zh) | 1.6 GB — exact (4/4) | 1.4 GB — exact (4/4; `--words` ≤10 ms on en/es) |
+| `cohere-transcribe-2.0-nano` | 899 MB BF16 | 504 MB — exact en/es/de, 0 WER zh | 369 MB — exact en/es/de, 0 WER zh | 320 MB — exact en/es/de, 1 punct diff zh |
+| `TranscribePsy2-0.6B` | 2.4 GB F32 (1.2 GB F16: exact) | 706 MB — exact (4/4: en/es/de/dots) | 524 MB — exact (4/4) | 463 MB — exact (4/4) |
+| `odesa-1-mini` (1.7B) | 3.9 GB F16 | 2.1 GB — exact (3/3: jfk/es/dots) | 1.5 GB — 0 WER (3/3) | 1.3 GB — en 0 WER, empty on auto-lang `fleurs-es` |
+
 ## Performance
 
 CPU: `gemm` crate matmul, F16/Q4 host linears with Rayon and AVX2 / AVX-512 VNNI integer kernels, fused attention, decoders on the host. GPU (wgpu / Vulkan): custom WGSL matmul registered as a fusion op, fused attention kernel, conv rewrites, decoders on the host. Both match transcribe.cpp's text on the tested clips (CPU and GPU). On the dev machine (Ryzen, 20 threads, Radeon 880M) `voxtral-q4` takes about 6 s on 11 s of audio on CPU (C++: 5.2 s) and about 6 s on GPU (C++: 2.6 s); most other models run within 1.2-2x of C++ on GPU and at or near parity on CPU. Numbers vary with the machine; measure with `transcribe-bench`. A/B switches and internals: `CONTEXT-PARAFAMIGLIAS.md`.
