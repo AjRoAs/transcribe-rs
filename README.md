@@ -76,7 +76,49 @@ Measured on CPU against the `transformers` fp32 oracles (`scripts/verify/cmp.py`
 
 ## Performance
 
-CPU: `gemm` crate matmul, F16/Q4 host linears with Rayon and AVX2 / AVX-512 VNNI integer kernels, fused attention, decoders on the host. GPU (wgpu / Vulkan): custom WGSL matmul registered as a fusion op, fused attention kernel, conv rewrites, decoders on the host. Both match transcribe.cpp's text on the tested clips (CPU and GPU). On the dev machine (Ryzen, 20 threads, Radeon 880M) `voxtral-q4` takes about 6 s on 11 s of audio on CPU (C++: 5.2 s) and about 6 s on GPU (C++: 2.6 s); most other models run within 1.2-2x of C++ on GPU and at or near parity on CPU. Numbers vary with the machine; measure with `transcribe-bench`. A/B switches and internals: `CONTEXT-PARAFAMIGLIAS.md`.
+CPU: `gemm` crate matmul, F16/Q4 host linears with Rayon and AVX2 / AVX-512 VNNI integer kernels, fused attention, decoders on the host. GPU (wgpu / Vulkan): custom WGSL matmul (`gpu_mm.rs`, packed-F16 `FastLinear::DeviceF16` enabled by default; `TRANSCRIBE_GPU_F16=0` to disable), fused attention kernel, conv rewrites, decoders on the host. Both match transcribe.cpp's text on the tested clips. Numbers vary with the machine; measure with `transcribe-bench`. A/B switches and internals: `CONTEXT-PARAFAMIGLIAS.md`.
+
+### CPU benchmark (`jfk.wav`, 11.0 s, 20-thread Ryzen, `transcribe-bench --only cpu`)
+
+| Model | Arch | Size | Time | RTFx | tok/s | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| `moonshine-tiny-F16` | `moonshine` | 57 MB | 0.11 s | 100.0x | 213.2 | 235 MB |
+| `moonshine-streaming-tiny-F16` | `moonshine_streaming` | 86 MB | 0.11 s | 100.0x | 226.7 | 288 MB |
+| `whisper-tiny-F16` | `whisper` | 76 MB | 0.21 s | 52.6x | 123.7 | 302 MB |
+| `parakeet-tdt_ctc-110m-F16` | `parakeet` | 219 MB | 0.21 s | 52.6x | 153.3 | 700 MB |
+| `sava-F32` | `sava` | 98 MB | 0.24 s | 45.5x | — | 213 MB |
+| `medasr-F32` | `medasr` | 402 MB | 0.26 s | 41.7x | 112.4 | 850 MB |
+| `SenseVoiceSmall-F32` | `sensevoice` | 893 MB | 0.36 s | 30.3x | 81.9 | 1.9 GB |
+| `canary-180m-flash-F16` | `canary` | 364 MB | 0.47 s | 23.3x | 92.5 | 1.1 GB |
+| `gigaam-v4-e2e-rnnt-Q4_K_M` | `gigaam` | 137 MB | 0.51 s | 21.7x | 67.9 | 1.1 GB |
+| `granite-speech-5.0-470m-turboctc-F16` | `granite5_ctc` | 904 MB | 0.52 s | 21.3x | 42.5 | 2.8 GB |
+| `gigaam-F16` | `gigaam` | 457 MB | 0.53 s | 20.8x | 66.3 | 1.4 GB |
+| `cohere-transcribe-2.0-nano` (`Q4_K_M`) | `cohere_v2` | 320 MB | 0.56 s | 19.6x | 46.1 | 1.1 GB |
+| `cohere-transcribe-2.0-nano` (`BF16`) | `cohere_v2` | 899 MB | 0.62 s | 17.9x | 41.9 | 2.0 GB |
+| `wav2vec2-base-960h-F16` | `wav2vec2` | 180 MB | 0.64 s | 17.2x | 164.1 | 466 MB |
+| `TranscribePsy2-0.6B` (`F16`) | `parakeet` | 1.2 GB | 0.72 s | 15.4x | 52.8 | 3.7 GB |
+| `TranscribePsy2-0.6B` (`F32`) | `parakeet` | 2.4 GB | 0.73 s | 15.2x | 52.5 | 4.9 GB |
+| `TranscribePsy2-0.6B` (`Q4_K_M`) | `parakeet` | 463 MB | 0.74 s | 14.9x | 51.5 | 3.1 GB |
+| `cohere-transcribe-2.0` (`Q4_K_M`) | `cohere_v2` | 1.3 GB | 1.27 s | 8.7x | 20.5 | 4.6 GB |
+| `cohere-transcribe-2.0` (`BF16`) | `cohere_v2` | 4.1 GB | 1.63 s | 6.8x | 16.0 | 8.1 GB |
+| `funasr-nano-BF16` | `funasr_nano` | 1.6 GB | 1.76 s | 6.2x | 16.7 | 4.1 GB |
+| `Qwen3-ASR-0.6B-F16` | `qwen3_asr` | 1.5 GB | 1.94 s | 5.7x | 15.0 | 3.5 GB |
+| `wav2vec2-large-960h-lv60-self-F16` | `wav2vec2` | 602 MB | 2.27 s | 4.9x | 46.3 | 1.4 GB |
+| `odesa-1-mini` (`Q8_0`) | `qwen3_asr` | 2.1 GB | 4.18 s | 2.6x | 6.2 | 6.8 GB |
+| `odesa-1-mini` (`F16`) | `qwen3_asr` | 3.9 GB | 4.25 s | 2.6x | 6.1 | 8.3 GB |
+| `musci-asr-1.7b` (`F16`) | `qwen3_asr` | 3.9 GB | 4.40 s | 2.5x | 6.6 | 8.1 GB |
+| `odesa-1-mini` (`Q5_K_M`) | `qwen3_asr` | 1.4 GB | 4.41 s | 2.5x | 5.9 | 6.2 GB |
+| `voxtral-q4` | `voxtral` | 2.8 GB | 6.44 s | 1.7x | 6.6 | 8.0 GB |
+
+Non-ASR (`transcribe <subcmd> --cpu`, wall time including model load on `jfk.wav`):
+
+| Model | Task | Size | Wall | RTFx | Peak RSS |
+|---|---|---:|---:|---:|---:|
+| `silero-vad-v6.2-F32` | `vad` | 1.2 MB | 0.03 s | 410x | 58 MB |
+| `smart-turn-v3.2-F16` | `turn` | 16.7 MB | 0.10 s | 108x | 129 MB |
+| `lang-id-voxlingua107-ecapa-Q8_0` | `langid` | 25.5 MB | 0.24 s | 45.6x | 240 MB |
+| `sortformer-q8_0` | `diarize` | 133 MB | 0.67 s | 16.5x | 638 MB |
+| `sortformer-f16` | `diarize` | 226 MB | 1.10 s | 10.0x | 732 MB |
 
 ## Streaming and interim results
 
