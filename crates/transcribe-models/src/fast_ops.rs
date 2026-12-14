@@ -459,43 +459,93 @@ pub(crate) fn attention_heads<B: Backend>(q: Tensor<B, 3>, k: Tensor<B, 3>, v: T
 }
 
 fn attention_host(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, d: usize, n_heads: usize, scale: f32) -> Vec<f32> {
+    attention_host_masked(q, k, v, tq, tk, d, n_heads, scale, None)
+}
+
+/// Causal sliding-window mask in absolute positions: query `q0 + i` sees key
+/// `k0 + j` iff `0 <= (q0 + i) - (k0 + j) < window`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CausalWindow {
+    pub q0: usize,
+    pub k0: usize,
+    pub window: usize,
+}
+
+impl CausalWindow {
+    /// Visible key indices `lo..hi` of query row `i` (empty when none).
+    fn range(&self, i: usize, tk: usize) -> (usize, usize) {
+        let a = self.q0 + i + 1; // keys at absolute < a
+        let hi = a.saturating_sub(self.k0).min(tk);
+        let lo = a.saturating_sub(self.window).saturating_sub(self.k0).min(hi);
+        (lo, hi)
+    }
+}
+
+/// [`attention_host`] with an optional [`CausalWindow`]: each tile of queries
+/// only multiplies the keys its rows can see (a causal encoder does about
+/// half the work), rows outside their own range get zero probability.
+#[allow(clippy::too_many_arguments)]
+fn attention_host_masked(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    tq: usize,
+    tk: usize,
+    d: usize,
+    n_heads: usize,
+    scale: f32,
+    mask: Option<CausalWindow>,
+) -> Vec<f32> {
     /// Queries per task: scores and probabilities of a tile fit in L2.
     const TILE: usize = 32;
     let hd = d / n_heads;
     let tiles = tq.div_ceil(TILE);
     let mut out = vec![0.0f32; tq * d];
     let optr = OutPtr(out.as_mut_ptr());
+    let range = |i: usize| mask.map_or((0, tk), |m| m.range(i, tk));
     (0..n_heads * tiles).into_par_iter().for_each_init(
         || (vec![0.0f32; TILE * tk], vec![0.0f32; TILE * tk]),
         |(scores, probs), task| {
             let (h, r0) = (task / tiles, (task % tiles) * TILE);
             let rows = TILE.min(tq - r0);
+            // Keys any row of the tile sees (both ends grow with the row).
+            let (klo, khi) = (range(r0).0, range(r0 + rows - 1).1);
+            let span = khi.saturating_sub(klo);
+            if span == 0 {
+                return; // no visible keys: the rows stay zero
+            }
             // SAFETY: the operands are `[T, d]` slices; head `h` of row `r`
             // starts at `r * d + h * hd`, which the strides below describe.
             unsafe {
                 gemm::gemm(
-                    rows, tk, hd,
-                    scores.as_mut_ptr(), 1, tk as isize, false,
+                    rows, span, hd,
+                    scores.as_mut_ptr(), 1, span as isize, false,
                     q.as_ptr().add(r0 * d + h * hd), 1, d as isize,
-                    k.as_ptr().add(h * hd), d as isize, 1,
+                    k.as_ptr().add(klo * d + h * hd), d as isize, 1,
                     0.0f32, scale,
                     false, false, false,
                     gemm::Parallelism::None,
                 );
             }
-            for (s, p) in scores[..rows * tk].chunks(tk).zip(probs.chunks_mut(tk)) {
-                let max = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let inv = 1.0 / exp_shifted(p, s, max);
-                p.iter_mut().for_each(|x| *x *= inv);
+            for (i, (s, p)) in scores[..rows * span].chunks(span).zip(probs.chunks_mut(span)).enumerate() {
+                let (lo, hi) = range(r0 + i);
+                let (lo, hi) = (lo.max(klo) - klo, hi.max(klo) - klo);
+                p[..lo].fill(0.0);
+                p[hi..].fill(0.0);
+                if lo < hi {
+                    let max = s[lo..hi].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let inv = 1.0 / exp_shifted(&mut p[lo..hi], &s[lo..hi], max);
+                    p[lo..hi].iter_mut().for_each(|x| *x *= inv);
+                }
             }
             // SAFETY: as above; this task alone writes rows `r0..r0 + rows`
             // of head `h` in `out`.
             unsafe {
                 gemm::gemm(
-                    rows, hd, tk,
+                    rows, hd, span,
                     optr.get().add(r0 * d + h * hd), 1, d as isize, false,
-                    probs.as_ptr(), 1, tk as isize,
-                    v.as_ptr().add(h * hd), 1, d as isize,
+                    probs.as_ptr(), 1, span as isize,
+                    v.as_ptr().add(klo * d + h * hd), 1, d as isize,
                     0.0f32, 1.0f32,
                     false, false, false,
                     gemm::Parallelism::None,
@@ -504,6 +554,28 @@ fn attention_host(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, d: usiz
         },
     );
     out
+}
+
+/// Causal sliding-window attention on the host for `[heads, T, head_dim]`
+/// operands (no GQA); `None` off the CPU backend (callers keep their tensor
+/// path there).
+pub(crate) fn attention_causal_heads_host<B: Backend>(
+    q: Tensor<B, 3>,
+    k: Tensor<B, 3>,
+    v: Tensor<B, 3>,
+    scale: f32,
+    mask: CausalWindow,
+) -> Option<Tensor<B, 2>> {
+    if !is_cpu_backend::<B>() {
+        return None;
+    }
+    let [h, tq, hd] = q.dims();
+    let [_, tk, _] = k.dims();
+    let device = q.device();
+    let flat = |t: Tensor<B, 3>| crate::host_vec(&crate::contiguous(t.swap_dims(0, 1)));
+    let (qs, ks, vs) = (flat(q), flat(k), flat(v));
+    let out = attention_host_masked(&qs, &ks, &vs, tq, tk, h * hd, h, scale, Some(mask));
+    Some(Tensor::from_data(TensorData::new(out, [tq, h * hd]), &device))
 }
 
 /// `a.mm(b)`: [`matmul`] as a method, so model code keeps its chaining style.
@@ -716,6 +788,34 @@ fn conv2d_core(
 mod tests {
     use super::*;
     use transcribe_core::backend::Cpu;
+
+    /// Masked host attention against a direct softmax over each row's
+    /// visible keys (empty rows give zeros).
+    #[test]
+    fn causal_window_attention_matches_reference() {
+        let (n_heads, hd) = (3usize, 8usize);
+        let d = n_heads * hd;
+        for &(tq, tk, q0, k0, window) in &[(70usize, 70usize, 0usize, 0usize, usize::MAX), (70, 70, 0, 0, 20), (33, 90, 57, 0, 40), (40, 50, 100, 80, 25), (5, 12, 3, 0, 4)] {
+            let (q, k, v) = (rnd(tq * d, 1), rnd(tk * d, 2), rnd(tk * d, 3));
+            let mask = CausalWindow { q0, k0, window };
+            let got = attention_host_masked(&q, &k, &v, tq, tk, d, n_heads, 0.3, Some(mask));
+            for i in 0..tq {
+                let (lo, hi) = mask.range(i, tk);
+                for h in 0..n_heads {
+                    let s: Vec<f64> = (lo..hi)
+                        .map(|j| (0..hd).map(|e| (q[i * d + h * hd + e] * k[j * d + h * hd + e]) as f64).sum::<f64>() * 0.3)
+                        .collect();
+                    let mx = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let z: f64 = s.iter().map(|x| (x - mx).exp()).sum();
+                    for e in 0..hd {
+                        let want: f64 = (lo..hi).map(|j| (s[j - lo] - mx).exp() / z * v[j * d + h * hd + e] as f64).sum();
+                        let g = got[i * d + h * hd + e] as f64;
+                        assert!((g - want).abs() < 1e-4, "tq={tq} q0={q0} w={window} row {i} head {h}: {g} vs {want}");
+                    }
+                }
+            }
+        }
+    }
 
     fn rnd(n: usize, seed: usize) -> Vec<f32> {
         (0..n)

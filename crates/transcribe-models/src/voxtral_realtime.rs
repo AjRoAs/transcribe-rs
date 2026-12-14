@@ -4,6 +4,7 @@
 //! Port of transcribe.cpp's `src/arch/voxtral_realtime/` (voxtral-mini-4b-realtime-2602).
 //! Implements both `Session` (offline) and `StreamSession` (incremental streaming).
 
+use crate::qwen3_asr::{argmax_f32, DecVariant, KvCache, Qwen3DecConfig, Qwen3Decoder};
 use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::Mm;
 use std::time::Instant;
@@ -12,7 +13,7 @@ use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Int, Tensor, TensorData};
+use burn::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
@@ -20,6 +21,10 @@ use transcribe_core::session::{
 };
 use transcribe_core::tokenizer::Tokenizer;
 
+/// Speculative drafts per decoder pass by default (transcribe.cpp's family
+/// default) and the cap (`--spec-drafts`).
+const DEFAULT_SPEC_DRAFTS: usize = 1;
+const MAX_SPEC_DRAFTS: usize = 8;
 const K_OFFLINE_NUM_DELAY_TOKENS: usize = 30;
 const K_N_LEFT_PAD_TOKENS: usize = 32;
 const K_OFFLINE_RIGHT_BUFFER_TOKENS: usize = 10;
@@ -252,18 +257,10 @@ struct EncBlock<B: Backend> {
     ffn_down_b: Tensor<B, 1>,
 }
 
-struct DecBlock<B: Backend> {
-    norm_attn_w: Tensor<B, 1>,
-    norm_ffn_w: Tensor<B, 1>,
-    attn_q_w_t: FastLinear<B>,
-    attn_k_w_t: FastLinear<B>,
-    attn_v_w_t: FastLinear<B>,
-    attn_o_w_t: FastLinear<B>,
-    ffn_gate_w_t: FastLinear<B>,
-    ffn_up_w_t: FastLinear<B>,
-    ffn_down_w_t: FastLinear<B>,
-    ada_linear_1_w_t: FastLinear<B>,
-    ada_linear_2_w_t: FastLinear<B>,
+/// Per-layer time-conditioning MLP (`ada.linear_2(gelu(ada.linear_1(t)))`).
+struct AdaBlock<B: Backend> {
+    linear_1: FastLinear<B>,
+    linear_2: FastLinear<B>,
 }
 
 struct Weights<B: Backend> {
@@ -277,13 +274,10 @@ struct Weights<B: Backend> {
     proj_linear_1_w_t: FastLinear<B>,
     proj_linear_2_w_t: FastLinear<B>,
 
-    /// Tied `dec.token_embd.weight` `[vocab, dec_hidden]` as the LM head; on
-    /// the host the embedding lookup reads its rows (no second table).
-    lm_head: FastLinear<B>,
-    /// Embedding table for device-resident heads only.
-    token_embd: Option<Tensor<B, 2>>,
-    dec_blocks: Vec<DecBlock<B>>,
-    dec_norm_w: Tensor<B, 1>,
+    /// Mistral LM on the shared decoder (host KV cache, integer kernels,
+    /// sliding window), tied embedding/head.
+    decoder: Qwen3Decoder<B>,
+    ada: Vec<AdaBlock<B>>,
     time_inv_freq: Vec<f32>,
 }
 
@@ -311,24 +305,6 @@ fn load_linear_t<B: Backend>(
     device: &B::Device,
 ) -> Result<FastLinear<B>, SessionError> {
     FastLinear::load(gguf, name, None, expected_in, expected_out, device)
-}
-
-fn load_2d<B: Backend>(
-    gguf: &GgufFile,
-    name: &str,
-    expected_rows: usize,
-    expected_cols: usize,
-    device: &B::Device,
-) -> Result<Tensor<B, 2>, SessionError> {
-    // GGUF stores dims in ggml order [ne0, ne1] = [cols, rows], with row-major
-    // layout [rows, cols] in memory.
-    let (data, ne0, ne1) = gguf.load_matrix(name)?;
-    if ne0 != expected_cols || ne1 != expected_rows {
-        return Err(SessionError::Other(format!(
-            "voxtral_realtime: tensor {name} ggml shape [{ne0}, {ne1}] != [{expected_cols}, {expected_rows}]"
-        )));
-    }
-    Ok(Tensor::from_data(TensorData::new(data, [expected_rows, expected_cols]), device))
 }
 
 fn load_conv1d<B: Backend>(
@@ -390,16 +366,6 @@ fn apply_rope_neox<B: Backend>(
     Tensor::cat(vec![r0, r1], 2)
 }
 
-fn repeat_kv<B: Backend>(x: Tensor<B, 3>, n_rep: usize) -> Tensor<B, 3> {
-    if n_rep == 1 {
-        return x;
-    }
-    let [n_kv, seq, hd] = x.dims();
-    x.reshape([n_kv, 1, seq, hd])
-        .repeat_dim(1, n_rep)
-        .reshape([n_kv * n_rep, seq, hd])
-}
-
 /// Causal + sliding-window mask for queries at `q_abs_start..q_abs_start+t_q`
 /// attending to keys at `k_abs_start..k_abs_start+t_kv`.
 fn sw_causal_mask<B: Backend>(
@@ -422,19 +388,6 @@ fn sw_causal_mask<B: Backend>(
         }
     }
     Tensor::from_data(TensorData::new(mask, [1, t_q, t_kv]), device)
-}
-
-fn argmax_1d<B: Backend>(logits: Tensor<B, 1>) -> i32 {
-    let data: Vec<f32> = logits.into_data().to_vec().unwrap();
-    let mut best_i = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &v) in data.iter().enumerate() {
-        if v > best_v {
-            best_v = v;
-            best_i = i;
-        }
-    }
-    best_i as i32
 }
 
 // ---------------------------------------------------------------------------
@@ -482,9 +435,9 @@ impl<B: Backend> KvLayer<B> {
 struct StreamState<B: Backend> {
     pcm: Vec<f32>,
     num_delay: usize,
-    ada_scales: Option<Vec<Tensor<B, 1>>>,
+    ada_scales: Option<Vec<Vec<f32>>>,
     enc_kv: Vec<KvLayer<B>>,
-    dec_kv: Vec<KvLayer<B>>,
+    dec_kv: KvCache<B>,
     n_mel_committed: usize,
     n_enc_committed: usize,
     /// Projected audio so far, `[n_audio_ready, dec_hidden]`.
@@ -504,7 +457,7 @@ impl<B: Backend> StreamState<B> {
             num_delay,
             ada_scales: None,
             enc_kv: (0..n_enc_layers).map(|_| KvLayer::new()).collect(),
-            dec_kv: (0..n_dec_layers).map(|_| KvLayer::new()).collect(),
+            dec_kv: KvCache::new(n_dec_layers),
             n_mel_committed: 0,
             n_enc_committed: 0,
             audio_embeds: None,
@@ -613,35 +566,31 @@ impl<B: Backend> VoxtralRealtime<B> {
         let dh = hp.dec_hidden;
         let proj_linear_1_w_t = load_linear_t(gguf, "proj.linear_1.weight", hp.proj_in, dh, device)?;
         let proj_linear_2_w_t = load_linear_t(gguf, "proj.linear_2.weight", dh, dh, device)?;
-        let lm_head = FastLinear::load(gguf, "dec.token_embd.weight", None, dh, hp.dec_vocab_size, device)?;
-        let token_embd = if lm_head.is_host() {
-            None
-        } else {
-            Some(load_2d(gguf, "dec.token_embd.weight", hp.dec_vocab_size, dh, device)?)
-        };
-
-        let q_out = hp.dec_n_heads * hp.dec_head_dim;
-        let kv_out = hp.dec_n_kv_heads * hp.dec_head_dim;
-        let im = hp.dec_intermediate;
-        let ada_h = hp.ada_hidden;
-
-        let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
-        for i in 0..hp.dec_n_layers {
-            dec_blocks.push(DecBlock {
-                norm_attn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_attn.weight"), dh, device)?,
-                norm_ffn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_ffn.weight"), dh, device)?,
-                attn_q_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.attn.q.weight"), dh, q_out, device)?,
-                attn_k_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.attn.k.weight"), dh, kv_out, device)?,
-                attn_v_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.attn.v.weight"), dh, kv_out, device)?,
-                attn_o_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.attn.o.weight"), q_out, dh, device)?,
-                ffn_gate_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.gate.weight"), dh, im, device)?,
-                ffn_up_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.up.weight"), dh, im, device)?,
-                ffn_down_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ffn.down.weight"), im, dh, device)?,
-                ada_linear_1_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ada.linear_1.weight"), dh, ada_h, device)?,
-                ada_linear_2_w_t: load_linear_t(gguf, &format!("dec.blocks.{i}.ada.linear_2.weight"), ada_h, dh, device)?,
-            });
-        }
-        let dec_norm_w = load_1d(gguf, "dec.output_norm.weight", dh, device)?;
+        let decoder = Qwen3Decoder::load(
+            gguf,
+            Qwen3DecConfig {
+                n_layers: hp.dec_n_layers,
+                hidden: dh,
+                intermediate: hp.dec_intermediate,
+                n_heads: hp.dec_n_heads,
+                n_kv_heads: hp.dec_n_kv_heads,
+                head_dim: hp.dec_head_dim,
+                vocab_size: hp.dec_vocab_size,
+                rms_norm_eps: hp.dec_rms_norm_eps,
+                rope_theta: hp.dec_rope_theta,
+                variant: DecVariant { qk_norm: false, sliding_window: Some(hp.dec_sliding_window), ..Default::default() },
+            },
+            "dec.blocks",
+            device,
+        )?;
+        let ada = (0..hp.dec_n_layers)
+            .map(|i| {
+                Ok(AdaBlock {
+                    linear_1: load_linear_t(gguf, &format!("dec.blocks.{i}.ada.linear_1.weight"), dh, hp.ada_hidden, device)?,
+                    linear_2: load_linear_t(gguf, &format!("dec.blocks.{i}.ada.linear_2.weight"), hp.ada_hidden, dh, device)?,
+                })
+            })
+            .collect::<Result<Vec<_>, SessionError>>()?;
         let time_inv_freq = gguf.load_f32("dec.time_embed.inv_freq")?;
         if time_inv_freq.len() != hp.time_embed_dim / 2 {
             return Err(SessionError::Other(format!(
@@ -666,10 +615,8 @@ impl<B: Backend> VoxtralRealtime<B> {
                 enc_blocks,
                 proj_linear_1_w_t,
                 proj_linear_2_w_t,
-                lm_head,
-                token_embd,
-                dec_blocks,
-                dec_norm_w,
+                decoder,
+                ada,
                 time_inv_freq,
             },
             device: device.clone(),
@@ -678,7 +625,7 @@ impl<B: Backend> VoxtralRealtime<B> {
     }
 
     /// Precompute per-layer adaptive-norm FFN scale: `s_l = 1 + linear2(gelu(linear1(t_cond)))`.
-    fn compute_ada_scales(&self, num_delay: usize) -> Vec<Tensor<B, 1>> {
+    fn compute_ada_scales(&self, num_delay: usize) -> Vec<Vec<f32>> {
         let half = self.w.time_inv_freq.len();
         let mut t_cond = vec![0.0f32; half * 2];
         for i in 0..half {
@@ -689,12 +636,11 @@ impl<B: Backend> VoxtralRealtime<B> {
         let t_in: Tensor<B, 2> =
             Tensor::from_data(TensorData::new(t_cond, [1, self.hp.dec_hidden]), &self.device);
         self.w
-            .dec_blocks
+            .ada
             .iter()
             .map(|b| {
-                let h = gelu(t_in.clone().lin(&b.ada_linear_1_w_t));
-                let a = h.lin(&b.ada_linear_2_w_t).reshape([self.hp.dec_hidden]);
-                a + 1.0
+                let h = gelu(t_in.clone().lin(&b.linear_1));
+                crate::host_vec(&(h.lin(&b.linear_2) + 1.0))
             })
             .collect()
     }
@@ -750,15 +696,16 @@ impl<B: Backend> VoxtralRealtime<B> {
                 enc_kv[il].append_and_trim(k, v, self.hp.enc_sliding_window);
             let [_, t_kv, _] = k_all.dims();
 
-            let mask = sw_causal_mask(t, t_kv, pos_start, k_abs_start, self.hp.enc_sliding_window, &self.device);
-            let scores = q.mm_scaled(k_all.swap_dims(1, 2), scale) + mask;
-            let probs = softmax(scores, 2);
-            let o = probs
-                .mm(v_all)
-                .swap_dims(0, 1)
-                .reshape([t, q_dim])
-                .lin(&b.attn_out_w_t)
-                + b.attn_out_b.clone().reshape([1, d_model]);
+            let window = crate::fast_ops::CausalWindow { q0: pos_start, k0: k_abs_start, window: self.hp.enc_sliding_window };
+            let attn = match crate::fast_ops::attention_causal_heads_host(q.clone(), k_all.clone(), v_all.clone(), scale, window) {
+                Some(a) => a,
+                None => {
+                    let mask = sw_causal_mask(t, t_kv, pos_start, k_abs_start, self.hp.enc_sliding_window, &self.device);
+                    let probs = softmax(q.mm_scaled(k_all.swap_dims(1, 2), scale) + mask, 2);
+                    probs.mm(v_all).swap_dims(0, 1).reshape([t, q_dim])
+                }
+            };
+            let o = attn.lin(&b.attn_out_w_t) + b.attn_out_b.clone().reshape([1, d_model]);
             x = x + o;
 
             let y = rms_norm_2d(x.clone(), &b.norm_ffn_w, self.hp.enc_rms_norm_eps);
@@ -776,86 +723,87 @@ impl<B: Backend> VoxtralRealtime<B> {
         p.lin(&self.w.proj_linear_2_w_t)
     }
 
-    fn embed_tokens(&self, ids: &[i32]) -> Tensor<B, 2> {
-        let idx: Tensor<B, 1, Int> = Tensor::from_data(
-            TensorData::new(ids.iter().map(|&v| v as i64).collect::<Vec<_>>(), [ids.len()]),
-            &self.device,
-        );
-        match &self.w.token_embd {
-            Some(t) => t.clone().select(0, idx),
-            None => {
-                let dh = self.hp.dec_hidden;
-                let mut rows = Vec::with_capacity(ids.len() * dh);
-                for &id in ids {
-                    let r = (id.max(0) as usize).min(self.hp.dec_vocab_size - 1);
-                    self.w.lm_head.host_row(r, &mut rows);
-                }
-                Tensor::from_data(TensorData::new(rows, [ids.len(), dh]), &self.device)
+    /// Greedy decode with 1-gram-lookup speculation (transcribe.cpp's): each
+    /// pass feeds the last token plus `k` drafts copied from what followed its
+    /// previous occurrence (else `[STREAMING_PAD]`, the dominant token), and
+    /// commits the longest prefix the model agrees with plus its own next
+    /// token. The output is the plain greedy one; a pass costs about one step
+    /// (decode streams every weight per pass), and most of a stream is pads.
+    #[allow(clippy::too_many_arguments)]
+    fn speculative_steps(
+        &self,
+        audio_embeds: &Tensor<B, 2>,
+        prompt_ids: &[i32],
+        ada_scales: &[Vec<f32>],
+        dec_kv: &mut KvCache<B>,
+        k: usize,
+        max_steps: usize,
+        generated: &mut Vec<i32>,
+    ) -> Result<(), SessionError> {
+        let (dh, vocab, eos) = (self.hp.dec_hidden, self.hp.dec_vocab_size, self.tok.eos_id);
+        let [n_audio, _] = audio_embeds.dims();
+        // Draft columns past the clip read zero audio; they are never committed.
+        let audio = Tensor::cat(vec![audio_embeds.clone(), Tensor::zeros([k, dh], &self.device)], 0);
+        let mut all_ids: Vec<i32> = prompt_ids.to_vec();
+        all_ids.extend(generated.last());
+        let mut last_pos: std::collections::HashMap<i32, usize> = prompt_ids.iter().enumerate().map(|(p, &t)| (t, p)).collect();
+        let mut cur_pos = prompt_ids.len();
+        let mut next_tok = *all_ids.last().unwrap_or(&eos);
+        let (mut passes, mut accepted, t0) = (0usize, 0usize, std::time::Instant::now());
+        while next_tok != eos && cur_pos < n_audio && generated.len() < max_steps {
+            passes += 1;
+            let origin = last_pos.get(&next_tok).copied();
+            let draft: Vec<i32> = (0..k)
+                .map(|j| origin.and_then(|o| all_ids.get(o + 1 + j).copied()).unwrap_or(self.hp.streaming_pad_token_id))
+                .collect();
+            let mut ids = vec![next_tok];
+            ids.extend(&draft);
+            let x = self.embed_tokens(&ids) + audio.clone().slice([cur_pos..cur_pos + k + 1, 0..dh]);
+            let logits = self.w.decoder.forward_all_logits_scaled(x, cur_pos, dec_kv, &self.device, Some(ada_scales))?;
+            let predicted: Vec<i32> = logits.chunks_exact(vocab).map(argmax_f32).collect();
+            let mut n_accept = 0;
+            while n_accept < k && predicted[n_accept] == draft[n_accept] && cur_pos + 2 + n_accept <= n_audio {
+                n_accept += 1;
             }
+            accepted += n_accept;
+            let before = all_ids.len();
+            let mut hit_eos = false;
+            for (i, &tok) in predicted[..=n_accept].iter().enumerate() {
+                let pos = cur_pos + 1 + i;
+                if pos > n_audio || generated.len() >= max_steps {
+                    break;
+                }
+                if tok == eos {
+                    hit_eos = true;
+                    break;
+                }
+                all_ids.push(tok);
+                generated.push(tok);
+                last_pos.insert(tok, pos);
+            }
+            last_pos.insert(next_tok, cur_pos);
+            if hit_eos || all_ids.len() == before {
+                break;
+            }
+            cur_pos = all_ids.len() - 1;
+            next_tok = all_ids[cur_pos];
+            // Keys past the committed prefix belong to rejected drafts.
+            dec_kv.truncate(cur_pos);
         }
+        if std::env::var_os("TRANSCRIBE_TIMINGS").is_some() {
+            let dt = t0.elapsed().as_secs_f64();
+            eprintln!("voxtral_realtime spec k={k}: {passes} passes, {accepted} drafts accepted, {:.1} ms/pass", dt * 1e3 / passes.max(1) as f64);
+        }
+        Ok(())
     }
 
-    fn decode_forward(
-        &self,
-        mut x: Tensor<B, 2>,
-        pos_start: usize,
-        ada_scales: &[Tensor<B, 1>],
-        dec_kv: &mut [KvLayer<B>],
-    ) -> Tensor<B, 1> {
-        let [t, _] = x.dims();
-        let n_heads = self.hp.dec_n_heads;
-        let n_kv = self.hp.dec_n_kv_heads;
-        let hd = self.hp.dec_head_dim;
-        let n_rep = n_heads / n_kv;
-        let scale = 1.0 / (hd as f32).sqrt();
+    fn embed_tokens(&self, ids: &[i32]) -> Tensor<B, 2> {
+        self.w.decoder.embed_ids(ids, &self.device)
+    }
 
-        for (il, b) in self.w.dec_blocks.iter().enumerate() {
-            let y = rms_norm_2d(x.clone(), &b.norm_attn_w, self.hp.dec_rms_norm_eps);
-            let q = y.clone().lin(&b.attn_q_w_t).reshape([t, n_heads, hd]);
-            let k = y.clone().lin(&b.attn_k_w_t).reshape([t, n_kv, hd]);
-            let v = y.lin(&b.attn_v_w_t).reshape([t, n_kv, hd]);
-
-            let q = apply_rope_neox(q, pos_start, self.hp.dec_rope_theta, &self.device)
-                .swap_dims(0, 1);
-            let k = apply_rope_neox(k, pos_start, self.hp.dec_rope_theta, &self.device)
-                .swap_dims(0, 1);
-            let v = v.swap_dims(0, 1);
-
-            let (k_all, v_all, k_abs_start) =
-                dec_kv[il].append_and_trim(k, v, self.hp.dec_sliding_window);
-            let [_, t_kv, _] = k_all.dims();
-
-            let k_rep = repeat_kv(k_all, n_rep);
-            let v_rep = repeat_kv(v_all, n_rep);
-
-            let mut scores = q.mm_scaled(k_rep.swap_dims(1, 2), scale);
-            if t > 1 || (pos_start + t > k_abs_start + self.hp.dec_sliding_window) {
-                scores = scores
-                    + sw_causal_mask(t, t_kv, pos_start, k_abs_start, self.hp.dec_sliding_window, &self.device);
-            }
-            let probs = softmax(scores, 2);
-            let o = probs
-                .mm(v_rep)
-                .swap_dims(0, 1)
-                .reshape([t, n_heads * hd])
-                .lin(&b.attn_o_w_t);
-            x = x + o;
-
-            let y = rms_norm_2d(x.clone(), &b.norm_ffn_w, self.hp.dec_rms_norm_eps)
-                * ada_scales[il].clone().reshape([1, self.hp.dec_hidden]);
-            let gate = silu(y.clone().lin(&b.ffn_gate_w_t));
-            let up = y.lin(&b.ffn_up_w_t);
-            let ffn = (gate * up).lin(&b.ffn_down_w_t);
-            x = x + ffn;
-        }
-
-        let last = if t > 1 {
-            x.slice([t - 1..t, 0..self.hp.dec_hidden])
-        } else {
-            x
-        };
-        let normed = rms_norm_2d(last, &self.w.dec_norm_w, self.hp.dec_rms_norm_eps);
-        self.w.lm_head.forward(normed).reshape([self.hp.dec_vocab_size])
+    /// Feed `x: [T, dec_hidden]` at `pos_start`; greedy next token.
+    fn decode_forward(&self, x: Tensor<B, 2>, pos_start: usize, ada_scales: &[Vec<f32>], dec_kv: &mut KvCache<B>) -> Result<i32, SessionError> {
+        Ok(argmax_f32(&self.w.decoder.forward_last_logits_scaled(x, pos_start, dec_kv, &self.device, Some(ada_scales))?))
     }
 
     fn get_stream_audio_slice(&self, start: usize, len: usize) -> Tensor<B, 2> {
@@ -935,10 +883,10 @@ impl<B: Backend> VoxtralRealtime<B> {
             prompt_ids.extend(std::iter::repeat_n(self.hp.streaming_pad_token_id, t_prompt - 1));
             let audio_slice = self.get_stream_audio_slice(0, t_prompt);
             let prefill_x = self.embed_tokens(&prompt_ids) + audio_slice;
-            let mut dec_kv = std::mem::take(&mut self.stream.dec_kv);
-            let logits = self.decode_forward(prefill_x, 0, &ada_scales, &mut dec_kv);
+            let mut dec_kv = std::mem::replace(&mut self.stream.dec_kv, KvCache::new(0));
+            let tok_id = self.decode_forward(prefill_x, 0, &ada_scales, &mut dec_kv);
             self.stream.dec_kv = dec_kv;
-            let tok_id = argmax_1d(logits);
+            let tok_id = tok_id?;
             self.stream.prompt_done = true;
             self.stream.dec_pos = t_prompt;
             self.stream.next_tok = tok_id;
@@ -957,10 +905,10 @@ impl<B: Backend> VoxtralRealtime<B> {
             let pos = self.stream.dec_pos;
             let audio_pos = self.get_stream_audio_slice(pos, 1);
             let step_x = self.embed_tokens(&[self.stream.next_tok]) + audio_pos;
-            let mut dec_kv = std::mem::take(&mut self.stream.dec_kv);
-            let logits = self.decode_forward(step_x, pos, &ada_scales, &mut dec_kv);
+            let mut dec_kv = std::mem::replace(&mut self.stream.dec_kv, KvCache::new(0));
+            let tok_id = self.decode_forward(step_x, pos, &ada_scales, &mut dec_kv);
             self.stream.dec_kv = dec_kv;
-            let tok_id = argmax_1d(logits);
+            let tok_id = tok_id?;
             self.stream.dec_pos += 1;
             self.stream.next_tok = tok_id;
             if tok_id == self.tok.eos_id {
@@ -1016,6 +964,7 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
         let mel_t: Tensor<B, 3> =
             Tensor::from_data(TensorData::new(mel_slice, [1, n_mels, usable_frames]), &self.device);
 
+        let t_enc = Instant::now();
         let emb = self.run_conv_stem(mel_t);
         let mut enc_kv: Vec<KvLayer<B>> = (0..self.hp.enc_n_layers).map(|_| KvLayer::new()).collect();
         let audio_embeds = self.encode_blocks_and_project(emb, 0, &mut enc_kv);
@@ -1040,11 +989,12 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
         let t0 = Instant::now();
         let prefill_x =
             self.embed_tokens(&prompt_ids) + audio_embeds.clone().slice([0..t_prompt, 0..self.hp.dec_hidden]);
-        let mut dec_kv: Vec<KvLayer<B>> =
-            (0..self.hp.dec_n_layers).map(|_| KvLayer::new()).collect();
+        let mut dec_kv = KvCache::new(self.hp.dec_n_layers);
 
-        let logits = self.decode_forward(prefill_x, 0, &ada_scales, &mut dec_kv);
-        let mut next_tok = argmax_1d(logits);
+        let mut next_tok = self.decode_forward(prefill_x, 0, &ada_scales, &mut dec_kv)?;
+        if std::env::var_os("TRANSCRIBE_TIMINGS").is_some() {
+            eprintln!("voxtral_realtime: encode {:.0} ms, prefill {t_prompt} rows {:.0} ms", (t0 - t_enc).as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3);
+        }
         let mut generated = Vec::new();
         let eos_id = self.tok.eos_id;
         if next_tok != eos_id {
@@ -1052,15 +1002,19 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
         }
 
         let mut cur_pos = t_prompt;
-        while next_tok != eos_id && generated.len() < max_steps && cur_pos < n_audio {
-            let step_x = self.embed_tokens(&[next_tok])
-                + audio_embeds.clone().slice([cur_pos..cur_pos + 1, 0..self.hp.dec_hidden]);
-            let logits = self.decode_forward(step_x, cur_pos, &ada_scales, &mut dec_kv);
-            next_tok = argmax_1d(logits);
-            if next_tok != eos_id {
-                generated.push(next_tok);
+        let k_drafts = params.spec_drafts.unwrap_or(DEFAULT_SPEC_DRAFTS).min(MAX_SPEC_DRAFTS);
+        if k_drafts == 0 {
+            while next_tok != eos_id && generated.len() < max_steps && cur_pos < n_audio {
+                let step_x = self.embed_tokens(&[next_tok])
+                    + audio_embeds.clone().slice([cur_pos..cur_pos + 1, 0..self.hp.dec_hidden]);
+                next_tok = self.decode_forward(step_x, cur_pos, &ada_scales, &mut dec_kv)?;
+                if next_tok != eos_id {
+                    generated.push(next_tok);
+                }
+                cur_pos += 1;
             }
-            cur_pos += 1;
+        } else if next_tok != eos_id {
+            self.speculative_steps(&audio_embeds, &prompt_ids, &ada_scales, &mut dec_kv, k_drafts, max_steps, &mut generated)?;
         }
         let n_generated = generated.len();
         let decode_secs = t0.elapsed().as_secs_f64();

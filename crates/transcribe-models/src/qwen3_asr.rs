@@ -70,11 +70,13 @@ pub(crate) struct DecVariant {
     pub logits_div: f32,
     /// Untied output head tensor; `None` = tied to `dec.token_embd.weight`.
     pub head: Option<&'static str>,
+    /// Sliding attention window (Mistral): a query at `p` sees keys `p-W+1..=p`.
+    pub sliding_window: Option<usize>,
 }
 
 impl Default for DecVariant {
     fn default() -> Self {
-        Self { qk_norm: true, attn_scale: None, residual_mult: 1.0, logits_div: 1.0, head: None }
+        Self { qk_norm: true, attn_scale: None, residual_mult: 1.0, logits_div: 1.0, head: None, sliding_window: None }
     }
 }
 
@@ -117,11 +119,16 @@ struct HostNorms {
 pub(crate) struct HostKvLayer {
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
+    /// Absolute position of the first stored key (> 0 once a sliding window trimmed it).
+    start: usize,
+    hd: usize,
 }
 
 pub(crate) struct KvCache<B: Backend> {
     /// Per-layer `(K, V)` with shape `[n_kv_heads, seq_len, head_dim]` (device path).
     pub layers: Vec<Option<(Tensor<B, 3>, Tensor<B, 3>)>>,
+    /// Absolute position of the first key in each device-path layer.
+    starts: Vec<usize>,
     /// CPU path: caches grown in place; re-concatenating tensors every token and repeating
     /// them per query head cost more than the weight products on a long prompt.
     host: Vec<HostKvLayer>,
@@ -131,10 +138,33 @@ impl<B: Backend> KvCache<B> {
     pub fn new(n_layers: usize) -> Self {
         KvCache {
             layers: vec![None; n_layers],
+            starts: vec![0; n_layers],
             host: Vec::new(),
         }
     }
+
+    /// Drop every key/value at absolute position `>= len` (rejected
+    /// speculative drafts).
+    pub fn truncate(&mut self, len: usize) {
+        for l in &mut self.host {
+            let keep = len.saturating_sub(l.start) * l.hd;
+            for (k, v) in l.k.iter_mut().zip(&mut l.v) {
+                k.truncate(keep);
+                v.truncate(keep);
+            }
+        }
+        for (layer, &start) in self.layers.iter_mut().zip(&self.starts) {
+            if let Some((k, v)) = layer.take() {
+                let [h, t, d] = k.dims();
+                let keep = len.saturating_sub(start).min(t);
+                *layer = (keep > 0).then(|| (k.slice([0..h, 0..keep, 0..d]), v.slice([0..h, 0..keep, 0..d])));
+            }
+        }
+    }
 }
+
+/// Query rows up to which the host decoder attends row by row instead of by GEMM.
+const SMALL_T: usize = 16;
 
 pub(crate) fn rms_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B, 2> {
     let ms = x.clone().powf_scalar(2.0).mean_dim(1);
@@ -200,14 +230,19 @@ fn repeat_kv<B: Backend>(x: Tensor<B, 3>, n_rep: usize) -> Tensor<B, 3> {
         .reshape([n_kv * n_rep, t, hd])
 }
 
-fn causal_mask<B: Backend>(t: usize, device: &B::Device) -> Tensor<B, 3> {
-    let mut m = vec![0.0f32; t * t];
-    for i in 0..t {
-        for j in (i + 1)..t {
-            m[i * t + j] = -1e9;
+/// Causal (+ sliding window) mask for queries at `q0..q0+t_q` over keys at `k0..k0+t_kv`.
+fn causal_mask<B: Backend>(t_q: usize, t_kv: usize, q0: usize, k0: usize, window: usize, device: &B::Device) -> Tensor<B, 3> {
+    let mut m = vec![0.0f32; t_q * t_kv];
+    for i in 0..t_q {
+        let aq = q0 + i;
+        for j in 0..t_kv {
+            let ak = k0 + j;
+            if ak > aq || aq - ak >= window {
+                m[i * t_kv + j] = -1e9;
+            }
         }
     }
-    Tensor::from_data(TensorData::new(m, [1, t, t]), device)
+    Tensor::from_data(TensorData::new(m, [1, t_q, t_kv]), device)
 }
 
 impl<B: Backend> Qwen3Decoder<B> {
@@ -274,7 +309,7 @@ impl<B: Backend> Qwen3Decoder<B> {
     }
 
     /// CPU forward over host slices (see [`HostKvLayer`]); same maths as the tensor path.
-    fn forward_host_logits(&self, host: &HostNorms, x: &[f32], pos_start: usize, kv: &mut KvCache<B>) -> Vec<f32> {
+    fn forward_host_logits(&self, host: &HostNorms, x: &[f32], pos_start: usize, kv: &mut KvCache<B>, ffn_scale: Option<&[Vec<f32>]>, all_rows: bool) -> Vec<f32> {
         use crate::voxtral::{rms_norm_rows, softmax_row};
         use rayon::prelude::*;
         let (dh, n_heads, n_kv, hd) = (self.cfg.hidden, self.cfg.n_heads, self.cfg.n_kv_heads, self.cfg.head_dim);
@@ -283,10 +318,11 @@ impl<B: Backend> Qwen3Decoder<B> {
         let scale = self.cfg.variant.attn_scale.unwrap_or(1.0 / (hd as f32).sqrt());
         let res = self.cfg.variant.residual_mult;
         let eps = self.cfg.rms_norm_eps;
+        let window = self.cfg.variant.sliding_window.unwrap_or(usize::MAX);
         let seq = pos_start + t;
         if kv.host.is_empty() {
             kv.host = (0..self.cfg.n_layers)
-                .map(|_| HostKvLayer { k: vec![Vec::new(); n_kv], v: vec![Vec::new(); n_kv] })
+                .map(|_| HostKvLayer { k: vec![Vec::new(); n_kv], v: vec![Vec::new(); n_kv], start: 0, hd })
                 .collect();
         }
         let half = hd / 2;
@@ -335,14 +371,29 @@ impl<B: Backend> Qwen3Decoder<B> {
                 }
             }
 
+            // Stored keys cover absolute positions `base..seq`.
+            let base = cache.start;
+            let n = seq - base;
             let mut attn = vec![0.0f32; t * n_heads * hd];
-            if t == 1 {
-                let mut scratch = vec![0.0f32; 2 * n_rep * seq];
-                for g in 0..n_kv {
-                    let span = g * n_rep * hd..(g + 1) * n_rep * hd;
-                    crate::fast_ops::attend_shared_kv(
-                        &q[span.clone()], &cache.k[g], &cache.v[g], hd, scale, &mut scratch, &mut attn[span],
-                    );
+            if t <= SMALL_T {
+                // Decode steps and speculative verification: per query row, each
+                // KV group's visible keys against its n_rep heads (no GEMM forks).
+                let mut scratch = vec![0.0f32; 2 * n_rep * n];
+                for p in 0..t {
+                    let a = pos_start + p + 1; // keys at absolute < a are causal
+                    let (lo, hi) = (a.saturating_sub(window).max(base) - base, a - base);
+                    for g in 0..n_kv {
+                        let span = (p * n_heads + g * n_rep) * hd..(p * n_heads + (g + 1) * n_rep) * hd;
+                        crate::fast_ops::attend_shared_kv(
+                            &q[span.clone()],
+                            &cache.k[g][lo * hd..hi * hd],
+                            &cache.v[g][lo * hd..hi * hd],
+                            hd,
+                            scale,
+                            &mut scratch,
+                            &mut attn[span],
+                        );
+                    }
                 }
             } else {
                 let heads: Vec<Vec<f32>> = (0..n_heads)
@@ -354,22 +405,24 @@ impl<B: Backend> Qwen3Decoder<B> {
                             let o = (p * n_heads + h) * hd;
                             qh.extend_from_slice(&q[o..o + hd]);
                         }
-                        let mut scores = crate::fast_linear::matmul_f32_f32_cpu(&qh, t, hd, kg, seq, None);
-                        for (p, row) in scores.chunks_exact_mut(seq).enumerate() {
-                            let visible = pos_start + p + 1;
-                            for sc in &mut row[..visible] {
+                        let mut scores = crate::fast_linear::matmul_f32_f32_cpu(&qh, t, hd, kg, n, None);
+                        for (p, row) in scores.chunks_exact_mut(n).enumerate() {
+                            let a = pos_start + p + 1; // keys at absolute < a are causal
+                            let (lo, hi) = (a.saturating_sub(window).max(base) - base, a - base);
+                            for sc in &mut row[lo..hi] {
                                 *sc *= scale;
                             }
-                            softmax_row(&mut row[..visible]);
-                            row[visible..].fill(0.0);
+                            softmax_row(&mut row[lo..hi]);
+                            row[..lo].fill(0.0);
+                            row[hi..].fill(0.0);
                         }
-                        let mut vt = vec![0.0f32; hd * seq];
+                        let mut vt = vec![0.0f32; hd * n];
                         for (j, vr) in vg.chunks_exact(hd).enumerate() {
                             for (d, &vv) in vr.iter().enumerate() {
-                                vt[d * seq + j] = vv;
+                                vt[d * n + j] = vv;
                             }
                         }
-                        crate::fast_linear::matmul_f32_f32_cpu(&scores, t, seq, &vt, hd, None)
+                        crate::fast_linear::matmul_f32_f32_cpu(&scores, t, n, &vt, hd, None)
                     })
                     .collect();
                 for (h, oh) in heads.iter().enumerate() {
@@ -379,12 +432,26 @@ impl<B: Backend> Qwen3Decoder<B> {
                     }
                 }
             }
+            // Keep at most 2W keys (amortized trim): the next call needs the last W-1.
+            if window != usize::MAX && n > 2 * window {
+                let drop = n - window;
+                for g in 0..n_kv {
+                    cache.k[g].drain(..drop * hd);
+                    cache.v[g].drain(..drop * hd);
+                }
+                cache.start += drop;
+            }
             let o = blk.attn_o.forward_host(&attn, t);
             for (xv, ov) in x.iter_mut().zip(&o) {
                 *xv += ov * res;
             }
 
-            let y = rms_norm_rows(&x, dh, &host.ffn[il], eps);
+            let mut y = rms_norm_rows(&x, dh, &host.ffn[il], eps);
+            if let Some(sc) = ffn_scale {
+                for row in y.chunks_exact_mut(dh) {
+                    row.iter_mut().zip(&sc[il]).for_each(|(v, s)| *v *= s);
+                }
+            }
             let mut gate = blk.ffn_gate.forward_host(&y, t);
             let up = blk.ffn_up.forward_host(&y, t);
             let act = |(g, &u): (&mut f32, &f32)| *g = *g / (1.0 + (-*g).exp()) * u;
@@ -398,8 +465,9 @@ impl<B: Backend> Qwen3Decoder<B> {
                 *xv += fv * res;
             }
         }
-        let normed = rms_norm_rows(&x[(t - 1) * dh..], dh, &host.last, eps);
-        let mut logits = self.lm.head.forward_host(&normed, 1);
+        let rows = if all_rows { &x[..] } else { &x[(t - 1) * dh..] };
+        let normed = rms_norm_rows(rows, dh, &host.last, eps);
+        let mut logits = self.lm.head.forward_host(&normed, rows.len() / dh);
         let div = self.cfg.variant.logits_div;
         if div != 1.0 {
             logits.iter_mut().for_each(|v| *v /= div);
@@ -411,14 +479,51 @@ impl<B: Backend> Qwen3Decoder<B> {
     /// Returns logits `[vocab_size]` for the LAST token in the sequence.
     pub fn forward_last_logits(
         &self,
-        mut x: Tensor<B, 2>,
+        x: Tensor<B, 2>,
         pos_start: usize,
         kv: &mut KvCache<B>,
         device: &B::Device,
     ) -> Result<Vec<f32>, SessionError> {
+        self.forward_last_logits_scaled(x, pos_start, kv, device, None)
+    }
+
+    /// [`Self::forward_last_logits`] with a per-layer vector multiplied into the
+    /// FFN-norm output (Voxtral Realtime's time-conditioned ada scales).
+    pub fn forward_last_logits_scaled(
+        &self,
+        x: Tensor<B, 2>,
+        pos_start: usize,
+        kv: &mut KvCache<B>,
+        device: &B::Device,
+        ffn_scale: Option<&[Vec<f32>]>,
+    ) -> Result<Vec<f32>, SessionError> {
+        self.forward_logits(x, pos_start, kv, device, ffn_scale, false)
+    }
+
+    /// Logits of every input row, `[T * vocab_size]` (speculative verification).
+    pub fn forward_all_logits_scaled(
+        &self,
+        x: Tensor<B, 2>,
+        pos_start: usize,
+        kv: &mut KvCache<B>,
+        device: &B::Device,
+        ffn_scale: Option<&[Vec<f32>]>,
+    ) -> Result<Vec<f32>, SessionError> {
+        self.forward_logits(x, pos_start, kv, device, ffn_scale, true)
+    }
+
+    fn forward_logits(
+        &self,
+        mut x: Tensor<B, 2>,
+        pos_start: usize,
+        kv: &mut KvCache<B>,
+        device: &B::Device,
+        ffn_scale: Option<&[Vec<f32>]>,
+        all_rows: bool,
+    ) -> Result<Vec<f32>, SessionError> {
         if let Some(host) = &self.host {
             let xs = crate::host_vec(&x);
-            return Ok(self.forward_host_logits(host, &xs, pos_start, kv));
+            return Ok(self.forward_host_logits(host, &xs, pos_start, kv, ffn_scale, all_rows));
         }
         let [t, _] = x.dims();
         let n_heads = self.cfg.n_heads;
@@ -428,11 +533,7 @@ impl<B: Backend> Qwen3Decoder<B> {
         let scale = self.cfg.variant.attn_scale.unwrap_or(1.0 / (hd as f32).sqrt());
         let res = self.cfg.variant.residual_mult;
         let eps = self.cfg.rms_norm_eps;
-        let mask = if t > 1 {
-            Some(causal_mask::<B>(t, device))
-        } else {
-            None
-        };
+        let window = self.cfg.variant.sliding_window.unwrap_or(usize::MAX);
         let (rope_cos, rope_sin) = build_rope_tables::<B>(t, hd, pos_start, self.cfg.rope_theta, device);
 
         for (il, blk) in self.blocks.iter().enumerate() {
@@ -458,7 +559,16 @@ impl<B: Backend> Qwen3Decoder<B> {
                 Some((kp, vp)) => (Tensor::cat(vec![kp, k], 1), Tensor::cat(vec![vp, v], 1)),
                 None => (k, v),
             };
-            kv.layers[il] = Some((k_all.clone(), v_all.clone()));
+            let k0 = kv.starts[il];
+            let t_kv = k_all.dims()[1];
+            let mask = (t > 1 || pos_start + t - k0 > window).then(|| causal_mask::<B>(t, t_kv, pos_start, k0, window, device));
+            let drop = t_kv.saturating_sub(window);
+            kv.layers[il] = Some(if drop > 0 {
+                kv.starts[il] += drop;
+                (k_all.clone().slice([0..n_kv, drop..t_kv, 0..hd]), v_all.clone().slice([0..n_kv, drop..t_kv, 0..hd]))
+            } else {
+                (k_all.clone(), v_all.clone())
+            });
 
             let k_rep = repeat_kv(k_all, n_rep);
             let v_rep = repeat_kv(v_all, n_rep);
@@ -475,14 +585,17 @@ impl<B: Backend> Qwen3Decoder<B> {
             );
             x = x + o * res;
 
-            let h2 = rms_norm_2d(x.clone(), &blk.norm_ffn_w, eps);
+            let mut h2 = rms_norm_2d(x.clone(), &blk.norm_ffn_w, eps);
+            if let Some(sc) = ffn_scale {
+                h2 = h2 * Tensor::<B, 2>::from_data(TensorData::new(sc[il].clone(), [1, self.cfg.hidden]), device);
+            }
             let gate = silu(blk.ffn_gate.forward(h2.clone()));
             let up = blk.ffn_up.forward(h2);
             let ffn = blk.ffn_down.forward(gate * up);
             x = x + ffn * res;
         }
 
-        let last = x.slice([(t - 1)..t, 0..self.cfg.hidden]);
+        let last = if all_rows { x } else { x.slice([(t - 1)..t, 0..self.cfg.hidden]) };
         let last = rms_norm_2d(last, &self.final_norm_w, eps);
         let logits = self.lm.logits(last) / self.cfg.variant.logits_div;
         logits

@@ -110,6 +110,11 @@ struct Cli {
     #[arg(long, global = true)]
     condition_on_prev: bool,
 
+    /// Speculative decoding: draft tokens verified per decoder pass
+    /// (0 = off; default: the family's, e.g. 1 for voxtral_realtime).
+    #[arg(long, global = true)]
+    spec_drafts: Option<usize>,
+
     /// LoRA adapter to merge at load: PATH or PATH:STRENGTH (repeatable).
     /// GGUF adapters, or PEFT `adapter_model.safetensors` for whisper.
     #[arg(long, global = true)]
@@ -437,6 +442,7 @@ fn main() {
         prompt: cli.prompt.clone(),
         prefix: cli.prefix.clone(),
         condition_on_prev: cli.condition_on_prev,
+        spec_drafts: cli.spec_drafts,
         phrases: vocabulary,
         task,
         timestamps: if cli.no_timestamps {

@@ -764,24 +764,34 @@ fn matmul_f32_q4k_avx2(x: &[f32], m: usize, k: usize, w: &Q4Blocks, n: usize, bi
                     }
                     mi += 8;
                 }
+                // Few rows (decoder steps, speculative verification) are bound
+                // by how many bytes of weights they read: groups of four and
+                // two share each weight load; the offsets come from the 6-bit
+                // minimums (1 byte per block) and the code sums.
+                let off = |mi: usize| -> f32 {
+                    if offsets_by_gemm {
+                        return 0.0;
+                    }
+                    let (mins, bs) = (&w.k_m[r * nb..(r + 1) * nb], &xq.bsum[mi * nb..(mi + 1) * nb]);
+                    let mut acc = 0.0f32;
+                    for sb in 0..n_sb {
+                        let t: i32 = mins[sb * 8..sb * 8 + 8].iter().zip(&bs[sb * 8..sb * 8 + 8]).map(|(&m, &b)| m as i32 * b).sum();
+                        acc += w.k_dmin[r * n_sb + sb] * xq.dx[mi * n_sb + sb] * t as f32;
+                    }
+                    acc
+                };
                 while mi < m1 {
-                    let [dj] = unsafe { dot_q4k_avx2::<1>(codes, hi, sc, d, n_sb, [qp(mi)], [dp(mi)]) };
-                    // Few rows (decoder steps) are bound by how many bytes
-                    // of weights they read: the offsets come from the 6-bit
-                    // minimums (1 byte per block) and the code sums.
-                    let off = if offsets_by_gemm {
-                        0.0
-                    } else {
-                        let (mins, bs) = (&w.k_m[r * nb..(r + 1) * nb], &xq.bsum[mi * nb..(mi + 1) * nb]);
-                        let mut acc = 0.0f32;
-                        for sb in 0..n_sb {
-                            let t: i32 = mins[sb * 8..sb * 8 + 8].iter().zip(&bs[sb * 8..sb * 8 + 8]).map(|(&m, &b)| m as i32 * b).sum();
-                            acc += w.k_dmin[r * n_sb + sb] * xq.dx[mi * n_sb + sb] * t as f32;
-                        }
-                        acc
-                    };
-                    unsafe { *optr.get().add(mi * n + r) += b + dj - off };
-                    mi += 1;
+                    let g = if mi + 4 <= m1 { 4 } else if mi + 2 <= m1 { 2 } else { 1 };
+                    let mut dots = [0.0f32; 4];
+                    match g {
+                        4 => dots = unsafe { dot_q4k_avx2::<4>(codes, hi, sc, d, n_sb, std::array::from_fn(|j| qp(mi + j)), std::array::from_fn(|j| dp(mi + j))) },
+                        2 => dots[..2].copy_from_slice(&unsafe { dot_q4k_avx2::<2>(codes, hi, sc, d, n_sb, [qp(mi), qp(mi + 1)], [dp(mi), dp(mi + 1)]) }),
+                        _ => dots[0] = unsafe { dot_q4k_avx2::<1>(codes, hi, sc, d, n_sb, [qp(mi)], [dp(mi)]) }[0],
+                    }
+                    for (j, &dj) in dots[..g].iter().enumerate() {
+                        unsafe { *optr.get().add((mi + j) * n + r) += b + dj - off(mi + j) };
+                    }
+                    mi += g;
                 }
             }
         }
@@ -902,7 +912,11 @@ pub(crate) fn matmul_f32_q4_cpu(
 pub(crate) fn step_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = (rayon::current_num_threads() / 4).clamp(2, 6);
+        let threads = std::env::var("TRANSCRIBE_STEP_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| (rayon::current_num_threads() / 4).clamp(2, 6));
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("transcribe-step-{i}"))
@@ -1690,7 +1704,7 @@ mod tests {
         let mut w = vec![0.0f32; n * k];
         q.dequantize_into(0, &mut w);
         let b: Vec<f32> = (0..n).map(|i| i as f32 * 0.01).collect();
-        for m in [1usize, 8, 13, 40, 49] {
+        for m in [1usize, 2, 6, 7, 8, 13, 40, 49] {
             let x: Vec<f32> = (0..m * k).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05).collect();
             let want = matmul_f32_f32_cpu(&x, m, k, &w, n, Some(&b));
             let got = matmul_f32_q4_cpu(&x, m, k, &q, n, Some(&b));
@@ -1763,7 +1777,7 @@ mod tests {
             k_m,
             hi: planes(nb),
         };
-        check_q4(&q5k, k, n, &[1, 3, 8, 13, 40, 49]);
+        check_q4(&q5k, k, n, &[1, 2, 3, 6, 7, 8, 13, 40, 49]);
         let (k, n) = (96usize, 70usize);
         let nb = n * k / 32;
         let q5 = Q4Blocks {

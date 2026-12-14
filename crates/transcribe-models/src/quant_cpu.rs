@@ -107,8 +107,9 @@ unsafe fn hsum8<const R: usize>(acc: [std::arch::x86_64::__m256; R]) -> [f32; R]
 }
 
 /// `y = x @ W^T + bias` from a row kernel: eight activation rows per weight
-/// row where there are that many (`dot8`), one otherwise (`dot1`). Each task
-/// owns a run of weight rows (output columns).
+/// row where there are that many (`dot8`), then four, two and one, so a few
+/// rows (speculative verification, short prefills) still load each weight
+/// once per group. Each task owns a run of weight rows (output columns).
 #[cfg(target_arch = "x86_64")]
 fn rows_matmul_avx2(
     m: usize,
@@ -118,6 +119,8 @@ fn rows_matmul_avx2(
     xq: &QuantRows,
     group: usize,
     dot8: impl Fn(usize, [*const i8; 8], [*const f32; 8]) -> [f32; 8] + Sync,
+    dot4: impl Fn(usize, [*const i8; 4], [*const f32; 4]) -> [f32; 4] + Sync,
+    dot2: impl Fn(usize, [*const i8; 2], [*const f32; 2]) -> [f32; 2] + Sync,
     dot1: impl Fn(usize, *const i8, *const f32) -> f32 + Sync,
 ) -> Vec<f32> {
     // Weight rows per task: ~2^17 multiply-adds, at least 16 rows.
@@ -143,6 +146,22 @@ fn rows_matmul_avx2(
                         unsafe { *optr.get().add((mi + j) * n + r) = b + v };
                     }
                     mi += 8;
+                }
+                if mi + 4 <= m1 {
+                    let dots = dot4(r, std::array::from_fn(|j| qp(mi + j)), std::array::from_fn(|j| dp(mi + j)));
+                    for (j, &v) in dots.iter().enumerate() {
+                        // SAFETY: as above.
+                        unsafe { *optr.get().add((mi + j) * n + r) = b + v };
+                    }
+                    mi += 4;
+                }
+                if mi + 2 <= m1 {
+                    let dots = dot2(r, std::array::from_fn(|j| qp(mi + j)), std::array::from_fn(|j| dp(mi + j)));
+                    for (j, &v) in dots.iter().enumerate() {
+                        // SAFETY: as above.
+                        unsafe { *optr.get().add((mi + j) * n + r) = b + v };
+                    }
+                    mi += 2;
                 }
                 for mi in mi..m1 {
                     // SAFETY: as above.
@@ -382,6 +401,14 @@ fn q6k_x86(x: &[f32], m: usize, k: usize, w: &Q6KBlocks, n: usize, bias: Option<
         },
         |r, q, dx| {
             let (c, h, s, d) = row(r);
+            unsafe { dot_q6k_avx2::<4>(c, h, s, d, n_sb, q, dx) }
+        },
+        |r, q, dx| {
+            let (c, h, s, d) = row(r);
+            unsafe { dot_q6k_avx2::<2>(c, h, s, d, n_sb, q, dx) }
+        },
+        |r, q, dx| {
+            let (c, h, s, d) = row(r);
             unsafe { dot_q6k_avx2::<1>(c, h, s, d, n_sb, [q], [dx])[0] }
         },
     )
@@ -419,6 +446,14 @@ fn q8_x86(x: &[f32], m: usize, k: usize, w: &Q8Blocks, n: usize, bias: Option<&[
         |r, q, dx| {
             let (c, s) = row(r);
             unsafe { dot_q8_avx2::<8>(c, s, nb, q, dx) }
+        },
+        |r, q, dx| {
+            let (c, s) = row(r);
+            unsafe { dot_q8_avx2::<4>(c, s, nb, q, dx) }
+        },
+        |r, q, dx| {
+            let (c, s) = row(r);
+            unsafe { dot_q8_avx2::<2>(c, s, nb, q, dx) }
         },
         |r, q, dx| {
             let (c, s) = row(r);
@@ -467,7 +502,7 @@ mod tests {
         let mut w = vec![0.0f32; n * k];
         deq(&mut w);
         let b: Vec<f32> = (0..n).map(|i| i as f32 * 0.01 - 0.1).collect();
-        for m in [1usize, 3, 8, 13, 40, 49] {
+        for m in [1usize, 2, 3, 6, 7, 8, 13, 40, 49] {
             let x: Vec<f32> = (0..m * k).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05).collect();
             let want = matmul_f32_f32_cpu(&x, m, k, &w, n, Some(&b));
             let got = got(&x, m, &b);

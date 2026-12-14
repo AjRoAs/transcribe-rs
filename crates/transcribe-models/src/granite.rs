@@ -657,6 +657,7 @@ impl<B: Backend> Granite<B> {
                     residual_mult: hp.dec_residual_multiplier,
                     logits_div: if hp.dec_logits_scaling > 0.0 { hp.dec_logits_scaling } else { 1.0 },
                     head: (!hp.dec_tie_word_embeddings).then_some("dec.output.weight"),
+                    sliding_window: None,
                 },
             },
             "dec.blocks",

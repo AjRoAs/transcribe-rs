@@ -61,6 +61,9 @@ pub struct RunParams {
     /// Custom vocabulary: terms in priority order, rendered the way each
     /// family takes them (prompt text, hotword block, phrase boosting).
     pub phrases: Vec<String>,
+    /// Speculative decoding: draft tokens verified per decoder pass (greedy,
+    /// output unchanged). `None` = the family default, `Some(0)` = off.
+    pub spec_drafts: Option<usize>,
 }
 
 impl Default for RunParams {
@@ -79,6 +82,7 @@ impl Default for RunParams {
             suppress_blank: true,
             pad_to_seconds: None,
             phrases: Vec::new(),
+            spec_drafts: None,
         }
     }
 }
