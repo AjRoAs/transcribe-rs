@@ -1249,7 +1249,8 @@ impl HostW {
     /// quantized tensors in the integer kernels' layout, F16 tensors as they
     /// are. A/B switches: `TRANSCRIBE_QUANT_EXACT` (alias
     /// `TRANSCRIBE_Q4_EXACT`) widens every quantized type (exact f32 path),
-    /// `TRANSCRIBE_QUANT_WIDEN=q6_k,q8_0,...` only the listed ones (to f16).
+    /// `TRANSCRIBE_QUANT_WIDEN=q6_k,q8_0,attn.o.,...` only the listed types
+    /// or tensors (name fragments containing a '.') to f16.
     fn load_native(gguf: &GgufFile, name: &str, in_dim: usize, out_dim: usize) -> Result<Option<Self>, SessionError> {
         let t = gguf.tensor(name).ok_or_else(|| SessionError::Other(format!("missing tensor {name}")))?;
         if t.n_elements() != in_dim * out_dim {
@@ -1265,7 +1266,12 @@ impl HostW {
             }
             std::env::var("TRANSCRIBE_QUANT_WIDEN").ok().map(|s| s.to_ascii_lowercase())
         });
-        let listed = |w: &str| w == "all" || w.split(',').any(|x| x.trim() == t.dtype.name());
+        // Entries are type names, or tensor-name fragments (any entry with a
+        // '.'), to bisect which weights an integer kernel perturbs.
+        let listed = |w: &str| {
+            w == "all"
+                || w.split(',').map(str::trim).any(|x| x == t.dtype.name() || (x.contains('.') && name.contains(x)))
+        };
         if widen.as_deref().is_some_and(listed) || in_dim % 32 != 0 || matches!(t.dtype, GgmlType::F32 | GgmlType::Bf16) {
             return Ok(None);
         }
