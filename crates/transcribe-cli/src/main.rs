@@ -497,6 +497,16 @@ fn main() {
                                 );
                             }
                         }
+                        if cli.words {
+                            let mut n_words = 0;
+                            for w in tr.segments.iter().flat_map(|seg| &seg.words) {
+                                eprintln!("  [{:07.2} → {:07.2}] {}", w.start, w.end, w.text);
+                                n_words += 1;
+                            }
+                            if n_words == 0 {
+                                eprintln!("  aviso: {} no devolvió palabras con tiempos", session.arch());
+                            }
+                        }
                         eprintln!(
                             "  {:.3}s decode, {:.1} tok/s",
                             run_secs, tr.tokens_per_second

@@ -869,29 +869,23 @@ impl PartialOrd for BpeMerge {
     }
 }
 
-struct TextProcessor {
-    tokens: Vec<String>,
-    token_type: Vec<i32>,
-    token_to_label: Vec<i32>,
+/// SentencePiece-style BPE (`▁` word marker, byte fallback) over a token table.
+struct Bpe {
     char_to_id: HashMap<char, i32>,
     byte_id: [i32; 256],
     merges: HashMap<(i32, i32), (i32, i32)>, // (left, right) -> (rank, new_id)
     unk_id: i32,
 }
 
-impl TextProcessor {
-    fn load(g: &GgufFile) -> Result<Self, SessionError> {
-        let tokens = req_strs(g, "tokenizer.ggml.tokens")?;
-        let token_type = req_i32s(g, "tokenizer.ggml.token_type")?;
-        let token_to_label = req_i32s(g, "stt.cohere_v2.ctc.token_to_label")?;
-        let unk_id = req_i32_token(g, "tokenizer.ggml.unknown_token_id")?;
-
-        let mut piece_to_id: HashMap<String, i32> = HashMap::with_capacity(tokens.len());
+impl Bpe {
+    fn new<T: AsRef<str>, M: AsRef<str>>(tokens: &[T], merge_lines: &[M], unk_id: i32) -> Bpe {
+        let mut piece_to_id: HashMap<&str, i32> = HashMap::with_capacity(tokens.len());
         let mut char_to_id: HashMap<char, i32> = HashMap::new();
         let mut byte_id = [-1i32; 256];
         for (i, tok) in tokens.iter().enumerate() {
             let id = i as i32;
-            piece_to_id.entry(tok.clone()).or_insert(id);
+            let tok = tok.as_ref();
+            piece_to_id.entry(tok).or_insert(id);
             let mut it = tok.chars();
             if let (Some(ch), None) = (it.next(), it.next()) {
                 char_to_id.entry(ch).or_insert(id);
@@ -902,77 +896,18 @@ impl TextProcessor {
                 }
             }
         }
-
         let mut merges = HashMap::new();
-        if let Some(merge_lines) = g.get_string_array("tokenizer.ggml.merges") {
-            for (rank, line) in merge_lines.into_iter().enumerate() {
-                if let Some((a, b)) = line.split_once(' ') {
-                    let mut merged = String::with_capacity(a.len() + b.len());
-                    merged.push_str(a);
-                    merged.push_str(b);
-                    if let (Some(&la), Some(&rb), Some(&nid)) = (
-                        piece_to_id.get(a),
-                        piece_to_id.get(b),
-                        piece_to_id.get(&merged),
-                    ) {
-                        merges.entry((la, rb)).or_insert((rank as i32, nid));
-                    }
+        for (rank, line) in merge_lines.iter().enumerate() {
+            if let Some((a, b)) = line.as_ref().split_once(' ') {
+                let merged = format!("{a}{b}");
+                if let (Some(&la), Some(&rb), Some(&nid)) =
+                    (piece_to_id.get(a), piece_to_id.get(b), piece_to_id.get(merged.as_str()))
+                {
+                    merges.entry((la, rb)).or_insert((rank as i32, nid));
                 }
             }
         }
-
-        Ok(TextProcessor {
-            tokens,
-            token_type,
-            token_to_label,
-            char_to_id,
-            byte_id,
-            merges,
-            unk_id,
-        })
-    }
-
-    fn is_special(&self, id: i32) -> bool {
-        if id < 0 || (id as usize) >= self.token_type.len() {
-            return true;
-        }
-        // 3 = control, 4 = user_defined (added special)
-        let ty = self.token_type[id as usize];
-        ty == 3 || ty == 4
-    }
-
-    fn run_decoder(&self, ids: &[i32], skip_special: bool) -> String {
-        let mut bytes = Vec::new();
-        for &id in ids {
-            if id < 0 || (id as usize) >= self.tokens.len() {
-                continue;
-            }
-            if skip_special && self.is_special(id) {
-                continue;
-            }
-            let piece = &self.tokens[id as usize];
-            if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
-                if let Ok(b) = u8::from_str_radix(&piece[3..5], 16) {
-                    bytes.push(b);
-                    continue;
-                }
-            }
-            let replaced = piece.replace(SP_SPACE, " ");
-            bytes.extend_from_slice(replaced.as_bytes());
-        }
-        let mut s = String::from_utf8_lossy(&bytes).into_owned();
-        if s.starts_with(' ') {
-            s.remove(0);
-        }
-        s
-    }
-
-    fn decode(&self, ids: &[i32]) -> String {
-        self.run_decoder(ids, true).trim().to_string()
-    }
-
-    fn tokens_to_string(&self, ids: &[i32]) -> String {
-        self.run_decoder(ids, false)
+        Bpe { char_to_id, byte_id, merges, unk_id }
     }
 
     fn encode(&self, text: &str) -> Vec<i32> {
@@ -1061,6 +996,85 @@ impl TextProcessor {
         }
         syms.into_iter().filter(|s| s.alive).map(|s| s.c).collect()
     }
+}
+
+struct TextProcessor {
+    tokens: Vec<String>,
+    token_type: Vec<i32>,
+    token_to_label: Vec<i32>,
+    bpe: Bpe,
+    /// The word timestamp head's own tokenizer (`alignment_tokenizer/`): its ids are the CTC
+    /// labels. Absent in older GGUFs, which map main-tokenizer pieces through `token_to_label`.
+    align: Option<Bpe>,
+    align_blank: i32,
+}
+
+impl TextProcessor {
+    fn load(g: &GgufFile) -> Result<Self, SessionError> {
+        let tokens = req_strs(g, "tokenizer.ggml.tokens")?;
+        let token_type = req_i32s(g, "tokenizer.ggml.token_type")?;
+        let token_to_label = req_i32s(g, "stt.cohere_v2.ctc.token_to_label")?;
+        let unk_id = req_i32_token(g, "tokenizer.ggml.unknown_token_id")?;
+        let merge_lines = g.get_string_array("tokenizer.ggml.merges").unwrap_or_default();
+        let bpe = Bpe::new(&tokens, &merge_lines, unk_id);
+        let align = match g.get_string_array("stt.cohere_v2.ctc.align.tokens") {
+            Some(toks) => {
+                let merges = g.get_string_array("stt.cohere_v2.ctc.align.merges").unwrap_or_default();
+                let unk = toks.iter().position(|t| *t == "<unk>").unwrap_or(0) as i32;
+                Some(Bpe::new(&toks, &merges, unk))
+            }
+            None => None,
+        };
+        let align_blank = g.get_u32("stt.cohere_v2.ctc.blank_id").map(|v| v as i32).unwrap_or(-1);
+        Ok(TextProcessor { tokens, token_type, token_to_label, bpe, align, align_blank })
+    }
+
+    fn encode(&self, text: &str) -> Vec<i32> {
+        self.bpe.encode(text)
+    }
+
+    fn is_special(&self, id: i32) -> bool {
+        if id < 0 || (id as usize) >= self.token_type.len() {
+            return true;
+        }
+        // 3 = control, 4 = user_defined (added special)
+        let ty = self.token_type[id as usize];
+        ty == 3 || ty == 4
+    }
+
+    fn run_decoder(&self, ids: &[i32], skip_special: bool) -> String {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            if id < 0 || (id as usize) >= self.tokens.len() {
+                continue;
+            }
+            if skip_special && self.is_special(id) {
+                continue;
+            }
+            let piece = &self.tokens[id as usize];
+            if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
+                if let Ok(b) = u8::from_str_radix(&piece[3..5], 16) {
+                    bytes.push(b);
+                    continue;
+                }
+            }
+            let replaced = piece.replace(SP_SPACE, " ");
+            bytes.extend_from_slice(replaced.as_bytes());
+        }
+        let mut s = String::from_utf8_lossy(&bytes).into_owned();
+        if s.starts_with(' ') {
+            s.remove(0);
+        }
+        s
+    }
+
+    fn decode(&self, ids: &[i32]) -> String {
+        self.run_decoder(ids, true).trim().to_string()
+    }
+
+    fn tokens_to_string(&self, ids: &[i32]) -> String {
+        self.run_decoder(ids, false)
+    }
 
     fn map_to_ctc_labels(&self, text: &str, language: &str) -> (Vec<CtcWord>, bool) {
         let ids = self.encode(text);
@@ -1084,7 +1098,10 @@ impl TextProcessor {
             let wtext = self.tokens_to_string(&g);
             let norm = normalize_ctc_text(&wtext, true, language);
             let mut labels = Vec::new();
-            if !norm.is_empty() {
+            if let Some(align) = &self.align {
+                // The head's own tokenizer: its ids are the labels (the bare word start is the blank).
+                labels.extend(align.encode(&norm).into_iter().filter(|&id| id != self.align_blank));
+            } else if !norm.is_empty() {
                 for id in self.encode(&norm) {
                     let lbl = self.token_to_label.get(id as usize).copied().unwrap_or(K_LABEL_MISSING);
                     if lbl >= 0 {
@@ -2151,6 +2168,21 @@ mod tests {
         assert_eq!(normalize_ctc_text("Hello, world! 3.14.", true, "en"), "hello world 3.14");
         assert_eq!(normalize_ctc_text("  A   B  ", true, "en"), "a b");
         assert_eq!(normalize_ctc_text("你好，世界！", true, "zh"), "你好世界");
+    }
+
+    #[test]
+    fn bpe_merges_by_rank_and_falls_back_to_bytes() {
+        let mut tokens: Vec<String> = ["<unk>", "\u{2581}", "a", "b", "ab", "\u{2581}ab"].iter().map(|s| s.to_string()).collect();
+        for b in 0..=255u32 {
+            tokens.push(format!("<0x{b:02X}>"));
+        }
+        let merges = ["a b", "\u{2581} ab"];
+        let bpe = Bpe::new(&tokens, &merges, 0);
+        // "▁" + "ab" -> "▁ab" through the two merges.
+        assert_eq!(bpe.encode("ab"), vec![5]);
+        // 'c' is not a piece: its UTF-8 byte is.
+        let ids = bpe.encode("c");
+        assert_eq!(ids, vec![1, 6 + 0x63]);
     }
 
     #[test]
