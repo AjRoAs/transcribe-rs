@@ -4,7 +4,6 @@ import json
 import re
 import sys
 import tarfile
-import importlib.util
 
 import soundfile as sf
 import torch
@@ -12,11 +11,37 @@ import yaml
 import sentencepiece as spm
 from transformers import ParakeetFeatureExtractor, ParakeetForTDT, ParakeetTDTConfig
 
+_HF_TO_NEMO_RULES = [
+    (re.compile(r"^encoder\.subsampling\.layers\.(\d+)\.(weight|bias)$"), r"encoder.pre_encode.conv.\1.\2"),
+    (re.compile(r"^encoder\.subsampling\.linear\.(weight|bias)$"),        r"encoder.pre_encode.out.\1"),
+    (re.compile(r"^encoder\.layers\.(\d+)\.self_attn\.q_proj\.weight$"),  r"encoder.layers.\1.self_attn.linear_q.weight"),
+    (re.compile(r"^encoder\.layers\.(\d+)\.self_attn\.k_proj\.weight$"),  r"encoder.layers.\1.self_attn.linear_k.weight"),
+    (re.compile(r"^encoder\.layers\.(\d+)\.self_attn\.v_proj\.weight$"),  r"encoder.layers.\1.self_attn.linear_v.weight"),
+    (re.compile(r"^encoder\.layers\.(\d+)\.self_attn\.o_proj\.weight$"),  r"encoder.layers.\1.self_attn.linear_out.weight"),
+    (re.compile(r"^encoder\.layers\.(\d+)\.self_attn\.relative_k_proj\.weight$"),
+                                                                          r"encoder.layers.\1.self_attn.linear_pos.weight"),
+    (re.compile(r"^encoder\.layers\.(\d+)\.self_attn\.bias_([uv])$"),     r"encoder.layers.\1.self_attn.pos_bias_\2"),
+    (re.compile(r"^encoder\.layers\.(\d+)\.conv\.norm\.(.+)$"),           r"encoder.layers.\1.conv.batch_norm.\2"),
+    (re.compile(r"^encoder\.layers\.(\d+)\.((?:feed_forward[12]\.linear[12]|norm_feed_forward[12]|norm_self_att|"
+                r"norm_conv|norm_out|conv\.pointwise_conv[12]|conv\.depthwise_conv)\.(?:weight|bias))$"),
+                                                                          r"encoder.layers.\1.\2"),
+    (re.compile(r"^decoder\.embedding\.weight$"),                         r"decoder.prediction.embed.weight"),
+    (re.compile(r"^decoder\.lstm\.(.+)$"),                                r"decoder.prediction.dec_rnn.lstm.\1"),
+    (re.compile(r"^decoder\.decoder_projector\.(weight|bias)$"),          r"joint.pred.\1"),
+    (re.compile(r"^encoder_projector\.(weight|bias)$"),                   r"joint.enc.\1"),
+    (re.compile(r"^joint\.head\.(weight|bias)$"),                         r"joint.joint_net.2.\1"),
+    (re.compile(r"^(vad_head\.(?:proj|ctx|out)\.(?:weight|bias))$"),      r"\1"),
+]
+
+
+def _hf_to_nemo_key(key: str) -> str:
+    for pat, repl in _HF_TO_NEMO_RULES:
+        if pat.match(key):
+            return pat.sub(repl, key)
+    raise KeyError(f"unmapped HF tensor name: {key!r}")
+
+
 nemo, out, *clips = sys.argv[1:]
-spec = importlib.util.spec_from_file_location("cp", "/tmp/transcribe.cpp/scripts/convert-parakeet.py")
-sys.path.insert(0, "/tmp/transcribe.cpp/scripts")
-cp = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cp)
 
 tf = tarfile.open(nemo)
 rd = lambda suf: tf.extractfile([n for n in tf.getnames() if n.endswith(suf)][0]).read()
@@ -51,7 +76,7 @@ loaded, missing = 0, []
 new = {}
 for k, v in mine.items():
     try:
-        nk = cp._hf_to_nemo_key(k)
+        nk = _hf_to_nemo_key(k)
     except KeyError:
         missing.append(k)
         continue
