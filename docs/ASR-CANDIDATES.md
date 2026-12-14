@@ -10,8 +10,8 @@ Researched 2026-12-12 from model cards and search results; the "Already covered"
 | parakeet-tdt-0.6b-v3, Nemotron speech streaming 0.6B (cache-aware FastConformer) | `parakeet` | Streaming variant takes the native `stream` path. |
 | canary-1b-v2 | `canary` | |
 | cohere-transcribe-2.0 (2B) and -nano (Apache) | `cohere_v2` | **Verified** (2026-12-13): text identical to `transformers` on 8 clips (en, es, de, zh, ar, ja). Convert with `scripts/convert-cohere_v2-hf.py`. #4 on the open ASR leaderboard (4.97 WER) when checked. |
-| Qwen3-ASR 1.7B (Apache), SperoAI odesa-1-mini, oruk orukqwen-asr-1.7b | `qwen3_asr` | **Verified** (odesa-1-mini, orukqwen-asr-1.7b, Qwen3-ASR-1.7B-hf: byte-identical to `transformers`). Convert with `scripts/convert-qwen3_asr.py`. Other Qwen3-ASR fine-tunes on the leaderboard (Musci-ASR-qwen-1019, oruk-fourier-2b which is CC-BY-NC) share the layout. |
-| TranscribePsy2-0.6B (qvac, Apache; Parakeet-TDT-0.6B-v3 fine-tune, 8202-token vocabulary) | `parakeet` | **Runs** via `scripts/convert-nemo.py` (reads the `.nemo` without NeMo; `--clean-mode` folds the optional clean-mode adapter). Transcripts match Cohere Transcribe 2 on 4 clips; no NeMo oracle was available, so numerics are not compared. Its own GGUF (for QVAC's engine) was not tried. |
+| Qwen3-ASR 1.7B (Apache), SperoAI odesa-1-mini, oruk orukqwen-asr-1.7b | `qwen3_asr` | **Verified** (odesa-1-mini, orukqwen-asr-1.7b, Qwen3-ASR-1.7B-hf: byte-identical to `transformers`). Convert with `scripts/convert-qwen3_asr.py`. Musci-ASR-qwen-1019-hf verified the same way. oruk-fourier-2b (CC-BY-NC) shares the layout, untested. |
+| TranscribePsy2-0.6B (qvac, Apache; Parakeet-TDT-0.6B-v3 fine-tune, 8202-token vocabulary) | `parakeet` | **Runs** via `scripts/convert-nemo.py` (reads the `.nemo` without NeMo; `--clean-mode` folds the optional clean-mode adapter). Text and punctuation identical to `transformers`' `ParakeetForTDT` on 4 clips (en, es, de). Its own GGUF (for QVAC's engine) was not tried. |
 | Granite-Speech 4.1 2B plus | `granite` | |
 
 ## Worth a new family, in order
