@@ -10,16 +10,21 @@ use std::any::{Any, TypeId};
 
 use burn::tensor::backend::Backend;
 use burn::backend::ndarray::NdArrayTensorFloat;
-use burn::tensor::{Tensor, TensorData, TensorPrimitive};
+use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
 use half::f16;
 use rayon::prelude::*;
-use transcribe_core::backend::Cpu;
+use transcribe_core::backend::{Cpu, Gpu};
 use transcribe_core::gguf::{GgmlType, GgufFile, Q4Blocks};
 use transcribe_core::session::SessionError;
 
 #[inline]
 pub(crate) fn is_cpu_backend<B: Backend>() -> bool {
     TypeId::of::<B>() == TypeId::of::<Cpu>()
+}
+
+#[inline]
+pub(crate) fn is_gpu_backend<B: Backend>() -> bool {
+    TypeId::of::<B>() == TypeId::of::<Gpu>()
 }
 
 /// Run `f` over the row-major `f32` contents of a CPU-backend tensor without
@@ -1215,6 +1220,16 @@ pub(crate) enum FastLinear<B: Backend> {
         /// used for inference are merged into the weights at load).
         lora: Option<LoraBranch<B>>,
     },
+    /// Packed-F16 weights on GPU (`[in_dim, out_dim.div_ceil(2)]` pairs of f16
+    /// in `i32` words), unpacked on the fly via standard WGSL `unpack2x16float`.
+    /// Halves VRAM/GTT footprint and weight bandwidth vs `Device` F32.
+    DeviceF16 {
+        w_t_f16: Tensor<B, 2, Int>,
+        in_dim: usize,
+        out_dim: usize,
+        bias: Option<Tensor<B, 1>>,
+        lora: Option<LoraBranch<B>>,
+    },
 }
 
 /// `y += scale * (x @ a_t) @ b_t` with `a_t: [in, rank]`, `b_t: [rank, out]`.
@@ -1259,6 +1274,15 @@ impl<B: Backend> FastLinear<B> {
                 in_dim,
                 out_dim,
             }
+        } else if is_gpu_backend::<B>()
+            && crate::gpu_mm::use_f16_weights()
+            && (quantized_source || w.par_iter().all(|&v| f16::from_f32(v).to_f32() == v))
+        {
+            let packed = crate::gpu_mm::pack_f16_rhs(w, out_dim, in_dim);
+            let n_u32 = out_dim.div_ceil(2);
+            let w_t_f16 = Tensor::<B, 2, Int>::from_data(TensorData::new(packed, [in_dim, n_u32]), device);
+            let bias = bias.map(|b| Tensor::from_data(TensorData::new(b, [out_dim]), device));
+            Self::DeviceF16 { w_t_f16, in_dim, out_dim, bias, lora: None }
         } else {
             let w_t = crate::tensor_from_row_major_t(w, out_dim, in_dim, device);
             let bias = bias.map(|b| Tensor::from_data(TensorData::new(b, [out_dim]), device));
@@ -1269,7 +1293,7 @@ impl<B: Backend> FastLinear<B> {
     /// `(in_dim, out_dim)`.
     pub(crate) fn dims(&self) -> (usize, usize) {
         match self {
-            Self::Cpu { in_dim, out_dim, .. } => (*in_dim, *out_dim),
+            Self::Cpu { in_dim, out_dim, .. } | Self::DeviceF16 { in_dim, out_dim, .. } => (*in_dim, *out_dim),
             Self::Device { w_t, .. } => {
                 let [i, o] = w_t.dims();
                 (i, o)
@@ -1281,7 +1305,7 @@ impl<B: Backend> FastLinear<B> {
     /// host kernels have no such branch.
     pub(crate) fn set_lora(&mut self, branch: LoraBranch<B>) {
         match self {
-            Self::Device { lora, .. } => *lora = Some(branch),
+            Self::Device { lora, .. } | Self::DeviceF16 { lora, .. } => *lora = Some(branch),
             Self::Cpu { .. } => panic!("set_lora: host-storage linear"),
         }
     }
@@ -1337,8 +1361,8 @@ impl<B: Backend> FastLinear<B> {
             return Ok(Self::Cpu { w: HostW::Q4(q), bias, in_dim, out_dim });
         }
         let quantized = gguf.tensor(w_name).is_some_and(|t| {
-            !matches!(t.dtype, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
-        });
+            !matches!(t.dtype, GgmlType::F32 | GgmlType::F16)
+        }) && w.par_iter().all(|&v| v.abs() <= 65504.0);
         Ok(Self::from_row_major_with(&w, bias, in_dim, out_dim, device, quantized))
     }
 
@@ -1361,10 +1385,15 @@ impl<B: Backend> FastLinear<B> {
                 let xt = Tensor::from_data(TensorData::new(x.to_vec(), [m, k]), &w_t.device());
                 crate::host_vec(&self.forward(xt))
             }
+            Self::DeviceF16 { w_t_f16, .. } => {
+                let k = x.len() / m;
+                let xt = Tensor::from_data(TensorData::new(x.to_vec(), [m, k]), &w_t_f16.device());
+                crate::host_vec(&self.forward(xt))
+            }
         }
     }
 
-        pub(crate) fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+    pub(crate) fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
         match self {
             Self::Cpu {
                 w,
@@ -1389,6 +1418,19 @@ impl<B: Backend> FastLinear<B> {
                         crate::fast_ops::matmul(x, w_t.clone()) + low * l.scale
                     }
                     None => crate::fast_ops::matmul(x, w_t.clone()),
+                };
+                match bias {
+                    Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
+                    None => y,
+                }
+            }
+            Self::DeviceF16 { w_t_f16, out_dim, bias, lora, .. } => {
+                let y = match lora {
+                    Some(l) => {
+                        let low = crate::fast_ops::matmul(crate::fast_ops::matmul(x.clone(), l.a_t.clone()), l.b_t.clone());
+                        crate::gpu_mm::matmul_f16_rhs_dyn(x, w_t_f16.clone(), *out_dim) + low * l.scale
+                    }
+                    None => crate::gpu_mm::matmul_f16_rhs_dyn(x, w_t_f16.clone(), *out_dim),
                 };
                 match bias {
                     Some(b) => y + b.clone().unsqueeze_dim::<2>(0),

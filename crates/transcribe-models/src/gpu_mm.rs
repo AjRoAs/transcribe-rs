@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use burn::backend::wgpu::{KernelSource, SourceKernel, SourceTemplate, WgpuRuntime};
-use burn::tensor::{DType, Shape, Tensor, TensorPrimitive};
+use burn::tensor::{DType, Int, Shape, Tensor, TensorPrimitive};
 use burn_cubecl::kernel::into_contiguous;
 use burn_cubecl::tensor::CubeTensor;
 use burn_cubecl::CubeBackend;
@@ -422,4 +422,228 @@ pub(crate) fn matmul_dyn<const D: usize, B: burn::tensor::backend::Backend>(
     let b = *b.downcast::<Tensor<Gpu, D>>().expect("matmul_dyn: Gpu backend");
     let r: Box<dyn Any> = Box::new(matmul(a, b));
     *r.downcast::<Tensor<B, D>>().expect("matmul_dyn: Gpu backend")
+}
+
+// ---------------------------------------------------------------------------
+// Packed-F16 right-hand-side matmul (half VRAM, standard WGSL unpack2x16float)
+// ---------------------------------------------------------------------------
+
+const CFG_SMALL: Cfg = Cfg { rows: 1, vecs: 2, wg_x: 32, wg_y: 1 };
+
+/// Whether GPU linear layers store eligible weights as packed F16
+/// (`TRANSCRIBE_GPU_F16=0` forces F32 for A/B checks).
+pub(crate) fn use_f16_weights() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TRANSCRIBE_GPU_F16").as_deref() != Ok("0"))
+}
+
+/// Pack row-major `[out_dim, in_dim]` f32 weights into transposed `[in_dim, out_dim.div_ceil(2)]`
+/// pairs of IEEE 754 f16 stored as `i32` bit patterns (odd trailing column padded with 0).
+pub(crate) fn pack_f16_rhs(w_row_major: &[f32], out_dim: usize, in_dim: usize) -> Vec<i32> {
+    use rayon::prelude::*;
+    let n_u32 = out_dim.div_ceil(2);
+    let mut out = vec![0i32; in_dim * n_u32];
+    out.par_chunks_mut(n_u32).enumerate().for_each(|(k, row)| {
+        for p in 0..n_u32 {
+            let r0 = 2 * p;
+            let lo = half::f16::from_f32(w_row_major[r0 * in_dim + k]).to_bits() as u32;
+            let hi = if r0 + 1 < out_dim {
+                half::f16::from_f32(w_row_major[(r0 + 1) * in_dim + k]).to_bits() as u32
+            } else {
+                0
+            };
+            row[p] = (lo | (hi << 16)) as i32;
+        }
+    });
+    out
+}
+
+fn wgsl_f16(c: Cfg) -> String {
+    use std::fmt::Write;
+    let (rows, vecs) = (c.rows, c.vecs);
+    let cols = 4 * vecs;
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        "@group(0) @binding(0) var<storage, read_write> a: array<f32>;\n\
+         @group(0) @binding(1) var<storage, read_write> b: array<u32>;\n\
+         @group(0) @binding(2) var<storage, read_write> o: array<f32>;\n\
+         // m, k, n, n_u32, 0\n\
+         @group(0) @binding(3) var<storage, read_write> info: array<u32>;\n\
+         @compute @workgroup_size({}, {}, 1)\n\
+         fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{\n\
+         let m = info[0]; let k = info[1]; let n = info[2]; let n_u32 = info[3];\n\
+         let j0 = gid.x * {cols}u; let i0 = gid.y * {rows}u;\n\
+         if (j0 >= n || i0 >= m) {{ return; }}\n\
+         let p0 = j0 / 2u;\n",
+        c.wg_x, c.wg_y
+    );
+    for r in 0..rows {
+        let _ = writeln!(s, "let r{r} = min(i0 + {r}u, m - 1u) * k;");
+    }
+    for p in 0..(2 * vecs) {
+        let _ = writeln!(s, "let c{p} = min(p0 + {p}u, n_u32 - 1u);");
+    }
+    for r in 0..rows {
+        for v in 0..vecs {
+            let _ = writeln!(s, "var s{r}_{v} = vec4<f32>(0.0);");
+        }
+    }
+    s.push_str("var p = 0u;\nfor (var kk = 0u; kk < k; kk = kk + 1u) {\n");
+    for v in 0..vecs {
+        let _ = writeln!(
+            s,
+            "let b{v} = vec4<f32>(unpack2x16float(b[c{} + p]), unpack2x16float(b[c{} + p]));",
+            2 * v,
+            2 * v + 1
+        );
+    }
+    for r in 0..rows {
+        let _ = writeln!(s, "let a{r} = a[r{r} + kk];");
+        for v in 0..vecs {
+            let _ = writeln!(s, "s{r}_{v} = s{r}_{v} + a{r} * b{v};");
+        }
+    }
+    s.push_str("p = p + n_u32;\n}\n");
+    for r in 0..rows {
+        let _ = writeln!(s, "if (i0 + {r}u < m) {{\nlet base = (i0 + {r}u) * n + j0;");
+        for v in 0..vecs {
+            for e in 0..4 {
+                let j = 4 * v + e;
+                let _ = writeln!(s, "if (j0 + {j}u < n) {{ o[base + {j}u] = s{r}_{v}[{e}]; }}");
+            }
+        }
+        s.push_str("}\n");
+    }
+    s.push_str("}\n");
+    s
+}
+
+struct MmF16Kernel(Cfg);
+
+impl KernelSource for MmF16Kernel {
+    fn source(&self) -> SourceTemplate {
+        SourceTemplate::new(wgsl_f16(self.0))
+    }
+
+    fn id(&self) -> KernelId {
+        KernelId::new::<Self>().info(self.0)
+    }
+}
+
+#[derive(Debug)]
+struct MmF16Op {
+    desc: CustomOpIr,
+    n: usize,
+}
+
+impl Operation<Rt> for MmF16Op {
+    fn execute(&self, handles: &mut HandleContainer<Handle>) {
+        let ([lhs, rhs], [out]) = self.desc.as_fixed();
+        let lhs = into_contiguous(handles.get_float_tensor::<Inner>(lhs));
+        let rhs = into_contiguous(handles.get_int_tensor::<Inner>(rhs));
+        let (m, k) = (lhs.shape.dims[0], lhs.shape.dims[1]);
+        let n = self.n;
+        let n_u32 = rhs.shape.dims[1];
+        let client = lhs.client.clone();
+        let buf = client.empty(m * n * core::mem::size_of::<f32>());
+        let res = CubeTensor::new_contiguous(
+            client.clone(),
+            lhs.device.clone(),
+            Shape::from(vec![m, n]),
+            buf.clone(),
+            DType::F32,
+        );
+        if m == 0 || n == 0 || k == 0 {
+            handles.register_float_tensor::<Inner>(&out.id, res);
+            return;
+        }
+        let info = param_buffer([m as u32, k as u32, n as u32, n_u32 as u32, 0], |b| client.create(b));
+        let c = if m == 1 {
+            CFG_SMALL
+        } else if m >= BIG_ROWS {
+            CFG_BIG
+        } else {
+            CFG
+        };
+        let count = CubeCount::Static(
+            (n as u32).div_ceil(4 * c.vecs * c.wg_x),
+            (m as u32).div_ceil(c.rows * c.wg_y),
+            1,
+        );
+        client.execute(
+            Box::new(SourceKernel::new(MmF16Kernel(c), CubeDim::new(c.wg_x, c.wg_y, 1))),
+            count,
+            Bindings::new().with_buffers(vec![
+                lhs.handle.binding(),
+                rhs.handle.binding(),
+                buf.binding(),
+                info.binding(),
+            ]),
+        );
+        handles.register_float_tensor::<Inner>(&out.id, res);
+    }
+}
+
+/// `[m, k] f32 x [k, n_u32] packed-f16 -> [m, n] f32` on the GPU backend.
+pub(crate) fn matmul_f16_rhs_dyn<B: burn::tensor::backend::Backend>(
+    a: Tensor<B, 2>,
+    b_packed: Tensor<B, 2, Int>,
+    out_dim: usize,
+) -> Tensor<B, 2> {
+    let a: Box<dyn Any> = Box::new(a);
+    let b: Box<dyn Any> = Box::new(b_packed);
+    let a = *a.downcast::<Tensor<Gpu, 2>>().expect("matmul_f16_rhs_dyn: Gpu backend");
+    let b = *b.downcast::<Tensor<Gpu, 2, Int>>().expect("matmul_f16_rhs_dyn: Gpu backend");
+    let [m, _k] = a.dims();
+    let TensorPrimitive::Float(lhs) = a.into_primitive() else {
+        unreachable!("float tensor")
+    };
+    let rhs = b.into_primitive();
+    let mut streams = OperationStreams::default();
+    streams.tensor(&lhs);
+    streams.tensor(&rhs);
+    let out = lhs.client.tensor_uninitialized(vec![m, out_dim], DType::F32);
+    let desc = CustomOpIr::new("transcribe_matmul_f16", &[lhs.into_ir(), rhs.into_ir()], &[out.to_ir_out()]);
+    out.client.register(streams, OperationIr::Custom(desc.clone()), MmF16Op { desc, n: out_dim });
+    let r: Box<dyn Any> = Box::new(Tensor::<Gpu, 2>::from_primitive(TensorPrimitive::Float(out)));
+    *r.downcast::<Tensor<B, 2>>().expect("matmul_f16_rhs_dyn: Gpu backend")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_f16_rhs_roundtrips_even_and_odd_out_dim() {
+        for (out_dim, in_dim) in [(6usize, 4usize), (5, 3)] {
+            let w: Vec<f32> = (0..out_dim * in_dim)
+                .map(|i| ((i as f32) - 10.0) * 0.25)
+                .collect();
+            let packed = pack_f16_rhs(&w, out_dim, in_dim);
+            let n_u32 = out_dim.div_ceil(2);
+            assert_eq!(packed.len(), in_dim * n_u32);
+            for k in 0..in_dim {
+                for j in 0..out_dim {
+                    let word = packed[k * n_u32 + j / 2] as u32;
+                    let bits = if j % 2 == 0 { (word & 0xFFFF) as u16 } else { (word >> 16) as u16 };
+                    let got = half::f16::from_bits(bits).to_f32();
+                    assert_eq!(got, w[j * in_dim + k], "k={k} j={j}");
+                }
+                if out_dim % 2 == 1 {
+                    let word = packed[k * n_u32 + n_u32 - 1] as u32;
+                    assert_eq!(word >> 16, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wgsl_f16_generates_unpack2x16float() {
+        for cfg in [CFG_SMALL, CFG, CFG_BIG] {
+            let src = wgsl_f16(cfg);
+            assert!(src.contains("unpack2x16float"));
+            assert!(src.contains("array<u32>"));
+        }
+    }
 }
