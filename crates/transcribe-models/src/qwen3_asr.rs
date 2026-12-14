@@ -231,7 +231,8 @@ impl<B: Backend> Qwen3Decoder<B> {
             });
         }
         let final_norm_w = load_1d(gguf, "dec.output_norm.weight", cfg.hidden, device)?;
-        let host = crate::fast_linear::is_cpu_backend::<B>().then(|| HostNorms {
+        // TRANSCRIBE_QWEN3_TENSOR_DECODER=1 keeps the tensor path on CPU (A/B against the host path).
+        let host = (crate::fast_linear::is_cpu_backend::<B>() && std::env::var_os("TRANSCRIBE_QWEN3_TENSOR_DECODER").is_none()).then(|| HostNorms {
             attn: blocks.iter().map(|b| crate::host_vec(&b.norm_attn_w)).collect(),
             ffn: blocks.iter().map(|b| crate::host_vec(&b.norm_ffn_w)).collect(),
             q: blocks.iter().map(|b| crate::host_vec(&b.attn_q_norm)).collect(),
