@@ -9,7 +9,7 @@ use burn::tensor::Tensor;
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
-    stamp_result, Feature, RunParams, Segment, Session, SessionError, Transcript,
+    Feature, RunParams, Segment, Session, SessionError, Transcript,
 };
 use transcribe_core::tokenizer::Tokenizer;
 
@@ -243,6 +243,36 @@ impl<B: Backend> Session for CanaryQwen<B> {
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
+        self.run_batch(&[audio], params).pop().unwrap_or_else(|| Err(SessionError::Other("canary_qwen: no result".into())))
+    }
+
+    fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
+        let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
+        let eos = self.hp.eos_token_id;
+        crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos, &self.device)
+            .into_iter()
+            .map(|r| {
+                let (seq, (duration, t0)) = r?;
+                let text = self.tok.decode(&seq.generated).trim().to_string();
+                let mut tr = Transcript::new(text.clone());
+                tr.language = Some("en".into());
+                if !text.is_empty() {
+                    tr.segments.push(Segment { start: 0.0, end: duration, text, words: Vec::new(), speaker: None });
+                }
+                tr.decode_secs = t0.elapsed().as_secs_f64();
+                if tr.decode_secs > 0.0 {
+                    tr.tokens_per_second = seq.generated.len() as f64 / tr.decode_secs;
+                }
+                Ok(tr)
+            })
+            .collect()
+    }
+}
+
+impl<B: Backend> CanaryQwen<B> {
+    /// Encoder, prompt and prefill of one clip.
+    #[allow(clippy::type_complexity)]
+    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (f64, std::time::Instant)), SessionError> {
         if audio.is_empty() {
             return Err(SessionError::Other("canary_qwen: empty audio".into()));
         }
@@ -264,64 +294,30 @@ impl<B: Backend> Session for CanaryQwen<B> {
             }
         }
 
-        let mut n_generated = 0usize;
-        let mut tr = stamp_result(
-            || {
-                let audio_emb =
-                    self.encoder.encode(&mel_buf, mel_res.n_mels, mel_frames, &self.device);
-                let [t_enc, _] = audio_emb.dims();
+        let t0 = std::time::Instant::now();
+        let audio_emb =
+            self.encoder.encode(&mel_buf, mel_res.n_mels, mel_frames, &self.device);
+        let [t_enc, _] = audio_emb.dims();
 
-                let pref_emb = self.decoder.embed_ids(&self.prompt_prefix_ids, &self.device);
-                let suff_emb = self.decoder.embed_ids(&self.prompt_suffix_ids, &self.device);
-                let prompt_emb = Tensor::cat(vec![pref_emb, audio_emb, suff_emb], 0);
-                let t_prompt = self.prompt_prefix_ids.len() + t_enc + self.prompt_suffix_ids.len();
-                if t_prompt >= self.hp.dec_max_position {
-                    return Err(SessionError::Other(format!(
-                        "canary_qwen: prompt len {t_prompt} exceeds max_position {}",
-                        self.hp.dec_max_position
-                    )));
-                }
-
-                let mut kv_cache = KvCache::new(self.hp.dec_n_layers);
-                let max_new = params
-                    .max_tokens
-                    .unwrap_or(K_GEN_RESERVE)
-                    .min(self.hp.dec_max_position.saturating_sub(t_prompt));
-
-                let mut next = self.decode_embeds(prompt_emb, 0, &mut kv_cache)?;
-                let mut generated = Vec::new();
-                let mut n_past = t_prompt;
-                while next != self.hp.eos_token_id && generated.len() < max_new {
-                    generated.push(next);
-                    if generated.len() >= max_new {
-                        break;
-                    }
-                    let emb = self.decoder.embed_ids(&[next], &self.device);
-                    next = self.decode_embeds(emb, n_past, &mut kv_cache)?;
-                    n_past += 1;
-                }
-                n_generated = generated.len();
-
-                let text = self.tok.decode(&generated).trim().to_string();
-                let duration = audio.len() as f64 / self.hp.fe_sample_rate as f64;
-                let mut tr = Transcript::new(text.clone());
-                tr.language = Some("en".into());
-                if !text.is_empty() {
-                    tr.segments.push(Segment {
-                        start: 0.0,
-                        end: duration,
-                        text,
-                        words: Vec::new(),
-                        speaker: None,
-                    });
-                }
-                Ok(tr)
-            },
-            0,
-        )?;
-        if tr.decode_secs > 0.0 {
-            tr.tokens_per_second = n_generated as f64 / tr.decode_secs;
+        let pref_emb = self.decoder.embed_ids(&self.prompt_prefix_ids, &self.device);
+        let suff_emb = self.decoder.embed_ids(&self.prompt_suffix_ids, &self.device);
+        let prompt_emb = Tensor::cat(vec![pref_emb, audio_emb, suff_emb], 0);
+        let t_prompt = self.prompt_prefix_ids.len() + t_enc + self.prompt_suffix_ids.len();
+        if t_prompt >= self.hp.dec_max_position {
+            return Err(SessionError::Other(format!(
+                "canary_qwen: prompt len {t_prompt} exceeds max_position {}",
+                self.hp.dec_max_position
+            )));
         }
-        Ok(tr)
+
+        let mut kv_cache = KvCache::new(self.hp.dec_n_layers);
+        let max_new = params
+            .max_tokens
+            .unwrap_or(K_GEN_RESERVE)
+            .min(self.hp.dec_max_position.saturating_sub(t_prompt));
+
+        let next = self.decode_embeds(prompt_emb, 0, &mut kv_cache)?;
+        let seq = crate::qwen3_asr::BatchSeq { kv: kv_cache, pos: t_prompt, next, generated: Vec::new(), max_new };
+        Ok((seq, (audio.len() as f64 / self.hp.fe_sample_rate as f64, t0)))
     }
 }

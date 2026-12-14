@@ -166,6 +166,50 @@ impl<B: Backend> KvCache<B> {
 /// Query rows up to which the host decoder attends row by row instead of by GEMM.
 const SMALL_T: usize = 16;
 
+/// [`Qwen3Decoder::greedy_batch`] over clips prepared one by one (encoded
+/// and prefilled), keeping each clip's context `P` and preparation error.
+pub(crate) fn decode_prepared<D: Backend, P>(
+    decoder: &Qwen3Decoder<D>,
+    prepared: Vec<Result<(BatchSeq<D>, P), SessionError>>,
+    embed_mult: f32,
+    stop: &dyn Fn(i32) -> bool,
+    device: &D::Device,
+) -> Vec<Result<(BatchSeq<D>, P), SessionError>> {
+    let (mut seqs, mut ctx, mut out) = (Vec::new(), Vec::new(), Vec::with_capacity(prepared.len()));
+    for p in prepared {
+        match p {
+            Ok((s, c)) => {
+                seqs.push(s);
+                ctx.push(c);
+                out.push(None);
+            }
+            Err(e) => out.push(Some(Err(e))),
+        }
+    }
+    if let Err(e) = decoder.greedy_batch(&mut seqs, embed_mult, stop, device) {
+        return out.into_iter().map(|_| Err(SessionError::Other(e.to_string()))).collect();
+    }
+    let mut done = seqs.into_iter().zip(ctx);
+    out.into_iter().map(|r| r.unwrap_or_else(|| Ok(done.next().expect("one sequence per prepared clip")))).collect()
+}
+
+/// Rows `t` of one sequence at `pos_start`, with its cache (host forward).
+struct Span<'a, B: Backend> {
+    kv: &'a mut KvCache<B>,
+    pos_start: usize,
+    t: usize,
+}
+
+/// A prefilled sequence for [`Qwen3Decoder::greedy_batch`]: `next` is the
+/// token to feed at position `pos`; `generated` collects the fed tokens.
+pub(crate) struct BatchSeq<B: Backend> {
+    pub kv: KvCache<B>,
+    pub pos: usize,
+    pub next: i32,
+    pub generated: Vec<i32>,
+    pub max_new: usize,
+}
+
 pub(crate) fn rms_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B, 2> {
     let ms = x.clone().powf_scalar(2.0).mean_dim(1);
     let inv = (ms + eps).sqrt().recip();
@@ -310,30 +354,43 @@ impl<B: Backend> Qwen3Decoder<B> {
 
     /// CPU forward over host slices (see [`HostKvLayer`]); same maths as the tensor path.
     fn forward_host_logits(&self, host: &HostNorms, x: &[f32], pos_start: usize, kv: &mut KvCache<B>, ffn_scale: Option<&[Vec<f32>]>, all_rows: bool) -> Vec<f32> {
+        let t = x.len() / self.cfg.hidden;
+        self.forward_host_spans(host, x, &mut [Span { kv, pos_start, t }], ffn_scale, all_rows)
+    }
+
+    /// CPU forward of several sequences at once (see [`HostKvLayer`]): `x`
+    /// holds each span's rows in order, every linear runs once over all rows,
+    /// and each span attends to its own cache. Returns logits for every row
+    /// (`all_rows`) or for the last row of each span.
+    fn forward_host_spans(&self, host: &HostNorms, x: &[f32], spans: &mut [Span<'_, B>], ffn_scale: Option<&[Vec<f32>]>, all_rows: bool) -> Vec<f32> {
         use crate::voxtral::{rms_norm_rows, softmax_row};
         use rayon::prelude::*;
         let (dh, n_heads, n_kv, hd) = (self.cfg.hidden, self.cfg.n_heads, self.cfg.n_kv_heads, self.cfg.head_dim);
-        let t = x.len() / dh;
+        let t_all = x.len() / dh;
+        debug_assert_eq!(t_all, spans.iter().map(|s| s.t).sum::<usize>());
         let n_rep = n_heads / n_kv;
         let scale = self.cfg.variant.attn_scale.unwrap_or(1.0 / (hd as f32).sqrt());
         let res = self.cfg.variant.residual_mult;
         let eps = self.cfg.rms_norm_eps;
         let window = self.cfg.variant.sliding_window.unwrap_or(usize::MAX);
-        let seq = pos_start + t;
-        if kv.host.is_empty() {
-            kv.host = (0..self.cfg.n_layers)
-                .map(|_| HostKvLayer { k: vec![Vec::new(); n_kv], v: vec![Vec::new(); n_kv], start: 0, hd })
-                .collect();
+        for sp in spans.iter_mut() {
+            if sp.kv.host.is_empty() {
+                sp.kv.host = (0..self.cfg.n_layers)
+                    .map(|_| HostKvLayer { k: vec![Vec::new(); n_kv], v: vec![Vec::new(); n_kv], start: 0, hd })
+                    .collect();
+            }
         }
         let half = hd / 2;
-        let mut cos = Vec::with_capacity(t * half);
-        let mut sin = Vec::with_capacity(t * half);
-        for p in 0..t {
-            let pos = (pos_start + p) as f64;
-            for inv in &host.rope_inv_freq {
-                let angle = pos * inv;
-                cos.push(angle.cos() as f32);
-                sin.push(angle.sin() as f32);
+        let mut cos = Vec::with_capacity(t_all * half);
+        let mut sin = Vec::with_capacity(t_all * half);
+        for sp in spans.iter() {
+            for p in 0..sp.t {
+                let pos = (sp.pos_start + p) as f64;
+                for inv in &host.rope_inv_freq {
+                    let angle = pos * inv;
+                    cos.push(angle.cos() as f32);
+                    sin.push(angle.sin() as f32);
+                }
             }
         }
         let rope = |v: &mut [f32], heads: usize| {
@@ -352,96 +409,102 @@ impl<B: Backend> Qwen3Decoder<B> {
 
         let mut x = x.to_vec();
         for (il, blk) in self.blocks.iter().enumerate() {
-            let cache = &mut kv.host[il];
             let y = rms_norm_rows(&x, dh, &host.attn[il], eps);
-            let mut q = blk.attn_q.forward_host(&y, t);
-            let mut k = blk.attn_k.forward_host(&y, t);
+            let mut q = blk.attn_q.forward_host(&y, t_all);
+            let mut k = blk.attn_k.forward_host(&y, t_all);
             if !host.q[il].is_empty() {
                 q = rms_norm_rows(&q, hd, &host.q[il], eps);
                 k = rms_norm_rows(&k, hd, &host.k[il], eps);
             }
-            let v = blk.attn_v.forward_host(&y, t);
+            let v = blk.attn_v.forward_host(&y, t_all);
             rope(&mut q, n_heads);
             rope(&mut k, n_kv);
-            for g in 0..n_kv {
-                for p in 0..t {
-                    let o = (p * n_kv + g) * hd;
-                    cache.k[g].extend_from_slice(&k[o..o + hd]);
-                    cache.v[g].extend_from_slice(&v[o..o + hd]);
-                }
-            }
-
-            // Stored keys cover absolute positions `base..seq`.
-            let base = cache.start;
-            let n = seq - base;
-            let mut attn = vec![0.0f32; t * n_heads * hd];
-            if t <= SMALL_T {
-                // Decode steps and speculative verification: per query row, each
-                // KV group's visible keys against its n_rep heads (no GEMM forks).
-                let mut scratch = vec![0.0f32; 2 * n_rep * n];
-                for p in 0..t {
-                    let a = pos_start + p + 1; // keys at absolute < a are causal
-                    let (lo, hi) = (a.saturating_sub(window).max(base) - base, a - base);
-                    for g in 0..n_kv {
-                        let span = (p * n_heads + g * n_rep) * hd..(p * n_heads + (g + 1) * n_rep) * hd;
-                        crate::fast_ops::attend_shared_kv(
-                            &q[span.clone()],
-                            &cache.k[g][lo * hd..hi * hd],
-                            &cache.v[g][lo * hd..hi * hd],
-                            hd,
-                            scale,
-                            &mut scratch,
-                            &mut attn[span],
-                        );
+            let mut attn = vec![0.0f32; t_all * n_heads * hd];
+            let mut r0 = 0;
+            for sp in spans.iter_mut() {
+                let (t, pos_start) = (sp.t, sp.pos_start);
+                let seq = pos_start + t;
+                let cache = &mut sp.kv.host[il];
+                for g in 0..n_kv {
+                    for p in r0..r0 + t {
+                        let o = (p * n_kv + g) * hd;
+                        cache.k[g].extend_from_slice(&k[o..o + hd]);
+                        cache.v[g].extend_from_slice(&v[o..o + hd]);
                     }
                 }
-            } else {
-                let heads: Vec<Vec<f32>> = (0..n_heads)
-                    .into_par_iter()
-                    .map(|h| {
-                        let (kg, vg) = (&cache.k[h / n_rep], &cache.v[h / n_rep]);
-                        let mut qh = Vec::with_capacity(t * hd);
+                // Stored keys cover absolute positions `base..seq`.
+                let base = cache.start;
+                let n = seq - base;
+                let (q, attn) = (&q[r0 * n_heads * hd..(r0 + t) * n_heads * hd], &mut attn[r0 * n_heads * hd..(r0 + t) * n_heads * hd]);
+                if t <= SMALL_T {
+                    // Decode steps and speculative verification: per query row, each
+                    // KV group's visible keys against its n_rep heads (no GEMM forks).
+                    let mut scratch = vec![0.0f32; 2 * n_rep * n];
+                    for p in 0..t {
+                        let a = pos_start + p + 1; // keys at absolute < a are causal
+                        let (lo, hi) = (a.saturating_sub(window).max(base) - base, a - base);
+                        for g in 0..n_kv {
+                            let span = (p * n_heads + g * n_rep) * hd..(p * n_heads + (g + 1) * n_rep) * hd;
+                            crate::fast_ops::attend_shared_kv(
+                                &q[span.clone()],
+                                &cache.k[g][lo * hd..hi * hd],
+                                &cache.v[g][lo * hd..hi * hd],
+                                hd,
+                                scale,
+                                &mut scratch,
+                                &mut attn[span],
+                            );
+                        }
+                    }
+                } else {
+                    let heads: Vec<Vec<f32>> = (0..n_heads)
+                        .into_par_iter()
+                        .map(|h| {
+                            let (kg, vg) = (&cache.k[h / n_rep], &cache.v[h / n_rep]);
+                            let mut qh = Vec::with_capacity(t * hd);
+                            for p in 0..t {
+                                let o = (p * n_heads + h) * hd;
+                                qh.extend_from_slice(&q[o..o + hd]);
+                            }
+                            let mut scores = crate::fast_linear::matmul_f32_f32_cpu(&qh, t, hd, kg, n, None);
+                            for (p, row) in scores.chunks_exact_mut(n).enumerate() {
+                                let a = pos_start + p + 1; // keys at absolute < a are causal
+                                let (lo, hi) = (a.saturating_sub(window).max(base) - base, a - base);
+                                for sc in &mut row[lo..hi] {
+                                    *sc *= scale;
+                                }
+                                softmax_row(&mut row[lo..hi]);
+                                row[..lo].fill(0.0);
+                                row[hi..].fill(0.0);
+                            }
+                            let mut vt = vec![0.0f32; hd * n];
+                            for (j, vr) in vg.chunks_exact(hd).enumerate() {
+                                for (d, &vv) in vr.iter().enumerate() {
+                                    vt[d * n + j] = vv;
+                                }
+                            }
+                            crate::fast_linear::matmul_f32_f32_cpu(&scores, t, n, &vt, hd, None)
+                        })
+                        .collect();
+                    for (h, oh) in heads.iter().enumerate() {
                         for p in 0..t {
                             let o = (p * n_heads + h) * hd;
-                            qh.extend_from_slice(&q[o..o + hd]);
+                            attn[o..o + hd].copy_from_slice(&oh[p * hd..(p + 1) * hd]);
                         }
-                        let mut scores = crate::fast_linear::matmul_f32_f32_cpu(&qh, t, hd, kg, n, None);
-                        for (p, row) in scores.chunks_exact_mut(n).enumerate() {
-                            let a = pos_start + p + 1; // keys at absolute < a are causal
-                            let (lo, hi) = (a.saturating_sub(window).max(base) - base, a - base);
-                            for sc in &mut row[lo..hi] {
-                                *sc *= scale;
-                            }
-                            softmax_row(&mut row[lo..hi]);
-                            row[..lo].fill(0.0);
-                            row[hi..].fill(0.0);
-                        }
-                        let mut vt = vec![0.0f32; hd * n];
-                        for (j, vr) in vg.chunks_exact(hd).enumerate() {
-                            for (d, &vv) in vr.iter().enumerate() {
-                                vt[d * n + j] = vv;
-                            }
-                        }
-                        crate::fast_linear::matmul_f32_f32_cpu(&scores, t, n, &vt, hd, None)
-                    })
-                    .collect();
-                for (h, oh) in heads.iter().enumerate() {
-                    for p in 0..t {
-                        let o = (p * n_heads + h) * hd;
-                        attn[o..o + hd].copy_from_slice(&oh[p * hd..(p + 1) * hd]);
                     }
                 }
-            }
-            // Keep at most 2W keys (amortized trim): the next call needs the last W-1.
-            if window != usize::MAX && n > 2 * window {
-                let drop = n - window;
-                for g in 0..n_kv {
-                    cache.k[g].drain(..drop * hd);
-                    cache.v[g].drain(..drop * hd);
+                // Keep at most 2W keys (amortized trim): the next call needs the last W-1.
+                if window != usize::MAX && n > 2 * window {
+                    let drop = n - window;
+                    for g in 0..n_kv {
+                        cache.k[g].drain(..drop * hd);
+                        cache.v[g].drain(..drop * hd);
+                    }
+                    cache.start += drop;
                 }
-                cache.start += drop;
+                r0 += t;
             }
-            let o = blk.attn_o.forward_host(&attn, t);
+            let o = blk.attn_o.forward_host(&attn, t_all);
             for (xv, ov) in x.iter_mut().zip(&o) {
                 *xv += ov * res;
             }
@@ -452,27 +515,89 @@ impl<B: Backend> Qwen3Decoder<B> {
                     row.iter_mut().zip(&sc[il]).for_each(|(v, s)| *v *= s);
                 }
             }
-            let mut gate = blk.ffn_gate.forward_host(&y, t);
-            let up = blk.ffn_up.forward_host(&y, t);
+            let mut gate = blk.ffn_gate.forward_host(&y, t_all);
+            let up = blk.ffn_up.forward_host(&y, t_all);
             let act = |(g, &u): (&mut f32, &f32)| *g = *g / (1.0 + (-*g).exp()) * u;
             if gate.len() >= (1 << 16) {
                 gate.par_iter_mut().zip(up.par_iter()).for_each(act);
             } else {
                 gate.iter_mut().zip(up.iter()).for_each(act);
             }
-            let ffn = blk.ffn_down.forward_host(&gate, t);
+            let ffn = blk.ffn_down.forward_host(&gate, t_all);
             for (xv, fv) in x.iter_mut().zip(&ffn) {
                 *xv += fv * res;
             }
         }
-        let rows = if all_rows { &x[..] } else { &x[(t - 1) * dh..] };
-        let normed = rms_norm_rows(rows, dh, &host.last, eps);
+        let rows: Vec<f32> = if all_rows {
+            x
+        } else {
+            let mut last = Vec::with_capacity(spans.len() * dh);
+            let mut r = 0;
+            for sp in spans.iter() {
+                r += sp.t;
+                last.extend_from_slice(&x[(r - 1) * dh..r * dh]);
+            }
+            last
+        };
+        let normed = rms_norm_rows(&rows, dh, &host.last, eps);
         let mut logits = self.lm.head.forward_host(&normed, rows.len() / dh);
         let div = self.cfg.variant.logits_div;
         if div != 1.0 {
             logits.iter_mut().for_each(|v| *v /= div);
         }
         logits
+    }
+
+    /// Lockstep greedy decode of prefilled sequences: each step feeds every
+    /// live sequence's last token as one row of the shared products, so on
+    /// the CPU a step for N sequences costs about what one costs (decoder
+    /// steps are bound by reading the weights). A sequence stops at
+    /// `stop(token)` or after `max_new` tokens; `embed_mult` scales the token
+    /// embeddings (Granite). Off the CPU it steps the sequences one by one.
+    pub fn greedy_batch(&self, seqs: &mut [BatchSeq<B>], embed_mult: f32, stop: &dyn Fn(i32) -> bool, device: &B::Device) -> Result<(), SessionError> {
+        let vocab = self.cfg.vocab_size;
+        loop {
+            let live: Vec<usize> = (0..seqs.len()).filter(|&i| !stop(seqs[i].next) && seqs[i].generated.len() < seqs[i].max_new).collect();
+            if live.is_empty() {
+                return Ok(());
+            }
+            for &i in &live {
+                let tok = seqs[i].next;
+                seqs[i].generated.push(tok);
+            }
+            let ids: Vec<i32> = live.iter().map(|&i| seqs[i].next).collect();
+            let mut x = self.embed_ids(&ids, device);
+            if embed_mult != 1.0 {
+                x = x * embed_mult;
+            }
+            match &self.host {
+                Some(host) => {
+                    let xs = crate::host_vec(&x);
+                    let mut spans: Vec<Span<'_, B>> = Vec::with_capacity(live.len());
+                    let mut li = live.iter().peekable();
+                    for (i, s) in seqs.iter_mut().enumerate() {
+                        if li.peek() == Some(&&i) {
+                            li.next();
+                            spans.push(Span { kv: &mut s.kv, pos_start: s.pos, t: 1 });
+                        }
+                    }
+                    let logits = self.forward_host_spans(host, &xs, &mut spans, None, false);
+                    drop(spans);
+                    for (j, &i) in live.iter().enumerate() {
+                        seqs[i].next = argmax_f32(&logits[j * vocab..(j + 1) * vocab]);
+                        seqs[i].pos += 1;
+                    }
+                }
+                None => {
+                    for (j, &i) in live.iter().enumerate() {
+                        let row = x.clone().slice([j..j + 1, 0..self.cfg.hidden]);
+                        let s = &mut seqs[i];
+                        s.next = argmax_f32(&self.forward_last_logits(row, s.pos, &mut s.kv, device)?);
+                        s.pos += 1;
+                    }
+                }
+            }
+        }
     }
 
     /// Forward a sequence `[T, hidden]` starting at `pos_start`, updating `kv`.
@@ -1106,6 +1231,45 @@ impl<B: Backend> Session for Qwen3Asr<B> {
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
+        self.run_batch(&[audio], params).pop().unwrap_or_else(|| Err(SessionError::Other("qwen3_asr: no result".into())))
+    }
+
+    fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
+        // Encode and prefill each clip, then decode the prefilled ones together.
+        let prepared = audios.iter().map(|a| self.prepare(a, params).map(|p| (p.seq, (p.user_lang, p.dur, p.t0)))).collect();
+        let (eos, im_end) = (self.hp.eos_token_id, self.chat.im_end);
+        decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos || t == im_end, &self.dec_device)
+            .into_iter()
+            .map(|r| {
+                let (seq, (user_lang, dur, t0)) = r?;
+                let raw = self.tok.decode(&seq.generated);
+                let (text, detected) = parse_qwen3_output(&raw, user_lang);
+                let mut tr = Transcript::new(text.clone());
+                tr.language = detected;
+                if !text.is_empty() {
+                    tr.segments.push(Segment { start: 0.0, end: dur, text, words: Vec::new(), speaker: None });
+                }
+                tr.decode_secs = t0.elapsed().as_secs_f64();
+                if tr.decode_secs > 0.0 {
+                    tr.tokens_per_second = seq.generated.len() as f64 / tr.decode_secs;
+                }
+                Ok(tr)
+            })
+            .collect()
+    }
+}
+
+/// A clip encoded and prefilled, ready for [`Qwen3Decoder::greedy_batch`].
+struct Prepared {
+    seq: BatchSeq<Cpu>,
+    user_lang: bool,
+    dur: f64,
+    t0: Instant,
+}
+
+impl<B: Backend> Qwen3Asr<B> {
+    /// Encoder, prompt and prefill of one clip.
+    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<Prepared, SessionError> {
         if audio.is_empty() {
             return Err(SessionError::Other("qwen3_asr: empty audio".into()));
         }
@@ -1179,7 +1343,7 @@ impl<B: Backend> Session for Qwen3Asr<B> {
 
                 let mut kv = KvCache::new(self.decoder.cfg.n_layers);
                 let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &self.dec_device)?;
-                let mut next_tok = argmax_f32(&logits);
+                let next_tok = argmax_f32(&logits);
 
                 if t_prompt + GEN_RESERVE > self.hp.dec_context {
                     return Err(SessionError::Other(format!(
@@ -1190,38 +1354,12 @@ impl<B: Backend> Session for Qwen3Asr<B> {
                 let max_new = params.max_tokens.unwrap_or_else(|| {
                     decode_budget(t_enc, self.hp.fe_hop_length, self.hp.fe_sample_rate, t_prompt, self.hp.dec_context)
                 });
-                let eos_id = self.hp.eos_token_id;
-                let mut generated = Vec::new();
-                let mut cur_past = t_prompt;
-                while next_tok != eos_id && next_tok != ct.im_end && generated.len() < max_new {
-                    generated.push(next_tok);
-                    let step_emb = self.decoder.embed_ids(&[next_tok], &self.dec_device);
-                    let step_logits =
-                        self.decoder.forward_last_logits(step_emb, cur_past, &mut kv, &self.dec_device)?;
-                    next_tok = argmax_f32(&step_logits);
-                    cur_past += 1;
-                }
-                let n_tokens = generated.len();
-
-                let raw = self.tok.decode(&generated);
-                let (text, detected) = parse_qwen3_output(&raw, user_supplied_lang);
-                let dur = audio.len() as f64 / self.hp.fe_sample_rate as f64;
-                let mut tr = Transcript::new(text.clone());
-                tr.language = detected;
-                if !text.is_empty() {
-                    tr.segments.push(Segment {
-                        start: 0.0,
-                        end: dur,
-                        text,
-                        words: Vec::new(),
-                        speaker: None,
-                    });
-                }
-                tr.decode_secs = t0.elapsed().as_secs_f64();
-                if tr.decode_secs > 0.0 {
-                    tr.tokens_per_second = n_tokens as f64 / tr.decode_secs;
-                }
-                Ok(tr)
+                Ok(Prepared {
+                    seq: BatchSeq { kv, pos: t_prompt, next: next_tok, generated: Vec::new(), max_new },
+                    user_lang: user_supplied_lang,
+                    dur: audio.len() as f64 / self.hp.fe_sample_rate as f64,
+                    t0,
+                })
     }
 }
 

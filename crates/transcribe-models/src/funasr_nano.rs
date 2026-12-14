@@ -405,6 +405,35 @@ impl<B: Backend> Session for FunasrNano<B> {
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
+        self.run_batch(&[audio], params).pop().unwrap_or_else(|| Err(SessionError::Other("funasr_nano: no result".into())))
+    }
+
+    fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
+        let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
+        let (eos, im_end) = (self.hp.eos_token_id, self.im_end);
+        crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos || t == im_end, &self.device)
+            .into_iter()
+            .map(|r| {
+                let (seq, (dur, t0)) = r?;
+                let text = self.tok.decode(&seq.generated);
+                let mut tr = Transcript::new(text.clone());
+                if !text.is_empty() {
+                    tr.segments.push(Segment { start: 0.0, end: dur, text, words: Vec::new(), speaker: None });
+                }
+                tr.decode_secs = t0.elapsed().as_secs_f64();
+                if tr.decode_secs > 0.0 {
+                    tr.tokens_per_second = seq.generated.len() as f64 / tr.decode_secs;
+                }
+                Ok(tr)
+            })
+            .collect()
+    }
+}
+
+impl<B: Backend> FunasrNano<B> {
+    /// Encoder, adaptor, prompt and prefill of one clip.
+    #[allow(clippy::type_complexity)]
+    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (f64, Instant)), SessionError> {
         if audio.is_empty() {
             return Err(SessionError::Other("funasr_nano: empty audio".into()));
         }
@@ -492,39 +521,11 @@ impl<B: Backend> Session for FunasrNano<B> {
 
                 let mut kv = KvCache::new(self.decoder.cfg.n_layers);
                 let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &self.device)?;
-                let mut next_tok = argmax_f32(&logits);
+                let next_tok = argmax_f32(&logits);
 
                 let max_new = params.max_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS);
-                let eos_id = self.hp.eos_token_id;
-                let mut generated = Vec::new();
-                let mut cur_past = t_prompt;
-                while next_tok != eos_id && next_tok != self.im_end && generated.len() < max_new {
-                    generated.push(next_tok);
-                    let step_emb = self.decoder.embed_ids(&[next_tok], &self.device);
-                    let step_logits =
-                        self.decoder.forward_last_logits(step_emb, cur_past, &mut kv, &self.device)?;
-                    next_tok = argmax_f32(&step_logits);
-                    cur_past += 1;
-                }
-                let n_tokens = generated.len();
-
-                let text = self.tok.decode(&generated);
-                let dur = audio.len() as f64 / self.hp.fe_sample_rate as f64;
-                let mut tr = Transcript::new(text.clone());
-                if !text.is_empty() {
-                    tr.segments.push(Segment {
-                        start: 0.0,
-                        end: dur,
-                        text,
-                        words: Vec::new(),
-                        speaker: None,
-                    });
-                }
-                tr.decode_secs = t0.elapsed().as_secs_f64();
-                if tr.decode_secs > 0.0 {
-                    tr.tokens_per_second = n_tokens as f64 / tr.decode_secs;
-                }
-                Ok(tr)
+                let seq = crate::qwen3_asr::BatchSeq { kv, pos: t_prompt, next: next_tok, generated: Vec::new(), max_new };
+                Ok((seq, (audio.len() as f64 / self.hp.fe_sample_rate as f64, t0)))
     }
 }
 

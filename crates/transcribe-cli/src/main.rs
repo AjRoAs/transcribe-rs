@@ -110,6 +110,11 @@ struct Cli {
     #[arg(long, global = true)]
     condition_on_prev: bool,
 
+    /// asr: transcribe the files N at a time with `run_batch` (lockstep
+    /// decoding on families that support it). 1 = one by one.
+    #[arg(long, global = true, default_value_t = 1)]
+    batch: usize,
+
     /// Speculative decoding: draft tokens verified per decoder pass
     /// (0 = off; default: the family's, e.g. 1 for voxtral_realtime).
     #[arg(long, global = true)]
@@ -462,6 +467,46 @@ fn main() {
     let mut out_lines = String::new();
 
     let mut n_fail = 0;
+    if cmd == Command::Asr && cli.batch > 1 {
+        for chunk in wav_paths.chunks(cli.batch) {
+            let audios: Vec<Option<Audio>> = chunk
+                .iter()
+                .map(|p| {
+                    Audio::load_16k_mono(p)
+                        .map_err(|e| eprintln!("  {} : decode: {e}", p.display()))
+                        .ok()
+                })
+                .collect();
+            let (paths, clips): (Vec<_>, Vec<&[f32]>) =
+                chunk.iter().zip(&audios).filter_map(|(p, a)| a.as_ref().map(|a| (p, &a.samples[..]))).unzip();
+            n_fail += chunk.len() - clips.len();
+            let mut results = Vec::new();
+            let mut run_secs = 0.0;
+            for _ in 0..repeat {
+                let t_run = Instant::now();
+                results = session.run_batch(&clips, &params);
+                run_secs = t_run.elapsed().as_secs_f64();
+            }
+            for (path, res) in paths.iter().zip(results) {
+                match res {
+                    Ok(tr) => {
+                        println!("{}", tr.text);
+                        out_lines.push_str(&tr.text);
+                        out_lines.push('\n');
+                    }
+                    Err(e) => {
+                        eprintln!("  {} : {e}", path.display());
+                        n_fail += 1;
+                    }
+                }
+            }
+            eprintln!("  batch of {}: {:.3}s", clips.len(), run_secs);
+        }
+        if let Some(out) = &cli.output {
+            let _ = std::fs::write(out, &out_lines);
+        }
+        std::process::exit(if n_fail > 0 { 1 } else { 0 });
+    }
     for path in &wav_paths {
         if cmd == Command::Stream && path.as_os_str() == "-" {
             if let Err(e) = run_stream(session.as_mut(), PcmSource::Stdin(std::io::stdin()), &cli, &params) {

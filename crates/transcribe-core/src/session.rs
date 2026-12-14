@@ -194,6 +194,14 @@ pub trait Session: Send {
     fn arch(&self) -> &'static str;
     /// Transcribe one utterance.
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError>;
+
+    /// Transcribe several clips with one set of parameters, one result per
+    /// clip in order. Families with a shared autoregressive decoder decode
+    /// the clips in lockstep (on the CPU a step for N clips costs about what
+    /// one does); the default runs them one after another.
+    fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
+        audios.iter().map(|a| self.run(a, params)).collect()
+    }
     /// Feature probes (PNC/ITN/diarization/support flags).
     fn supports(&self, feature: Feature) -> bool {
         matches!(feature, Feature::Timestamps | Feature::Prompting)

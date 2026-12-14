@@ -19,7 +19,7 @@ use burn::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::{GgufError, GgufFile};
 use transcribe_core::session::{
-    stamp_result, Feature, RunParams, Segment, Session, SessionError, TimestampKind, Transcript,
+    Feature, RunParams, Segment, Session, SessionError, TimestampKind, Transcript,
 };
 use transcribe_core::tokenizer::Tokenizer;
 
@@ -760,8 +760,52 @@ impl<B: Backend> Session for Moss<B> {
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
+        self.run_batch(&[audio], params).pop().unwrap_or_else(|| Err(SessionError::Other("moss: no result".into())))
+    }
+
+    fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
+        let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
+        let eos = self.hp.eos_token_id as i32;
+        crate::qwen3_asr::decode_prepared(&self.weights.decoder, prepared, 1.0, &|t| t == eos, &self.device)
+            .into_iter()
+            .map(|r| {
+                let (seq, (audio_ms, t0)) = r?;
+                if audio_ms < 0 {
+                    return Ok(Transcript::new(String::new())); // empty clip
+                }
+                let raw = self.tok.decode(&seq.generated);
+                let mut tr = match parse_diarized_transcript(&raw, audio_ms) {
+                    Some((mut segments, full_text)) => {
+                        if matches!(params.timestamps, TimestampKind::None) {
+                            for s in &mut segments {
+                                s.start = 0.0;
+                                s.end = 0.0;
+                            }
+                        }
+                        Transcript { text: full_text, segments, language: None, tokens_per_second: 0.0, decode_secs: 0.0 }
+                    }
+                    None => Transcript::new(raw.trim().to_string()),
+                };
+                tr.decode_secs = t0.elapsed().as_secs_f64();
+                if tr.decode_secs > 0.0 {
+                    tr.tokens_per_second = seq.generated.len() as f64 / tr.decode_secs;
+                }
+                Ok(tr)
+            })
+            .collect()
+    }
+}
+
+impl<B: Backend> Moss<B> {
+    /// Encoder, prompt and prefill of one clip (`audio_ms < 0`: empty clip,
+    /// nothing to decode).
+    #[allow(clippy::type_complexity)]
+    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (i64, std::time::Instant)), SessionError> {
+        let t0 = std::time::Instant::now();
+        let max_new = params.max_tokens.unwrap_or(512);
         if audio.is_empty() {
-            return Ok(Transcript::new(String::new()));
+            let seq = crate::qwen3_asr::BatchSeq { kv: KvCache::new(0), pos: 0, next: self.hp.eos_token_id as i32, generated: Vec::new(), max_new: 0 };
+            return Ok((seq, (-1, t0)));
         }
         let audio_ms = (audio.len() as i64 * 1000) / self.hp.fe_sample_rate as i64;
         let enc_host = self.encode_audio(audio);
@@ -780,46 +824,9 @@ impl<B: Backend> Session for Moss<B> {
 
         let mut cache = KvCache::new(self.hp.dec_n_layers);
         let x0: Tensor<B, 2> = Tensor::from_data(TensorData::new(prompt_emb, [prompt_len, dh]), &self.device);
-        let mut next_id = self.decoder_step(x0, 0, &mut cache)?;
-        let mut pos = prompt_len;
-
-        let max_new = params.max_tokens.unwrap_or(512);
-        let mut generated: Vec<u32> = Vec::new();
-        for _ in 0..max_new {
-            if next_id == self.hp.eos_token_id {
-                break;
-            }
-            generated.push(next_id);
-            let xt = self.weights.decoder.embed_ids(&[next_id.min(i32::MAX as u32) as i32], &self.device);
-            next_id = self.decoder_step(xt, pos, &mut cache)?;
-            pos += 1;
-        }
-
-        let n_tokens = generated.len();
-        let generated_i32: Vec<i32> = generated.iter().map(|&id| id as i32).collect();
-        let raw = self.tok.decode(&generated_i32);
-        stamp_result(
-            || {
-                if let Some((mut segments, full_text)) = parse_diarized_transcript(&raw, audio_ms) {
-                    if matches!(params.timestamps, TimestampKind::None) {
-                        for s in &mut segments {
-                            s.start = 0.0;
-                            s.end = 0.0;
-                        }
-                    }
-                    Ok(Transcript {
-                        text: full_text,
-                        segments,
-                        language: None,
-                        tokens_per_second: 0.0,
-                        decode_secs: 0.0,
-                    })
-                } else {
-                    Ok(Transcript::new(raw.trim().to_string()))
-                }
-            },
-            n_tokens,
-        )
+        let next = self.decoder_step(x0, 0, &mut cache)? as i32;
+        let seq = crate::qwen3_asr::BatchSeq { kv: cache, pos: prompt_len, next, generated: Vec::new(), max_new };
+        Ok((seq, (audio_ms, t0)))
     }
 }
 

@@ -774,6 +774,48 @@ impl<B: Backend> Session for Granite<B> {
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
+        self.run_batch(&[audio], params).pop().unwrap_or_else(|| Err(SessionError::Other("granite: no result".into())))
+    }
+
+    fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
+        let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
+        let eos = self.eos_id;
+        let mult = self.hparams.dec_embedding_multiplier;
+        crate::qwen3_asr::decode_prepared(&self.decoder, prepared, mult, &|t| t == eos, &self.device)
+            .into_iter()
+            .map(|r| {
+                let (seq, (clip_secs, t0)) = r?;
+                let raw_text = self.tok.decode(&seq.generated).trim().to_string();
+                let elapsed = t0.elapsed().as_secs_f64();
+
+
+                let mut tr = if let Some((segs, full)) = split_speaker_turns(&raw_text) {
+                    let mut t = Transcript::new(full);
+                    t.segments = segs;
+                    t
+                } else if let Some((words, clean)) = parse_word_timestamps(&raw_text) {
+                    let mut t = Transcript::new(clean.clone());
+                    t.segments.push(Segment { start: 0.0, end: clip_secs, text: clean, words, speaker: None });
+                    t
+                } else {
+                    let mut t = Transcript::new(raw_text.clone());
+                    if !raw_text.is_empty() {
+                        t.segments.push(Segment { start: 0.0, end: clip_secs, text: raw_text, words: Vec::new(), speaker: None });
+                    }
+                    t
+                };
+                tr.decode_secs = elapsed;
+                tr.tokens_per_second = if elapsed > 0.0 { seq.generated.len() as f64 / elapsed } else { 0.0 };
+                Ok(tr)
+            })
+            .collect()
+    }
+}
+
+impl<B: Backend> Granite<B> {
+    /// Encoder, projector, prompt and prefill of one clip.
+    #[allow(clippy::type_complexity)]
+    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (f64, Instant)), SessionError> {
         if audio.is_empty() {
             return Err(SessionError::Other("granite: empty audio".into()));
         }
@@ -862,46 +904,14 @@ impl<B: Backend> Session for Granite<B> {
         let h = Tensor::cat(vec![prefix_emb, audio_embeds, suffix_emb], 0) * hp.dec_embedding_multiplier;
 
         let mut kv = crate::qwen3_asr::KvCache::new(hp.dec_n_layers);
-        let mut next_tok = crate::qwen3_asr::argmax_f32(&self.decoder.forward_last_logits(h, 0, &mut kv, &self.device)?);
+        let next_tok = crate::qwen3_asr::argmax_f32(&self.decoder.forward_last_logits(h, 0, &mut kv, &self.device)?);
 
         let max_gen = params
             .max_tokens
             .unwrap_or(DEFAULT_MAX_TOKENS)
             .min(hp.dec_max_position_embeddings.saturating_sub(t_prompt));
-        let mut generated = Vec::new();
-        let mut n_past = t_prompt;
-        for _ in 0..max_gen {
-            if next_tok == self.eos_id {
-                break;
-            }
-            generated.push(next_tok);
-            let step_h = self.decoder.embed_ids(&[next_tok], &self.device) * hp.dec_embedding_multiplier;
-            next_tok = crate::qwen3_asr::argmax_f32(&self.decoder.forward_last_logits(step_h, n_past, &mut kv, &self.device)?);
-            n_past += 1;
-        }
-
-        let raw_text = self.tok.decode(&generated).trim().to_string();
-        let elapsed = t0.elapsed().as_secs_f64();
-        let clip_secs = audio.len() as f64 / hp.fe_sample_rate.max(1) as f64;
-
-        let mut tr = if let Some((segs, full)) = split_speaker_turns(&raw_text) {
-            let mut t = Transcript::new(full);
-            t.segments = segs;
-            t
-        } else if let Some((words, clean)) = parse_word_timestamps(&raw_text) {
-            let mut t = Transcript::new(clean.clone());
-            t.segments.push(Segment { start: 0.0, end: clip_secs, text: clean, words, speaker: None });
-            t
-        } else {
-            let mut t = Transcript::new(raw_text.clone());
-            if !raw_text.is_empty() {
-                t.segments.push(Segment { start: 0.0, end: clip_secs, text: raw_text, words: Vec::new(), speaker: None });
-            }
-            t
-        };
-        tr.decode_secs = elapsed;
-        tr.tokens_per_second = if elapsed > 0.0 { generated.len() as f64 / elapsed } else { 0.0 };
-        Ok(tr)
+        let seq = crate::qwen3_asr::BatchSeq { kv, pos: t_prompt, next: next_tok, generated: Vec::new(), max_new: max_gen };
+        Ok((seq, (audio.len() as f64 / hp.fe_sample_rate.max(1) as f64, t0)))
     }
 }
 
