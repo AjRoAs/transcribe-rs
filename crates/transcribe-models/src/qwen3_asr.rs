@@ -20,7 +20,7 @@ use transcribe_core::session::{
 };
 use transcribe_core::tokenizer::Tokenizer;
 
-use crate::sensevoice::{layer_norm_eps, load_1d, load_linear_t};
+use crate::sensevoice::{layer_norm_eps, load_1d};
 
 const ENC_LAYER_NORM_EPS: f32 = 1e-5;
 const DEFAULT_MAX_NEW_TOKENS: usize = 448;
@@ -71,9 +71,9 @@ pub(crate) struct Qwen3DecBlock<B: Backend> {
 
 pub(crate) struct Qwen3Decoder<B: Backend> {
     pub cfg: Qwen3DecConfig,
-    /// Host copy `[vocab_size, hidden]` for O(1) token embedding lookup without duplicating VRAM.
-    pub token_embd_cpu: Vec<f32>,
-    /// Tied LM head (`FastLinear`: F16+Rayon on CPU, contiguous `[hidden, vocab_size]` on GPU).
+    /// Host copy `[vocab_size, hidden]` in f16 for O(1) embedding lookup (half RAM of f32).
+    pub token_embd_cpu: Vec<half::f16>,
+    /// Tied LM head (`FastLinear`: F16/Q4+Rayon on CPU, packed F16 on GPU).
     pub lm_head: crate::fast_linear::FastLinear<B>,
     pub blocks: Vec<Qwen3DecBlock<B>>,
     pub final_norm_w: Tensor<B, 1>,
@@ -196,21 +196,24 @@ impl<B: Backend> Qwen3Decoder<B> {
         layer_prefix: &str,
         device: &B::Device,
     ) -> Result<Self, SessionError> {
-        let (emb_data, ne0, ne1) = gguf.load_matrix("dec.token_embd.weight")?;
-        if ne0 != cfg.hidden || ne1 != cfg.vocab_size {
-            return Err(SessionError::Other(format!(
-                "dec.token_embd.weight: expected [{}, {}], got [{ne0}, {ne1}]",
-                cfg.hidden, cfg.vocab_size
-            )));
-        }
-        let lm_head = crate::fast_linear::FastLinear::from_row_major(
-            &emb_data,
+        let token_embd_cpu = {
+            let (emb_data, ne0, ne1) = gguf.load_matrix("dec.token_embd.weight")?;
+            if ne0 != cfg.hidden || ne1 != cfg.vocab_size {
+                return Err(SessionError::Other(format!(
+                    "dec.token_embd.weight: expected [{}, {}], got [{ne0}, {ne1}]",
+                    cfg.hidden, cfg.vocab_size
+                )));
+            }
+            emb_data.iter().map(|&x| half::f16::from_f32(x)).collect()
+        };
+        let lm_head = crate::fast_linear::FastLinear::load(
+            gguf,
+            "dec.token_embd.weight",
             None,
             cfg.hidden,
             cfg.vocab_size,
             device,
-        );
-        let token_embd_cpu = emb_data;
+        )?;
 
         let q_out = cfg.n_heads * cfg.head_dim;
         let kv_out = cfg.n_kv_heads * cfg.head_dim;
@@ -257,7 +260,7 @@ impl<B: Backend> Qwen3Decoder<B> {
         let mut buf = Vec::with_capacity(ids.len() * h);
         for &id in ids {
             let row = (id.max(0) as usize).min(self.cfg.vocab_size - 1);
-            buf.extend_from_slice(&self.token_embd_cpu[row * h..(row + 1) * h]);
+            buf.extend(self.token_embd_cpu[row * h..(row + 1) * h].iter().map(|v| v.to_f32()));
         }
         Tensor::from_data(TensorData::new(buf, [ids.len(), h]), device)
     }
@@ -530,35 +533,27 @@ struct EncSubsample<B: Backend> {
     conv1_b: Tensor<B, 1>,
     conv2_w: Tensor<B, 4>,
     conv2_b: Tensor<B, 1>,
-    conv_out_w_t: Tensor<B, 2>,
+    conv_out: crate::fast_linear::FastLinear<B>,
 }
 
 struct EncBlock<B: Backend> {
     norm_attn_w: Tensor<B, 1>,
     norm_attn_b: Tensor<B, 1>,
-    attn_q_w_t: Tensor<B, 2>,
-    attn_q_b: Tensor<B, 1>,
-    attn_k_w_t: Tensor<B, 2>,
-    attn_k_b: Tensor<B, 1>,
-    attn_v_w_t: Tensor<B, 2>,
-    attn_v_b: Tensor<B, 1>,
-    attn_out_w_t: Tensor<B, 2>,
-    attn_out_b: Tensor<B, 1>,
+    attn_q: crate::fast_linear::FastLinear<B>,
+    attn_k: crate::fast_linear::FastLinear<B>,
+    attn_v: crate::fast_linear::FastLinear<B>,
+    attn_out: crate::fast_linear::FastLinear<B>,
     norm_ffn_w: Tensor<B, 1>,
     norm_ffn_b: Tensor<B, 1>,
-    fc1_w_t: Tensor<B, 2>,
-    fc1_b: Tensor<B, 1>,
-    fc2_w_t: Tensor<B, 2>,
-    fc2_b: Tensor<B, 1>,
+    fc1: crate::fast_linear::FastLinear<B>,
+    fc2: crate::fast_linear::FastLinear<B>,
 }
 
 struct EncHead<B: Backend> {
     ln_post_w: Tensor<B, 1>,
     ln_post_b: Tensor<B, 1>,
-    proj1_w_t: Tensor<B, 2>,
-    proj1_b: Tensor<B, 1>,
-    proj2_w_t: Tensor<B, 2>,
-    proj2_b: Tensor<B, 1>,
+    proj1: crate::fast_linear::FastLinear<B>,
+    proj2: crate::fast_linear::FastLinear<B>,
 }
 
 const QWEN3_ASR_LANGUAGES: &[(&str, &str)] = &[
@@ -798,7 +793,7 @@ impl<B: Backend> Qwen3Asr<B> {
             conv1_b: load_1d(gguf, "enc.conv.1.bias", ds_h, device)?,
             conv2_w: load_conv2d(gguf, "enc.conv.2.weight", ds_h, ds_h, 3, 3, device)?,
             conv2_b: load_1d(gguf, "enc.conv.2.bias", ds_h, device)?,
-            conv_out_w_t: load_linear_t(gguf, "enc.conv_out.weight", conv_out_in, hp.enc_d_model, device)?,
+            conv_out: crate::fast_linear::FastLinear::load(gguf, "enc.conv_out.weight", None, conv_out_in, hp.enc_d_model, device)?,
         };
 
         let mut enc_blocks = Vec::with_capacity(hp.enc_n_layers);
@@ -808,30 +803,22 @@ impl<B: Backend> Qwen3Asr<B> {
             enc_blocks.push(EncBlock {
                 norm_attn_w: load_1d(gguf, &format!("enc.blocks.{i}.norm_attn.weight"), dm, device)?,
                 norm_attn_b: load_1d(gguf, &format!("enc.blocks.{i}.norm_attn.bias"), dm, device)?,
-                attn_q_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.q.weight"), dm, dm, device)?,
-                attn_q_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.q.bias"), dm, device)?,
-                attn_k_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.k.weight"), dm, dm, device)?,
-                attn_k_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.k.bias"), dm, device)?,
-                attn_v_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.v.weight"), dm, dm, device)?,
-                attn_v_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.v.bias"), dm, device)?,
-                attn_out_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.attn.out.weight"), dm, dm, device)?,
-                attn_out_b: load_1d(gguf, &format!("enc.blocks.{i}.attn.out.bias"), dm, device)?,
+                attn_q: crate::fast_linear::FastLinear::load(gguf, &format!("enc.blocks.{i}.attn.q.weight"), Some(&format!("enc.blocks.{i}.attn.q.bias")), dm, dm, device)?,
+                attn_k: crate::fast_linear::FastLinear::load(gguf, &format!("enc.blocks.{i}.attn.k.weight"), Some(&format!("enc.blocks.{i}.attn.k.bias")), dm, dm, device)?,
+                attn_v: crate::fast_linear::FastLinear::load(gguf, &format!("enc.blocks.{i}.attn.v.weight"), Some(&format!("enc.blocks.{i}.attn.v.bias")), dm, dm, device)?,
+                attn_out: crate::fast_linear::FastLinear::load(gguf, &format!("enc.blocks.{i}.attn.out.weight"), Some(&format!("enc.blocks.{i}.attn.out.bias")), dm, dm, device)?,
                 norm_ffn_w: load_1d(gguf, &format!("enc.blocks.{i}.norm_ffn.weight"), dm, device)?,
                 norm_ffn_b: load_1d(gguf, &format!("enc.blocks.{i}.norm_ffn.bias"), dm, device)?,
-                fc1_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.ffn.fc1.weight"), dm, ff, device)?,
-                fc1_b: load_1d(gguf, &format!("enc.blocks.{i}.ffn.fc1.bias"), ff, device)?,
-                fc2_w_t: load_linear_t(gguf, &format!("enc.blocks.{i}.ffn.fc2.weight"), ff, dm, device)?,
-                fc2_b: load_1d(gguf, &format!("enc.blocks.{i}.ffn.fc2.bias"), dm, device)?,
+                fc1: crate::fast_linear::FastLinear::load(gguf, &format!("enc.blocks.{i}.ffn.fc1.weight"), Some(&format!("enc.blocks.{i}.ffn.fc1.bias")), dm, ff, device)?,
+                fc2: crate::fast_linear::FastLinear::load(gguf, &format!("enc.blocks.{i}.ffn.fc2.weight"), Some(&format!("enc.blocks.{i}.ffn.fc2.bias")), ff, dm, device)?,
             });
         }
 
         let enc_head = EncHead {
             ln_post_w: load_1d(gguf, "enc.ln_post.weight", hp.enc_d_model, device)?,
             ln_post_b: load_1d(gguf, "enc.ln_post.bias", hp.enc_d_model, device)?,
-            proj1_w_t: load_linear_t(gguf, "enc.proj1.weight", hp.enc_d_model, hp.enc_d_model, device)?,
-            proj1_b: load_1d(gguf, "enc.proj1.bias", hp.enc_d_model, device)?,
-            proj2_w_t: load_linear_t(gguf, "enc.proj2.weight", hp.enc_d_model, hp.enc_output_dim, device)?,
-            proj2_b: load_1d(gguf, "enc.proj2.bias", hp.enc_output_dim, device)?,
+            proj1: crate::fast_linear::FastLinear::load(gguf, "enc.proj1.weight", Some("enc.proj1.bias"), hp.enc_d_model, hp.enc_d_model, device)?,
+            proj2: crate::fast_linear::FastLinear::load(gguf, "enc.proj2.weight", Some("enc.proj2.bias"), hp.enc_d_model, hp.enc_output_dim, device)?,
         };
 
         let dec_device = <Cpu as Backend>::Device::default();
@@ -896,9 +883,10 @@ impl<B: Backend> Qwen3Asr<B> {
             w_ds = w;
             // [B, C, F, T] -> [B, T, C, F] -> [B*T, C*F]
             groups.push(
-                x.permute([0, 3, 1, 2])
-                    .reshape([g * w, ds_h * mel_ds3])
-                    .mm(self.enc_subsample.conv_out_w_t.clone()),
+                self.enc_subsample.conv_out.forward(
+                    x.permute([0, 3, 1, 2])
+                        .reshape([g * w, ds_h * mel_ds3]),
+                ),
             );
         }
         let x = if groups.len() == 1 { groups.pop().unwrap() } else { Tensor::cat(groups, 0) }
@@ -921,15 +909,9 @@ impl<B: Backend> Qwen3Asr<B> {
 
         for blk in &self.enc_blocks {
             let xn = layer_norm_eps(x.clone(), &blk.norm_attn_w, &blk.norm_attn_b, ENC_LAYER_NORM_EPS);
-            let q = (xn.clone().mm(blk.attn_q_w_t.clone()) + blk.attn_q_b.clone().unsqueeze::<2>())
-                .reshape([t_enc, nh, hd])
-                .swap_dims(0, 1);
-            let k = (xn.clone().mm(blk.attn_k_w_t.clone()) + blk.attn_k_b.clone().unsqueeze::<2>())
-                .reshape([t_enc, nh, hd])
-                .swap_dims(0, 1);
-            let v = (xn.mm(blk.attn_v_w_t.clone()) + blk.attn_v_b.clone().unsqueeze::<2>())
-                .reshape([t_enc, nh, hd])
-                .swap_dims(0, 1);
+            let q = blk.attn_q.forward(xn.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
+            let k = blk.attn_k.forward(xn.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
+            let v = blk.attn_v.forward(xn).reshape([t_enc, nh, hd]).swap_dims(0, 1);
             let ctx = if win == 0 || t_enc <= win {
                 crate::fast_ops::attention_heads(q, k, v, scale)
             } else {
@@ -945,19 +927,17 @@ impl<B: Backend> Qwen3Asr<B> {
                 }
                 Tensor::cat(parts, 0)
             };
-            let o = ctx.mm(blk.attn_out_w_t.clone()) + blk.attn_out_b.clone().unsqueeze::<2>();
+            let o = blk.attn_out.forward(ctx);
             x = x + o;
 
             let yn = layer_norm_eps(x.clone(), &blk.norm_ffn_w, &blk.norm_ffn_b, ENC_LAYER_NORM_EPS);
-            let y = gelu(yn.mm(blk.fc1_w_t.clone()) + blk.fc1_b.clone().unsqueeze::<2>())
-                .mm(blk.fc2_w_t.clone())
-                + blk.fc2_b.clone().unsqueeze::<2>();
+            let y = blk.fc2.forward(gelu(blk.fc1.forward(yn)));
             x = x + y;
         }
 
         x = layer_norm_eps(x, &self.enc_head.ln_post_w, &self.enc_head.ln_post_b, ENC_LAYER_NORM_EPS);
-        x = gelu(x.mm(self.enc_head.proj1_w_t.clone()) + self.enc_head.proj1_b.clone().unsqueeze::<2>());
-        x.mm(self.enc_head.proj2_w_t.clone()) + self.enc_head.proj2_b.clone().unsqueeze::<2>()
+        x = gelu(self.enc_head.proj1.forward(x));
+        self.enc_head.proj2.forward(x)
     }
 }
 
