@@ -269,10 +269,12 @@ fn load_arch<B: Backend>(gguf: &GgufFile, arch: &str) -> Result<Box<dyn Session>
         "canary" => Ok(Box::new(canary::Canary::<B>::load(gguf, &device)?)),
         "canary_qwen" => Ok(Box::new(canary_qwen::CanaryQwen::<B>::load(gguf, &device)?)),
         "qwen3_asr" => Ok(Box::new(qwen3_asr::Qwen3Asr::<B>::load(gguf, &device)?)),
-        "cohere" => Ok(Box::new(cohere::Cohere::<B>::load(gguf, &device)?)),
+        // transcribe.cpp publishes these families under their `*_asr` / `*_speech*`
+        // names; tensors and `stt.<family>.*` keys are the same.
+        "cohere" | "cohere_asr" => Ok(Box::new(cohere::Cohere::<B>::load(gguf, &device)?)),
         "cohere_v2" => Ok(Box::new(cohere_v2::CohereV2::<B>::load(gguf, &device)?)),
-        "granite" => Ok(Box::new(granite::Granite::<B>::load(gguf, &device)?)),
-        "granite_nar" => Ok(Box::new(granite_nar::GraniteNar::<B>::load(gguf, &device)?)),
+        "granite" | "granite_speech" => Ok(Box::new(granite::Granite::<B>::load(gguf, &device)?)),
+        "granite_nar" | "granite_speech_nar" => Ok(Box::new(granite_nar::GraniteNar::<B>::load(gguf, &device)?)),
         "granite5_ctc" | "granite_speech5_ctc" => Ok(Box::new(granite5_ctc::Granite5Ctc::<B>::load(gguf, &device)?)),
         "sensevoice" => Ok(Box::new(sensevoice::SenseVoice::<B>::load(gguf, &device)?)),
         "funasr_nano" => Ok(Box::new(funasr_nano::FunasrNano::<B>::load(gguf, &device)?)),
