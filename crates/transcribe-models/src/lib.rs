@@ -212,6 +212,40 @@ pub struct LoadOptions {
     /// built-in name rules) merged into the weights at load, each with a
     /// strength (1.0 = as trained). Applied in order.
     pub loras: Vec<(PathBuf, f32)>,
+    /// Precision of the decoder KV caches (the host LLM decoders).
+    pub kv_type: KvType,
+}
+
+/// KV cache precision (`transcribe_kv_type`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KvType {
+    /// f16 when the model's weights are quantized, f32 otherwise (transcribe.cpp's rule).
+    #[default]
+    Auto,
+    F32,
+    F16,
+}
+
+impl KvType {
+    /// Whether the cache is f16 for a model whose weights are (not) quantized.
+    pub fn is_f16(self, quantized_weights: bool) -> bool {
+        match self {
+            KvType::Auto => quantized_weights,
+            KvType::F32 => false,
+            KvType::F16 => true,
+        }
+    }
+}
+
+thread_local! {
+    /// The options of the load in progress on this thread, for components
+    /// that read them while the family constructors run.
+    static LOAD_KV_TYPE: std::cell::Cell<KvType> = const { std::cell::Cell::new(KvType::Auto) };
+}
+
+/// [`LoadOptions::kv_type`] of the load in progress (Auto outside a load).
+pub(crate) fn load_kv_type() -> KvType {
+    LOAD_KV_TYPE.with(|k| k.get())
 }
 
 /// Load a model from a GGUF file onto the given backend.
@@ -245,13 +279,16 @@ pub fn load_model_with(path: &Path, backend: BackendKind, opts: &LoadOptions) ->
             )));
         }
     }
-    match backend {
+    LOAD_KV_TYPE.with(|k| k.set(opts.kv_type));
+    let session = match backend {
         BackendKind::Cpu => load_arch::<Cpu>(&gguf, &arch),
         BackendKind::Gpu => {
             transcribe_core::backend::init_gpu();
             load_arch::<Gpu>(&gguf, &arch)
         }
-    }
+    };
+    LOAD_KV_TYPE.with(|k| k.set(KvType::Auto));
+    session
 }
 
 fn load_arch<B: Backend>(gguf: &GgufFile, arch: &str) -> Result<Box<dyn Session>, SessionError> {

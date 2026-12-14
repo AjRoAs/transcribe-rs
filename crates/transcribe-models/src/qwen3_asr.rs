@@ -13,7 +13,7 @@ use crate::conv2d;
 use burn::tensor::ops::ConvOptions;
 use burn::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
-use transcribe_core::gguf::{GgufError, GgufFile};
+use transcribe_core::gguf::{GgmlType, GgufError, GgufFile};
 use std::time::Instant;
 use transcribe_core::session::{
     Feature, RunParams, Segment, Session, SessionError, Transcript,
@@ -98,6 +98,8 @@ pub(crate) struct Qwen3Decoder<B: Backend> {
     pub cfg: Qwen3DecConfig,
     /// Token embedding + LM head (tied: embedding rows read from the head).
     lm: crate::fast_linear::LmEmbed<B>,
+    /// Host KV cache in f16 (see [`crate::KvType`]).
+    kv_f16: bool,
     pub blocks: Vec<Qwen3DecBlock<B>>,
     pub final_norm_w: Tensor<B, 1>,
     /// Host copies of the norm weights and RoPE frequencies for the CPU path (empty elsewhere).
@@ -119,9 +121,61 @@ struct HostNorms {
 pub(crate) struct HostKvLayer {
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
+    /// The same in half precision when the cache is f16 (`k`/`v` stay empty).
+    k16: Vec<Vec<half::f16>>,
+    v16: Vec<Vec<half::f16>>,
     /// Absolute position of the first stored key (> 0 once a sliding window trimmed it).
     start: usize,
     hd: usize,
+}
+
+impl HostKvLayer {
+    fn new(n_kv: usize, hd: usize, f16: bool) -> Self {
+        let heads = |on: bool| if on { vec![Vec::new(); n_kv] } else { Vec::new() };
+        let heads16 = |on: bool| if on { vec![Vec::new(); n_kv] } else { Vec::new() };
+        HostKvLayer { k: heads(!f16), v: heads(!f16), k16: heads16(f16), v16: heads16(f16), start: 0, hd }
+    }
+
+    fn is_f16(&self) -> bool {
+        !self.k16.is_empty()
+    }
+
+    fn push(&mut self, g: usize, k: &[f32], v: &[f32]) {
+        if self.is_f16() {
+            self.k16[g].extend(k.iter().map(|&x| half::f16::from_f32(x)));
+            self.v16[g].extend(v.iter().map(|&x| half::f16::from_f32(x)));
+        } else {
+            self.k[g].extend_from_slice(k);
+            self.v[g].extend_from_slice(v);
+        }
+    }
+
+    /// Keep elements `from..to` of every head's keys and values.
+    fn keep(&mut self, from: usize, to: usize) {
+        for x in self.k.iter_mut().chain(&mut self.v) {
+            x.truncate(to);
+            x.drain(..from.min(x.len()));
+        }
+        for x in self.k16.iter_mut().chain(&mut self.v16) {
+            x.truncate(to);
+            x.drain(..from.min(x.len()));
+        }
+    }
+
+    /// Head `g`'s keys and values as f32 (a copy for an f16 cache).
+    fn head_f32(&self, g: usize) -> (std::borrow::Cow<'_, [f32]>, std::borrow::Cow<'_, [f32]>) {
+        use std::borrow::Cow;
+        if self.is_f16() {
+            let widen = |x: &[half::f16]| {
+                let mut out = vec![0.0f32; x.len()];
+                crate::fast_ops::f16_to_f32_into(x, &mut out);
+                Cow::Owned(out)
+            };
+            (widen(&self.k16[g]), widen(&self.v16[g]))
+        } else {
+            (Cow::Borrowed(&self.k[g][..]), Cow::Borrowed(&self.v[g][..]))
+        }
+    }
 }
 
 pub(crate) struct KvCache<B: Backend> {
@@ -148,10 +202,7 @@ impl<B: Backend> KvCache<B> {
     pub fn truncate(&mut self, len: usize) {
         for l in &mut self.host {
             let keep = len.saturating_sub(l.start) * l.hd;
-            for (k, v) in l.k.iter_mut().zip(&mut l.v) {
-                k.truncate(keep);
-                v.truncate(keep);
-            }
+            l.keep(0, keep);
         }
         for (layer, &start) in self.layers.iter_mut().zip(&self.starts) {
             if let Some((k, v)) = layer.take() {
@@ -339,9 +390,14 @@ impl<B: Backend> Qwen3Decoder<B> {
                 .map(|k| 1.0 / (cfg.rope_theta as f64).powf((2 * k) as f64 / cfg.head_dim as f64))
                 .collect(),
         });
+        let quantized = gguf
+            .tensor(&format!("{layer_prefix}.0.attn.q.weight"))
+            .is_some_and(|t| !matches!(t.dtype, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16));
+        let kv_f16 = crate::load_kv_type().is_f16(quantized);
         Ok(Qwen3Decoder {
             cfg,
             lm,
+            kv_f16,
             blocks,
             final_norm_w,
             host,
@@ -375,9 +431,7 @@ impl<B: Backend> Qwen3Decoder<B> {
         let window = self.cfg.variant.sliding_window.unwrap_or(usize::MAX);
         for sp in spans.iter_mut() {
             if sp.kv.host.is_empty() {
-                sp.kv.host = (0..self.cfg.n_layers)
-                    .map(|_| HostKvLayer { k: vec![Vec::new(); n_kv], v: vec![Vec::new(); n_kv], start: 0, hd })
-                    .collect();
+                sp.kv.host = (0..self.cfg.n_layers).map(|_| HostKvLayer::new(n_kv, hd, self.kv_f16)).collect();
             }
         }
         let half = hd / 2;
@@ -428,8 +482,7 @@ impl<B: Backend> Qwen3Decoder<B> {
                 for g in 0..n_kv {
                     for p in r0..r0 + t {
                         let o = (p * n_kv + g) * hd;
-                        cache.k[g].extend_from_slice(&k[o..o + hd]);
-                        cache.v[g].extend_from_slice(&v[o..o + hd]);
+                        cache.push(g, &k[o..o + hd], &v[o..o + hd]);
                     }
                 }
                 // Stored keys cover absolute positions `base..seq`.
@@ -439,28 +492,41 @@ impl<B: Backend> Qwen3Decoder<B> {
                 if t <= SMALL_T {
                     // Decode steps and speculative verification: per query row, each
                     // KV group's visible keys against its n_rep heads (no GEMM forks).
-                    let mut scratch = vec![0.0f32; 2 * n_rep * n];
+                    let mut scratch = vec![0.0f32; 2 * n_rep * n + hd];
                     for p in 0..t {
                         let a = pos_start + p + 1; // keys at absolute < a are causal
                         let (lo, hi) = (a.saturating_sub(window).max(base) - base, a - base);
                         for g in 0..n_kv {
                             let span = (p * n_heads + g * n_rep) * hd..(p * n_heads + (g + 1) * n_rep) * hd;
-                            crate::fast_ops::attend_shared_kv(
-                                &q[span.clone()],
-                                &cache.k[g][lo * hd..hi * hd],
-                                &cache.v[g][lo * hd..hi * hd],
-                                hd,
-                                scale,
-                                &mut scratch,
-                                &mut attn[span],
-                            );
+                            if cache.is_f16() {
+                                crate::fast_ops::attend_shared_kv_f16(
+                                    &q[span.clone()],
+                                    &cache.k16[g][lo * hd..hi * hd],
+                                    &cache.v16[g][lo * hd..hi * hd],
+                                    hd,
+                                    scale,
+                                    &mut scratch,
+                                    &mut attn[span],
+                                );
+                            } else {
+                                crate::fast_ops::attend_shared_kv(
+                                    &q[span.clone()],
+                                    &cache.k[g][lo * hd..hi * hd],
+                                    &cache.v[g][lo * hd..hi * hd],
+                                    hd,
+                                    scale,
+                                    &mut scratch,
+                                    &mut attn[span],
+                                );
+                            }
                         }
                     }
                 } else {
+                    let kv32: Vec<_> = (0..n_kv).map(|g| cache.head_f32(g)).collect();
                     let heads: Vec<Vec<f32>> = (0..n_heads)
                         .into_par_iter()
                         .map(|h| {
-                            let (kg, vg) = (&cache.k[h / n_rep], &cache.v[h / n_rep]);
+                            let (kg, vg) = (&kv32[h / n_rep].0[..], &kv32[h / n_rep].1[..]);
                             let mut qh = Vec::with_capacity(t * hd);
                             for p in 0..t {
                                 let o = (p * n_heads + h) * hd;
@@ -496,10 +562,7 @@ impl<B: Backend> Qwen3Decoder<B> {
                 // Keep at most 2W keys (amortized trim): the next call needs the last W-1.
                 if window != usize::MAX && n > 2 * window {
                     let drop = n - window;
-                    for g in 0..n_kv {
-                        cache.k[g].drain(..drop * hd);
-                        cache.v[g].drain(..drop * hd);
-                    }
+                    cache.keep(drop * hd, usize::MAX);
                     cache.start += drop;
                 }
                 r0 += t;

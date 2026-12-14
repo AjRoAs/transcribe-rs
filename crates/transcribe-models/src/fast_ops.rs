@@ -376,25 +376,97 @@ pub(crate) fn attend_shared_kv(q: &[f32], k: &[f32], v: &[f32], hd: usize, scale
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn shared_kv_scores_avx2(q: &[f32], k: &[f32], hd: usize, scale: f32, scores: &mut [f32]) {
-    use std::arch::x86_64::*;
-    let (n_rep, seq) = (q.len() / hd, k.len() / hd);
-    for j in 0..seq {
-        let kr = k.as_ptr().add(j * hd);
-        let mut acc = [_mm256_setzero_ps(); 8];
-        for d in (0..hd).step_by(8) {
-            let kv = _mm256_loadu_ps(kr.add(d));
-            for (r, a) in acc[..n_rep].iter_mut().enumerate() {
-                *a = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(r * hd + d)), kv, *a);
+/// Scores kernel for f32 (`load_ps`) and f16 (`cvtph_ps`) caches.
+macro_rules! shared_kv_scores {
+    ($name:ident, $elem:ty, $feat:literal, $load:expr) => {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = $feat)]
+        unsafe fn $name(q: &[f32], k: &[$elem], hd: usize, scale: f32, scores: &mut [f32]) {
+            use std::arch::x86_64::*;
+            let (n_rep, seq) = (q.len() / hd, k.len() / hd);
+            for j in 0..seq {
+                let kr = k.as_ptr().add(j * hd);
+                let mut acc = [_mm256_setzero_ps(); 8];
+                for d in (0..hd).step_by(8) {
+                    let kv = $load(kr.add(d));
+                    for (r, a) in acc[..n_rep].iter_mut().enumerate() {
+                        *a = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(r * hd + d)), kv, *a);
+                    }
+                }
+                for (r, a) in acc[..n_rep].iter().enumerate() {
+                    let s = _mm_add_ps(_mm256_castps256_ps128(*a), _mm256_extractf128_ps(*a, 1));
+                    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                    let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                    *scores.get_unchecked_mut(r * seq + j) = _mm_cvtss_f32(s) * scale;
+                }
             }
         }
-        for (r, a) in acc[..n_rep].iter().enumerate() {
-            let s = _mm_add_ps(_mm256_castps256_ps128(*a), _mm256_extractf128_ps(*a, 1));
-            let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-            let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
-            *scores.get_unchecked_mut(r * seq + j) = _mm_cvtss_f32(s) * scale;
+    };
+}
+shared_kv_scores!(shared_kv_scores_avx2, f32, "avx2,fma", |p: *const f32| std::arch::x86_64::_mm256_loadu_ps(p));
+shared_kv_scores!(shared_kv_scores_f16_avx2, half::f16, "avx2,fma,f16c", |p: *const half::f16| std::arch::x86_64::_mm256_cvtph_ps(
+    std::arch::x86_64::_mm_loadu_si128(p as *const std::arch::x86_64::__m128i)
+));
+
+/// Widen an f16 row into `dst` (F16C when available).
+pub(crate) fn f16_to_f32_into(src: &[half::f16], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_f16c_fma() && src.len() % 8 == 0 {
+        #[target_feature(enable = "avx2,f16c")]
+        unsafe fn widen(src: &[half::f16], dst: &mut [f32]) {
+            use std::arch::x86_64::*;
+            for i in (0..src.len()).step_by(8) {
+                let v = _mm256_cvtph_ps(_mm_loadu_si128(src.as_ptr().add(i) as *const __m128i));
+                _mm256_storeu_ps(dst.as_mut_ptr().add(i), v);
+            }
+        }
+        // SAFETY: F16C/AVX2 detected; lengths checked by the caller's slices.
+        unsafe { widen(src, &mut dst[..src.len()]) };
+        return;
+    }
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = s.to_f32();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_avx2_f16c_fma() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c"))
+}
+
+/// [`attend_shared_kv`] over an f16 cache (half the bytes per step).
+pub(crate) fn attend_shared_kv_f16(q: &[f32], k: &[half::f16], v: &[half::f16], hd: usize, scale: f32, scratch: &mut [f32], out: &mut [f32]) {
+    let (n_rep, seq) = (q.len() / hd, k.len() / hd);
+    let (scores, rest) = scratch[..2 * n_rep * seq + hd].split_at_mut(n_rep * seq);
+    let (probs, vrow) = rest.split_at_mut(n_rep * seq);
+    let mut vectorized = false;
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_f16c_fma() && n_rep <= 8 && hd % 8 == 0 {
+        // SAFETY: AVX2, FMA and F16C were detected; the slices have the shapes above.
+        unsafe { shared_kv_scores_f16_avx2(q, k, hd, scale, scores) };
+        vectorized = true;
+    }
+    if !vectorized {
+        for (r, qr) in q.chunks_exact(hd).enumerate() {
+            for (j, kr) in k.chunks_exact(hd).enumerate() {
+                scores[r * seq + j] = qr.iter().zip(kr).map(|(a, b)| a * b.to_f32()).sum::<f32>() * scale;
+            }
+        }
+    }
+    for (s, p) in scores.chunks_exact(seq).zip(probs.chunks_exact_mut(seq)) {
+        let max = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let inv = 1.0 / exp_shifted(p, s, max);
+        p.iter_mut().for_each(|x| *x *= inv);
+    }
+    out.fill(0.0);
+    for (j, vr) in v.chunks_exact(hd).enumerate() {
+        f16_to_f32_into(vr, vrow);
+        for (r, o) in out.chunks_exact_mut(hd).enumerate() {
+            let pj = probs[r * seq + j];
+            for (o, &vv) in o.iter_mut().zip(vrow.iter()) {
+                *o += pj * vv;
+            }
         }
     }
 }
@@ -766,6 +838,25 @@ fn conv2d_core(
 mod tests {
     use super::*;
     use transcribe_core::backend::Cpu;
+
+    /// The f16-cache attention equals the f32 one on the same (f16-rounded) keys and values.
+    #[test]
+    fn shared_kv_f16_matches_f32() {
+        for &(n_rep, hd, seq) in &[(4usize, 64usize, 37usize), (2, 128, 5), (1, 16, 1), (8, 64, 200)] {
+            let q = rnd(n_rep * hd, 11);
+            let round = |v: Vec<f32>| v.into_iter().map(|x| half::f16::from_f32(x)).collect::<Vec<_>>();
+            let (k16, v16) = (round(rnd(seq * hd, 12)), round(rnd(seq * hd, 13)));
+            let widen = |v: &[half::f16]| v.iter().map(|x| x.to_f32()).collect::<Vec<f32>>();
+            let (k32, v32) = (widen(&k16), widen(&v16));
+            let mut scratch = vec![0.0f32; 2 * n_rep * seq + hd];
+            let (mut a, mut b) = (vec![0.0f32; n_rep * hd], vec![0.0f32; n_rep * hd]);
+            attend_shared_kv(&q, &k32, &v32, hd, 0.125, &mut scratch, &mut a);
+            attend_shared_kv_f16(&q, &k16, &v16, hd, 0.125, &mut scratch, &mut b);
+            for (x, y) in a.iter().zip(&b) {
+                assert!((x - y).abs() < 1e-5, "n_rep={n_rep} hd={hd} seq={seq}: {x} vs {y}");
+            }
+        }
+    }
 
     /// Masked host attention against a direct softmax over each row's
     /// visible keys (empty rows give zeros).

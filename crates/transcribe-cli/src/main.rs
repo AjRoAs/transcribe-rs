@@ -110,6 +110,10 @@ struct Cli {
     #[arg(long, global = true)]
     condition_on_prev: bool,
 
+    /// Decoder KV cache precision: auto (f16 for quantized weights), f32, f16.
+    #[arg(long, global = true, default_value = "auto")]
+    kv_type: String,
+
     /// asr: transcribe the files N at a time with `run_batch` (lockstep
     /// decoding on families that support it). 1 = one by one.
     #[arg(long, global = true, default_value_t = 1)]
@@ -379,6 +383,15 @@ fn main() {
     }
 
     let mut opts = LoadOptions::default();
+    opts.kv_type = match cli.kv_type.as_str() {
+        "auto" => transcribe_models::KvType::Auto,
+        "f32" => transcribe_models::KvType::F32,
+        "f16" => transcribe_models::KvType::F16,
+        other => {
+            eprintln!("error: --kv-type {other}: auto, f32 o f16");
+            std::process::exit(2);
+        }
+    };
     for spec in &cli.lora {
         // PATH or PATH:STRENGTH (a trailing ":number").
         let (path, strength) = match spec.rsplit_once(':').and_then(|(p, s)| s.parse::<f32>().ok().map(|s| (p, s))) {
