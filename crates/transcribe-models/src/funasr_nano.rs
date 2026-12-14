@@ -234,6 +234,7 @@ impl<B: Backend> FunasrNano<B> {
             vocab_size: req_u32(gguf, "stt.funasr_nano.decoder.vocab_size")?,
             rms_norm_eps: req_f32(gguf, "stt.funasr_nano.decoder.rms_norm_eps")?,
             rope_theta: req_f32(gguf, "stt.funasr_nano.decoder.rope_theta")?,
+            variant: Default::default(),
         };
 
         let frontend = KaldiFbankFrontend::new(KaldiFbankParams {

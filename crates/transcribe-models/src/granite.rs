@@ -220,25 +220,6 @@ impl<B: Backend> LayerNorm<B> {
     }
 }
 
-struct RmsNorm<B: Backend> {
-    w: Tensor<B, 1>,
-    eps: f32,
-}
-
-impl<B: Backend> RmsNorm<B> {
-    fn load(gguf: &GgufFile, name: &str, dim: usize, eps: f32, device: &B::Device) -> Result<Self, SessionError> {
-        Ok(Self {
-            w: Tensor::<B, 1>::from_data(TensorData::new(gguf.load_f32(name)?, [dim]), device),
-            eps,
-        })
-    }
-
-    fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let ms = x.clone().powf_scalar(2.0).mean_dim(1);
-        (x / (ms + self.eps).sqrt()) * self.w.clone().unsqueeze_dim::<2>(0)
-    }
-}
-
 struct EncBlock<B: Backend> {
     norm_ff1: LayerNorm<B>,
     ff1_up: Linear<B>,
@@ -456,131 +437,6 @@ impl<B: Backend> ProjBlock<B> {
     }
 }
 
-struct DecBlock<B: Backend> {
-    norm_attn: RmsNorm<B>,
-    norm_ffn: RmsNorm<B>,
-    attn_q: Linear<B>,
-    attn_k: Linear<B>,
-    attn_v: Linear<B>,
-    attn_o: Linear<B>,
-    ffn_gate: Linear<B>,
-    ffn_up: Linear<B>,
-    ffn_down: Linear<B>,
-}
-
-impl<B: Backend> DecBlock<B> {
-    fn load(gguf: &GgufFile, i: usize, hp: &GraniteHParams, device: &B::Device) -> Result<Self, SessionError> {
-        let h = hp.dec_hidden;
-        let q_out = hp.dec_n_heads * hp.dec_head_dim;
-        let kv_out = hp.dec_n_kv_heads * hp.dec_head_dim;
-        let im = hp.dec_intermediate;
-        let eps = hp.dec_rms_norm_eps;
-        let p = |s: &str| format!("dec.blocks.{i}.{s}");
-        Ok(Self {
-            norm_attn: RmsNorm::load(gguf, &p("norm_attn.weight"), h, eps, device)?,
-            norm_ffn: RmsNorm::load(gguf, &p("norm_ffn.weight"), h, eps, device)?,
-            attn_q: Linear::load(gguf, &p("attn.q.weight"), None, h, q_out, device)?,
-            attn_k: Linear::load(gguf, &p("attn.k.weight"), None, h, kv_out, device)?,
-            attn_v: Linear::load(gguf, &p("attn.v.weight"), None, h, kv_out, device)?,
-            attn_o: Linear::load(gguf, &p("attn.o.weight"), None, q_out, h, device)?,
-            ffn_gate: Linear::load(gguf, &p("ffn.gate.weight"), None, h, im, device)?,
-            ffn_up: Linear::load(gguf, &p("ffn.up.weight"), None, h, im, device)?,
-            ffn_down: Linear::load(gguf, &p("ffn.down.weight"), None, im, h, device)?,
-        })
-    }
-
-    fn forward_causal(
-        &self,
-        x: Tensor<B, 2>,
-        hp: &GraniteHParams,
-        pos_offset: usize,
-        cache: &mut Option<(Tensor<B, 3>, Tensor<B, 3>)>,
-        device: &B::Device,
-    ) -> Tensor<B, 2> {
-        let [t_q, _] = x.dims();
-        let nh = hp.dec_n_heads;
-        let nkv = hp.dec_n_kv_heads;
-        let hd = hp.dec_head_dim;
-        let n_rep = nh / nkv;
-
-        let xn = self.norm_attn.forward(x.clone());
-        let q = self.attn_q.forward_2d(xn.clone()).reshape([t_q, nh, hd]).swap_dims(0, 1);
-        let k = self.attn_k.forward_2d(xn.clone()).reshape([t_q, nkv, hd]).swap_dims(0, 1);
-        let v = self.attn_v.forward_2d(xn).reshape([t_q, nkv, hd]).swap_dims(0, 1);
-
-        let (cos, sin) = rope_neox_slice(pos_offset, t_q, hd, hp.dec_rope_theta, device);
-        let q = apply_rope_neox(q, &cos, &sin);
-        let k = apply_rope_neox(k, &cos, &sin);
-
-        let (k_all, v_all) = match cache.take() {
-            Some((kc, vc)) => (Tensor::cat(vec![kc, k], 1), Tensor::cat(vec![vc, v], 1)),
-            None => (k, v),
-        };
-        *cache = Some((k_all.clone(), v_all.clone()));
-        let [_, t_k, _] = k_all.dims();
-
-        let k_full = repeat_kv(k_all, n_rep);
-        let v_full = repeat_kv(v_all, n_rep);
-
-        let mut scores = q.mm(k_full.swap_dims(1, 2)) * hp.dec_attention_multiplier;
-        if t_q > 1 {
-            let mut mask_v = vec![0.0f32; t_q * t_k];
-            for qi in 0..t_q {
-                let abs_q = pos_offset + qi;
-                for ki in (abs_q + 1)..t_k {
-                    mask_v[qi * t_k + ki] = -1e30;
-                }
-            }
-            let mask = Tensor::<B, 3>::from_data(TensorData::new(mask_v, [1, t_q, t_k]), device);
-            scores = scores + mask;
-        }
-        let attn = softmax(scores, 2).mm(v_full).swap_dims(0, 1).reshape([t_q, nh * hd]);
-        let x = x + self.attn_o.forward_2d(attn) * hp.dec_residual_multiplier;
-
-        let fn_in = self.norm_ffn.forward(x.clone());
-        let ff = silu(self.ffn_gate.forward_2d(fn_in.clone())) * self.ffn_up.forward_2d(fn_in);
-        x + self.ffn_down.forward_2d(ff) * hp.dec_residual_multiplier
-    }
-}
-
-fn rope_neox_slice<B: Backend>(pos_offset: usize, t_len: usize, head_dim: usize, theta: f32, device: &B::Device) -> (Tensor<B, 3>, Tensor<B, 3>) {
-    let half = head_dim / 2;
-    let mut cos_v = Vec::with_capacity(t_len * half);
-    let mut sin_v = Vec::with_capacity(t_len * half);
-    let inv_freq: Vec<f64> = (0..half)
-        .map(|i| 1.0 / (theta as f64).powf((2 * i) as f64 / head_dim as f64))
-        .collect();
-    for p in pos_offset..(pos_offset + t_len) {
-        for &f in &inv_freq {
-            let ang = p as f64 * f;
-            cos_v.push(ang.cos() as f32);
-            sin_v.push(ang.sin() as f32);
-        }
-    }
-    (
-        Tensor::<B, 3>::from_data(TensorData::new(cos_v, [1, t_len, half]), device),
-        Tensor::<B, 3>::from_data(TensorData::new(sin_v, [1, t_len, half]), device),
-    )
-}
-
-fn apply_rope_neox<B: Backend>(x: Tensor<B, 3>, cos: &Tensor<B, 3>, sin: &Tensor<B, 3>) -> Tensor<B, 3> {
-    let [nh, t_len, hd] = x.dims();
-    let half = hd / 2;
-    let x1 = x.clone().slice([0..nh, 0..t_len, 0..half]);
-    let x2 = x.slice([0..nh, 0..t_len, half..hd]);
-    let y1 = x1.clone() * cos.clone() - x2.clone() * sin.clone();
-    let y2 = x2 * cos.clone() + x1 * sin.clone();
-    Tensor::cat(vec![y1, y2], 2)
-}
-
-fn repeat_kv<B: Backend>(x: Tensor<B, 3>, n_rep: usize) -> Tensor<B, 3> {
-    if n_rep == 1 {
-        return x;
-    }
-    let [nkv, t_len, hd] = x.dims();
-    x.unsqueeze_dim::<4>(1).repeat_dim(1, n_rep).reshape([nkv * n_rep, t_len, hd])
-}
-
 fn precompute_pos_rows(ctx: usize, max_pos: usize) -> Vec<i64> {
     let n = 2 * ctx - 1;
     let c = ctx as i64;
@@ -718,10 +574,9 @@ pub struct Granite<B: Backend> {
     prj_linear: Linear<B>,
     prj_in_norm: LayerNorm<B>,
     prj_blocks: Vec<ProjBlock<B>>,
-    /// Token embedding + LM head (tied or `dec.output.weight`).
-    dec_lm: crate::fast_linear::LmEmbed<B>,
-    dec_blocks: Vec<DecBlock<B>>,
-    dec_final_norm: RmsNorm<B>,
+    /// Granite-4 causal LM: the shared Llama-family decoder (host KV cache,
+    /// integer kernels) with Granite's multipliers.
+    decoder: crate::qwen3_asr::Qwen3Decoder<B>,
     device: B::Device,
 }
 
@@ -784,19 +639,29 @@ impl<B: Backend> Granite<B> {
             prj_blocks.push(ProjBlock::load(gguf, i, &hp, device)?);
         }
 
-        let dec_lm = crate::fast_linear::LmEmbed::load(
+        let decoder = crate::qwen3_asr::Qwen3Decoder::load(
             gguf,
-            "dec.token_embd.weight",
-            (!hp.dec_tie_word_embeddings).then_some("dec.output.weight"),
-            hp.dec_hidden,
-            hp.dec_vocab_size,
+            crate::qwen3_asr::Qwen3DecConfig {
+                n_layers: hp.dec_n_layers,
+                hidden: hp.dec_hidden,
+                intermediate: hp.dec_intermediate,
+                n_heads: hp.dec_n_heads,
+                n_kv_heads: hp.dec_n_kv_heads,
+                head_dim: hp.dec_head_dim,
+                vocab_size: hp.dec_vocab_size,
+                rms_norm_eps: hp.dec_rms_norm_eps,
+                rope_theta: hp.dec_rope_theta,
+                variant: crate::qwen3_asr::DecVariant {
+                    qk_norm: false,
+                    attn_scale: Some(hp.dec_attention_multiplier),
+                    residual_mult: hp.dec_residual_multiplier,
+                    logits_div: if hp.dec_logits_scaling > 0.0 { hp.dec_logits_scaling } else { 1.0 },
+                    head: (!hp.dec_tie_word_embeddings).then_some("dec.output.weight"),
+                },
+            },
+            "dec.blocks",
             device,
         )?;
-        let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
-        for i in 0..hp.dec_n_layers {
-            dec_blocks.push(DecBlock::load(gguf, i, &hp, device)?);
-        }
-        let dec_final_norm = RmsNorm::load(gguf, "dec.output_norm.weight", hp.dec_hidden, hp.dec_rms_norm_eps, device)?;
 
         Ok(Self {
             hparams: hp,
@@ -813,9 +678,7 @@ impl<B: Backend> Granite<B> {
             prj_linear,
             prj_in_norm,
             prj_blocks,
-            dec_lm,
-            dec_blocks,
-            dec_final_norm,
+            decoder,
             device: device.clone(),
         })
     }
@@ -890,15 +753,6 @@ impl<B: Backend> Granite<B> {
             let prefix = self.tok.encode("USER: ")?;
             let suffix = self.tok.encode(&format!("{instruction}\n ASSISTANT:"))?;
             Ok((prefix, suffix))
-        }
-    }
-
-    fn lm_head(&self, h: Tensor<B, 2>) -> Tensor<B, 2> {
-        let logits = self.dec_lm.logits(h);
-        if self.hparams.dec_logits_scaling > 0.0 && self.hparams.dec_logits_scaling != 1.0 {
-            logits / self.hparams.dec_logits_scaling
-        } else {
-            logits
         }
     }
 }
@@ -1002,17 +856,12 @@ impl<B: Backend> Session for Granite<B> {
             )));
         }
 
-        let prefix_emb = self.dec_lm.embed(&prefix_ids, &self.device);
-        let suffix_emb = self.dec_lm.embed(&suffix_ids, &self.device);
-        let mut h = Tensor::cat(vec![prefix_emb, audio_embeds, suffix_emb], 0) * hp.dec_embedding_multiplier;
+        let prefix_emb = self.decoder.embed_ids(&prefix_ids, &self.device);
+        let suffix_emb = self.decoder.embed_ids(&suffix_ids, &self.device);
+        let h = Tensor::cat(vec![prefix_emb, audio_embeds, suffix_emb], 0) * hp.dec_embedding_multiplier;
 
-        let mut caches: Vec<Option<(Tensor<B, 3>, Tensor<B, 3>)>> = vec![None; self.dec_blocks.len()];
-        for (blk, cache) in self.dec_blocks.iter().zip(caches.iter_mut()) {
-            h = blk.forward_causal(h, hp, 0, cache, &self.device);
-        }
-        let last_h = self.dec_final_norm.forward(h.slice([(t_prompt - 1)..t_prompt, 0..hp.dec_hidden]));
-        let logits = self.lm_head(last_h);
-        let mut next_tok = logits.argmax(1).to_data().to_vec::<i64>().unwrap_or_default().first().copied().unwrap_or(self.eos_id as i64) as i32;
+        let mut kv = crate::qwen3_asr::KvCache::new(hp.dec_n_layers);
+        let mut next_tok = crate::qwen3_asr::argmax_f32(&self.decoder.forward_last_logits(h, 0, &mut kv, &self.device)?);
 
         let max_gen = params
             .max_tokens
@@ -1025,13 +874,8 @@ impl<B: Backend> Session for Granite<B> {
                 break;
             }
             generated.push(next_tok);
-            let mut step_h = self.dec_lm.embed(&[next_tok], &self.device) * hp.dec_embedding_multiplier;
-            for (blk, cache) in self.dec_blocks.iter().zip(caches.iter_mut()) {
-                step_h = blk.forward_causal(step_h, hp, n_past, cache, &self.device);
-            }
-            let step_h = self.dec_final_norm.forward(step_h);
-            let step_logits = self.lm_head(step_h);
-            next_tok = step_logits.argmax(1).to_data().to_vec::<i64>().unwrap_or_default().first().copied().unwrap_or(self.eos_id as i64) as i32;
+            let step_h = self.decoder.embed_ids(&[next_tok], &self.device) * hp.dec_embedding_multiplier;
+            next_tok = crate::qwen3_asr::argmax_f32(&self.decoder.forward_last_logits(step_h, n_past, &mut kv, &self.device)?);
             n_past += 1;
         }
 

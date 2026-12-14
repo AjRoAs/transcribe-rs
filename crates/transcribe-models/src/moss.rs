@@ -567,6 +567,7 @@ impl<B: Backend> MossWeights<B> {
                 vocab_size: hp.dec_vocab_size,
                 rms_norm_eps: hp.dec_rms_norm_eps,
                 rope_theta: hp.dec_rope_theta,
+                variant: Default::default(),
             },
             "dec.blocks",
             device,

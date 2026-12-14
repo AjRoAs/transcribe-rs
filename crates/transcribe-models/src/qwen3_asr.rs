@@ -53,6 +53,29 @@ pub(crate) struct Qwen3DecConfig {
     pub vocab_size: usize,
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
+    /// Llama-family variations (defaults: plain Qwen3).
+    pub variant: DecVariant,
+}
+
+/// What separates the Llama-style decoders sharing [`Qwen3Decoder`].
+#[derive(Clone, Debug)]
+pub(crate) struct DecVariant {
+    /// Per-head RMS norm on q and k (Qwen3); off for Llama/Granite.
+    pub qk_norm: bool,
+    /// Attention score scale; `None` = `1/sqrt(head_dim)`.
+    pub attn_scale: Option<f32>,
+    /// Scale on each residual branch (Granite `residual_multiplier`).
+    pub residual_mult: f32,
+    /// Logits are divided by this (Granite `logits_scaling`).
+    pub logits_div: f32,
+    /// Untied output head tensor; `None` = tied to `dec.token_embd.weight`.
+    pub head: Option<&'static str>,
+}
+
+impl Default for DecVariant {
+    fn default() -> Self {
+        Self { qk_norm: true, attn_scale: None, residual_mult: 1.0, logits_div: 1.0, head: None }
+    }
 }
 
 pub(crate) struct Qwen3DecBlock<B: Backend> {
@@ -62,8 +85,8 @@ pub(crate) struct Qwen3DecBlock<B: Backend> {
     pub attn_k: crate::fast_linear::FastLinear<B>,
     pub attn_v: crate::fast_linear::FastLinear<B>,
     pub attn_o: crate::fast_linear::FastLinear<B>,
-    pub attn_q_norm: Tensor<B, 1>,
-    pub attn_k_norm: Tensor<B, 1>,
+    pub attn_q_norm: Option<Tensor<B, 1>>,
+    pub attn_k_norm: Option<Tensor<B, 1>>,
     pub ffn_gate: crate::fast_linear::FastLinear<B>,
     pub ffn_up: crate::fast_linear::FastLinear<B>,
     pub ffn_down: crate::fast_linear::FastLinear<B>,
@@ -71,12 +94,8 @@ pub(crate) struct Qwen3DecBlock<B: Backend> {
 
 pub(crate) struct Qwen3Decoder<B: Backend> {
     pub cfg: Qwen3DecConfig,
-    /// Host copy `[vocab_size, hidden]` in f16 for O(1) embedding lookup, only
-    /// when the tied `lm_head` lives on a device: on the host the lookup reads
-    /// the head's own storage (a 151k-token vocabulary is 0.6 GB in f16).
-    pub token_embd_cpu: Option<Vec<half::f16>>,
-    /// Tied LM head (`FastLinear`: F16/Q4+Rayon on CPU, packed F16 on GPU).
-    pub lm_head: crate::fast_linear::FastLinear<B>,
+    /// Token embedding + LM head (tied: embedding rows read from the head).
+    lm: crate::fast_linear::LmEmbed<B>,
     pub blocks: Vec<Qwen3DecBlock<B>>,
     pub final_norm_w: Tensor<B, 1>,
     /// Host copies of the norm weights and RoPE frequencies for the CPU path (empty elsewhere).
@@ -205,18 +224,10 @@ impl<B: Backend> Qwen3Decoder<B> {
                 cfg.hidden, cfg.vocab_size
             )));
         }
-        let lm_head = crate::fast_linear::FastLinear::load(
-            gguf,
-            "dec.token_embd.weight",
-            None,
-            cfg.hidden,
-            cfg.vocab_size,
-            device,
-        )?;
-        let token_embd_cpu = if lm_head.is_host() {
-            None
-        } else {
-            Some(gguf.load_f32("dec.token_embd.weight")?.iter().map(|&x| half::f16::from_f32(x)).collect())
+        let lm = crate::fast_linear::LmEmbed::load(gguf, "dec.token_embd.weight", cfg.variant.head, cfg.hidden, cfg.vocab_size, device)?;
+        let qk_norm = cfg.variant.qk_norm;
+        let opt_norm = |name: String| -> Result<Option<Tensor<B, 1>>, SessionError> {
+            if qk_norm { load_1d(gguf, &name, cfg.head_dim, device).map(Some) } else { Ok(None) }
         };
 
         let q_out = cfg.n_heads * cfg.head_dim;
@@ -230,8 +241,8 @@ impl<B: Backend> Qwen3Decoder<B> {
                 attn_k: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.attn.k.weight"), None, cfg.hidden, kv_out, device)?,
                 attn_v: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.attn.v.weight"), None, cfg.hidden, kv_out, device)?,
                 attn_o: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.attn.o.weight"), None, q_out, cfg.hidden, device)?,
-                attn_q_norm: load_1d(gguf, &format!("{layer_prefix}.{i}.attn.q_norm.weight"), cfg.head_dim, device)?,
-                attn_k_norm: load_1d(gguf, &format!("{layer_prefix}.{i}.attn.k_norm.weight"), cfg.head_dim, device)?,
+                attn_q_norm: opt_norm(format!("{layer_prefix}.{i}.attn.q_norm.weight"))?,
+                attn_k_norm: opt_norm(format!("{layer_prefix}.{i}.attn.k_norm.weight"))?,
                 ffn_gate: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.ffn.gate.weight"), None, cfg.hidden, cfg.intermediate, device)?,
                 ffn_up: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.ffn.up.weight"), None, cfg.hidden, cfg.intermediate, device)?,
                 ffn_down: crate::fast_linear::FastLinear::load(gguf, &format!("{layer_prefix}.{i}.ffn.down.weight"), None, cfg.intermediate, cfg.hidden, device)?,
@@ -242,8 +253,8 @@ impl<B: Backend> Qwen3Decoder<B> {
         let host = (crate::fast_linear::is_cpu_backend::<B>() && std::env::var_os("TRANSCRIBE_QWEN3_TENSOR_DECODER").is_none()).then(|| HostNorms {
             attn: blocks.iter().map(|b| crate::host_vec(&b.norm_attn_w)).collect(),
             ffn: blocks.iter().map(|b| crate::host_vec(&b.norm_ffn_w)).collect(),
-            q: blocks.iter().map(|b| crate::host_vec(&b.attn_q_norm)).collect(),
-            k: blocks.iter().map(|b| crate::host_vec(&b.attn_k_norm)).collect(),
+            q: blocks.iter().map(|b| b.attn_q_norm.as_ref().map(crate::host_vec).unwrap_or_default()).collect(),
+            k: blocks.iter().map(|b| b.attn_k_norm.as_ref().map(crate::host_vec).unwrap_or_default()).collect(),
             last: crate::host_vec(&final_norm_w),
             rope_inv_freq: (0..cfg.head_dim / 2)
                 .map(|k| 1.0 / (cfg.rope_theta as f64).powf((2 * k) as f64 / cfg.head_dim as f64))
@@ -251,8 +262,7 @@ impl<B: Backend> Qwen3Decoder<B> {
         });
         Ok(Qwen3Decoder {
             cfg,
-            token_embd_cpu,
-            lm_head,
+            lm,
             blocks,
             final_norm_w,
             host,
@@ -260,18 +270,7 @@ impl<B: Backend> Qwen3Decoder<B> {
     }
 
     pub fn embed_ids(&self, ids: &[i32], device: &B::Device) -> Tensor<B, 2> {
-        let h = self.cfg.hidden;
-        let mut buf = Vec::with_capacity(ids.len() * h);
-        for &id in ids {
-            let row = (id.max(0) as usize).min(self.cfg.vocab_size - 1);
-            match &self.token_embd_cpu {
-                Some(t) => buf.extend(t[row * h..(row + 1) * h].iter().map(|v| v.to_f32())),
-                None => {
-                    self.lm_head.host_row(row, &mut buf);
-                }
-            }
-        }
-        Tensor::from_data(TensorData::new(buf, [ids.len(), h]), device)
+        self.lm.embed(ids, device)
     }
 
     /// CPU forward over host slices (see [`HostKvLayer`]); same maths as the tensor path.
@@ -281,7 +280,8 @@ impl<B: Backend> Qwen3Decoder<B> {
         let (dh, n_heads, n_kv, hd) = (self.cfg.hidden, self.cfg.n_heads, self.cfg.n_kv_heads, self.cfg.head_dim);
         let t = x.len() / dh;
         let n_rep = n_heads / n_kv;
-        let scale = 1.0 / (hd as f32).sqrt();
+        let scale = self.cfg.variant.attn_scale.unwrap_or(1.0 / (hd as f32).sqrt());
+        let res = self.cfg.variant.residual_mult;
         let eps = self.cfg.rms_norm_eps;
         let seq = pos_start + t;
         if kv.host.is_empty() {
@@ -318,8 +318,12 @@ impl<B: Backend> Qwen3Decoder<B> {
         for (il, blk) in self.blocks.iter().enumerate() {
             let cache = &mut kv.host[il];
             let y = rms_norm_rows(&x, dh, &host.attn[il], eps);
-            let mut q = rms_norm_rows(&blk.attn_q.forward_host(&y, t), hd, &host.q[il], eps);
-            let mut k = rms_norm_rows(&blk.attn_k.forward_host(&y, t), hd, &host.k[il], eps);
+            let mut q = blk.attn_q.forward_host(&y, t);
+            let mut k = blk.attn_k.forward_host(&y, t);
+            if !host.q[il].is_empty() {
+                q = rms_norm_rows(&q, hd, &host.q[il], eps);
+                k = rms_norm_rows(&k, hd, &host.k[il], eps);
+            }
             let v = blk.attn_v.forward_host(&y, t);
             rope(&mut q, n_heads);
             rope(&mut k, n_kv);
@@ -377,7 +381,7 @@ impl<B: Backend> Qwen3Decoder<B> {
             }
             let o = blk.attn_o.forward_host(&attn, t);
             for (xv, ov) in x.iter_mut().zip(&o) {
-                *xv += ov;
+                *xv += ov * res;
             }
 
             let y = rms_norm_rows(&x, dh, &host.ffn[il], eps);
@@ -391,11 +395,16 @@ impl<B: Backend> Qwen3Decoder<B> {
             }
             let ffn = blk.ffn_down.forward_host(&gate, t);
             for (xv, fv) in x.iter_mut().zip(&ffn) {
-                *xv += fv;
+                *xv += fv * res;
             }
         }
         let normed = rms_norm_rows(&x[(t - 1) * dh..], dh, &host.last, eps);
-        self.lm_head.forward_host(&normed, 1)
+        let mut logits = self.lm.head.forward_host(&normed, 1);
+        let div = self.cfg.variant.logits_div;
+        if div != 1.0 {
+            logits.iter_mut().for_each(|v| *v /= div);
+        }
+        logits
     }
 
     /// Forward a sequence `[T, hidden]` starting at `pos_start`, updating `kv`.
@@ -416,7 +425,8 @@ impl<B: Backend> Qwen3Decoder<B> {
         let n_kv = self.cfg.n_kv_heads;
         let hd = self.cfg.head_dim;
         let n_rep = n_heads / n_kv;
-        let scale = 1.0f32 / (hd as f32).sqrt();
+        let scale = self.cfg.variant.attn_scale.unwrap_or(1.0 / (hd as f32).sqrt());
+        let res = self.cfg.variant.residual_mult;
         let eps = self.cfg.rms_norm_eps;
         let mask = if t > 1 {
             Some(causal_mask::<B>(t, device))
@@ -437,8 +447,10 @@ impl<B: Backend> Qwen3Decoder<B> {
                 .reshape([t, n_kv, hd])
                 .swap_dims(0, 1); // [Hkv, T, D]
 
-            let q = rms_norm_3d(q, &blk.attn_q_norm, eps);
-            let k = rms_norm_3d(k, &blk.attn_k_norm, eps);
+            let (q, k) = match (&blk.attn_q_norm, &blk.attn_k_norm) {
+                (Some(qn), Some(kn)) => (rms_norm_3d(q, qn, eps), rms_norm_3d(k, kn, eps)),
+                _ => (q, k),
+            };
             let q = apply_rope_neox(q, &rope_cos, &rope_sin);
             let k = apply_rope_neox(k, &rope_cos, &rope_sin);
 
@@ -461,18 +473,18 @@ impl<B: Backend> Qwen3Decoder<B> {
                     .swap_dims(0, 1)
                     .reshape([t, n_heads * hd]),
             );
-            x = x + o;
+            x = x + o * res;
 
             let h2 = rms_norm_2d(x.clone(), &blk.norm_ffn_w, eps);
             let gate = silu(blk.ffn_gate.forward(h2.clone()));
             let up = blk.ffn_up.forward(h2);
             let ffn = blk.ffn_down.forward(gate * up);
-            x = x + ffn;
+            x = x + ffn * res;
         }
 
         let last = x.slice([(t - 1)..t, 0..self.cfg.hidden]);
         let last = rms_norm_2d(last, &self.final_norm_w, eps);
-        let logits = self.lm_head.forward(last);
+        let logits = self.lm.logits(last) / self.cfg.variant.logits_div;
         logits
             .into_data()
             .to_vec()
@@ -731,6 +743,7 @@ impl<B: Backend> Qwen3Asr<B> {
             vocab_size: req_u32(gguf, "stt.qwen3_asr.decoder.vocab_size")?,
             rms_norm_eps: req_f32(gguf, "stt.qwen3_asr.decoder.rms_norm_eps")?,
             rope_theta: req_f32(gguf, "stt.qwen3_asr.decoder.rope_theta")?,
+            variant: DecVariant::default(),
         };
 
         let hp = QwenAsrHParams {
