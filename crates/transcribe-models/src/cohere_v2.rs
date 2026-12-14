@@ -18,7 +18,7 @@ use burn::tensor::backend::Backend;
 use transcribe_core::backend::Cpu;
 use crate::{conv1d, conv2d};
 use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Int, Tensor, TensorData};
+use burn::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::{GgufFile, MetaValue};
 use transcribe_core::session::{
@@ -1162,45 +1162,35 @@ struct PreEncodeV2<B: Backend> {
     dw_b: Vec<Tensor<B, 1>>,
     pw_w: Vec<Tensor<B, 4>>,
     pw_b: Vec<Tensor<B, 1>>,
-    out_w_t: Tensor<B, 2>,
-    out_b: Tensor<B, 1>,
+    out: crate::fast_linear::FastLinear<B>,
 }
 
 struct EncBlockV2<B: Backend> {
     norm_ff1_w: Tensor<B, 1>,
-    ff1_gate_w_t: Tensor<B, 2>,
-    ff1_gate_b: Option<Tensor<B, 1>>,
-    ff1_up_w_t: Tensor<B, 2>,
-    ff1_up_b: Option<Tensor<B, 1>>,
-    ff1_down_w_t: Tensor<B, 2>,
-    ff1_down_b: Option<Tensor<B, 1>>,
+    ff1_gate: crate::fast_linear::FastLinear<B>,
+    ff1_up: crate::fast_linear::FastLinear<B>,
+    ff1_down: crate::fast_linear::FastLinear<B>,
 
     norm_attn_w: Tensor<B, 1>,
-    attn_q_w_t: Tensor<B, 2>,
-    attn_k_w_t: Tensor<B, 2>,
-    attn_v_w_t: Tensor<B, 2>,
-    attn_out_w_t: Tensor<B, 2>,
-    attn_out_b: Option<Tensor<B, 1>>,
+    attn_q: crate::fast_linear::FastLinear<B>,
+    attn_k: crate::fast_linear::FastLinear<B>,
+    attn_v: crate::fast_linear::FastLinear<B>,
+    attn_out: crate::fast_linear::FastLinear<B>,
     attn_q_norm: Tensor<B, 1>,
     attn_k_norm: Tensor<B, 1>,
 
     norm_conv_w: Tensor<B, 1>,
-    conv_pw1_w_t: Tensor<B, 2>,
-    conv_pw1_b: Option<Tensor<B, 1>>,
+    conv_pw1: crate::fast_linear::FastLinear<B>,
     conv_dw_w: Tensor<B, 3>,
     conv_dw_b: Option<Tensor<B, 1>>,
     conv_bn_alpha: Tensor<B, 3>,
     conv_bn_beta: Tensor<B, 3>,
-    conv_pw2_w_t: Tensor<B, 2>,
-    conv_pw2_b: Option<Tensor<B, 1>>,
+    conv_pw2: crate::fast_linear::FastLinear<B>,
 
     norm_ff2_w: Tensor<B, 1>,
-    ff2_gate_w_t: Tensor<B, 2>,
-    ff2_gate_b: Option<Tensor<B, 1>>,
-    ff2_up_w_t: Tensor<B, 2>,
-    ff2_up_b: Option<Tensor<B, 1>>,
-    ff2_down_w_t: Tensor<B, 2>,
-    ff2_down_b: Option<Tensor<B, 1>>,
+    ff2_gate: crate::fast_linear::FastLinear<B>,
+    ff2_up: crate::fast_linear::FastLinear<B>,
+    ff2_down: crate::fast_linear::FastLinear<B>,
 }
 
 struct DecBlockV2<B: Backend> {
@@ -1214,8 +1204,8 @@ struct DecBlockV2<B: Backend> {
 
     norm_cross_w: Tensor<B, 1>,
     cross_q: crate::fast_linear::FastLinear<B>,
-    cross_k_w_t: Tensor<B, 2>,
-    cross_v_w_t: Tensor<B, 2>,
+    cross_k: crate::fast_linear::FastLinear<B>,
+    cross_v: crate::fast_linear::FastLinear<B>,
     cross_o: crate::fast_linear::FastLinear<B>,
     cross_q_norm: Tensor<B, 1>,
     cross_k_norm: Tensor<B, 1>,
@@ -1241,8 +1231,8 @@ struct WeightsV2<B: Backend, D: Backend> {
     pre_encode: PreEncodeV2<B>,
     enc_blocks: Vec<EncBlockV2<B>>,
     enc_final_norm: Tensor<B, 1>,
-    enc_dec_proj_t: Tensor<B, 2>,
-    dec_embed: Tensor<D, 2>,                           // [V, D]
+    enc_dec_proj: crate::fast_linear::FastLinear<B>,
+    dec_embed: Vec<half::f16>,                         // [V * D] in f16
     dec_embed_t: crate::fast_linear::FastLinear<D>,    // [D, V]
     dec_blocks: Vec<DecBlockV2<D>>,
     dec_final_norm: Tensor<D, 1>,
@@ -1312,8 +1302,7 @@ fn load_weights<B: Backend, D: Backend>(
         dw_b,
         pw_w,
         pw_b,
-        out_w_t: load_linear_t(g, "enc.pre_encode.out.weight", c * freq, d, dev)?,
-        out_b: load_1d(g, "enc.pre_encode.out.bias", d, dev)?,
+        out: crate::fast_linear::FastLinear::load(g, "enc.pre_encode.out.weight", Some("enc.pre_encode.out.bias"), c * freq, d, dev)?,
     };
 
     let mut enc_blocks = Vec::with_capacity(hp.enc_n_layers);
@@ -1330,50 +1319,47 @@ fn load_weights<B: Backend, D: Backend>(
             alpha.push(a);
             beta.push(bn_b[j] - bn_rm[j] * a);
         }
+        let load_enc = |w_name: String, b_name: Option<String>, in_d: usize, out_d: usize| {
+            crate::fast_linear::FastLinear::load(g, &w_name, b_name.as_deref(), in_d, out_d, dev)
+        };
         enc_blocks.push(EncBlockV2 {
             norm_ff1_w: load_1d(g, &format!("enc.blocks.{i}.norm_ff1.weight"), d, dev)?,
-            ff1_gate_w_t: load_linear_t(g, &format!("enc.blocks.{i}.ff1.gate_proj.weight"), d, ff, dev)?,
-            ff1_gate_b: if hp.enc_mlp_bias { Some(load_1d(g, &format!("enc.blocks.{i}.ff1.gate_proj.bias"), ff, dev)?) } else { None },
-            ff1_up_w_t: load_linear_t(g, &format!("enc.blocks.{i}.ff1.up_proj.weight"), d, ff, dev)?,
-            ff1_up_b: if hp.enc_mlp_bias { Some(load_1d(g, &format!("enc.blocks.{i}.ff1.up_proj.bias"), ff, dev)?) } else { None },
-            ff1_down_w_t: load_linear_t(g, &format!("enc.blocks.{i}.ff1.down_proj.weight"), ff, d, dev)?,
-            ff1_down_b: if hp.enc_mlp_bias { Some(load_1d(g, &format!("enc.blocks.{i}.ff1.down_proj.bias"), d, dev)?) } else { None },
+            ff1_gate: load_enc(format!("enc.blocks.{i}.ff1.gate_proj.weight"), hp.enc_mlp_bias.then(|| format!("enc.blocks.{i}.ff1.gate_proj.bias")), d, ff)?,
+            ff1_up: load_enc(format!("enc.blocks.{i}.ff1.up_proj.weight"), hp.enc_mlp_bias.then(|| format!("enc.blocks.{i}.ff1.up_proj.bias")), d, ff)?,
+            ff1_down: load_enc(format!("enc.blocks.{i}.ff1.down_proj.weight"), hp.enc_mlp_bias.then(|| format!("enc.blocks.{i}.ff1.down_proj.bias")), ff, d)?,
 
             norm_attn_w: load_1d(g, &format!("enc.blocks.{i}.norm_attn.weight"), d, dev)?,
-            attn_q_w_t: load_linear_t(g, &format!("enc.blocks.{i}.attn.linear_q.weight"), d, d, dev)?,
-            attn_k_w_t: load_linear_t(g, &format!("enc.blocks.{i}.attn.linear_k.weight"), d, d, dev)?,
-            attn_v_w_t: load_linear_t(g, &format!("enc.blocks.{i}.attn.linear_v.weight"), d, d, dev)?,
-            attn_out_w_t: load_linear_t(g, &format!("enc.blocks.{i}.attn.linear_out.weight"), d, d, dev)?,
-            attn_out_b: if hp.enc_attn_out_bias { Some(load_1d(g, &format!("enc.blocks.{i}.attn.linear_out.bias"), d, dev)?) } else { None },
+            attn_q: load_enc(format!("enc.blocks.{i}.attn.linear_q.weight"), None, d, d)?,
+            attn_k: load_enc(format!("enc.blocks.{i}.attn.linear_k.weight"), None, d, d)?,
+            attn_v: load_enc(format!("enc.blocks.{i}.attn.linear_v.weight"), None, d, d)?,
+            attn_out: load_enc(format!("enc.blocks.{i}.attn.linear_out.weight"), hp.enc_attn_out_bias.then(|| format!("enc.blocks.{i}.attn.linear_out.bias")), d, d)?,
             attn_q_norm: load_1d(g, &format!("enc.blocks.{i}.attn.q_norm.weight"), hd, dev)?,
             attn_k_norm: load_1d(g, &format!("enc.blocks.{i}.attn.k_norm.weight"), hd, dev)?,
 
             norm_conv_w: load_1d(g, &format!("enc.blocks.{i}.norm_conv.weight"), d, dev)?,
-            conv_pw1_w_t: load_linear_t(g, &format!("enc.blocks.{i}.conv.pointwise1.weight"), d, 2 * d, dev)?,
-            conv_pw1_b: if hp.enc_conv_bias { Some(load_1d(g, &format!("enc.blocks.{i}.conv.pointwise1.bias"), 2 * d, dev)?) } else { None },
+            conv_pw1: load_enc(format!("enc.blocks.{i}.conv.pointwise1.weight"), hp.enc_conv_bias.then(|| format!("enc.blocks.{i}.conv.pointwise1.bias")), d, 2 * d)?,
             conv_dw_w: load_conv1d(g, &format!("enc.blocks.{i}.conv.depthwise.weight"), [d, 1, kc], dev)?,
             conv_dw_b: if hp.enc_conv_bias { Some(load_1d(g, &format!("enc.blocks.{i}.conv.depthwise.bias"), d, dev)?) } else { None },
             conv_bn_alpha: Tensor::from_data(TensorData::new(alpha, [1, d, 1]), dev),
             conv_bn_beta: Tensor::from_data(TensorData::new(beta, [1, d, 1]), dev),
-            conv_pw2_w_t: load_linear_t(g, &format!("enc.blocks.{i}.conv.pointwise2.weight"), d, d, dev)?,
-            conv_pw2_b: if hp.enc_conv_bias { Some(load_1d(g, &format!("enc.blocks.{i}.conv.pointwise2.bias"), d, dev)?) } else { None },
+            conv_pw2: load_enc(format!("enc.blocks.{i}.conv.pointwise2.weight"), hp.enc_conv_bias.then(|| format!("enc.blocks.{i}.conv.pointwise2.bias")), d, d)?,
 
             norm_ff2_w: load_1d(g, &format!("enc.blocks.{i}.norm_ff2.weight"), d, dev)?,
-            ff2_gate_w_t: load_linear_t(g, &format!("enc.blocks.{i}.ff2.gate_proj.weight"), d, ff, dev)?,
-            ff2_gate_b: if hp.enc_mlp_bias { Some(load_1d(g, &format!("enc.blocks.{i}.ff2.gate_proj.bias"), ff, dev)?) } else { None },
-            ff2_up_w_t: load_linear_t(g, &format!("enc.blocks.{i}.ff2.up_proj.weight"), d, ff, dev)?,
-            ff2_up_b: if hp.enc_mlp_bias { Some(load_1d(g, &format!("enc.blocks.{i}.ff2.up_proj.bias"), ff, dev)?) } else { None },
-            ff2_down_w_t: load_linear_t(g, &format!("enc.blocks.{i}.ff2.down_proj.weight"), ff, d, dev)?,
-            ff2_down_b: if hp.enc_mlp_bias { Some(load_1d(g, &format!("enc.blocks.{i}.ff2.down_proj.bias"), d, dev)?) } else { None },
+            ff2_gate: load_enc(format!("enc.blocks.{i}.ff2.gate_proj.weight"), hp.enc_mlp_bias.then(|| format!("enc.blocks.{i}.ff2.gate_proj.bias")), d, ff)?,
+            ff2_up: load_enc(format!("enc.blocks.{i}.ff2.up_proj.weight"), hp.enc_mlp_bias.then(|| format!("enc.blocks.{i}.ff2.up_proj.bias")), d, ff)?,
+            ff2_down: load_enc(format!("enc.blocks.{i}.ff2.down_proj.weight"), hp.enc_mlp_bias.then(|| format!("enc.blocks.{i}.ff2.down_proj.bias")), ff, d)?,
         });
     }
 
     let enc_final_norm = load_1d(g, "enc.final_norm.weight", d, dev)?;
-    let enc_dec_proj_t = load_linear_t(g, "enc_dec_proj.weight", d, dm, dev)?;
+    let enc_dec_proj = crate::fast_linear::FastLinear::load(g, "enc_dec_proj.weight", None, d, dm, dev)?;
 
-    let emb_v = g.load_f32("dec.embed.token.weight")?;
-    let dec_embed_t = crate::fast_linear::FastLinear::from_row_major(&emb_v, None, dm, v, dec_dev);
-    let dec_embed = Tensor::<D, 2>::from_data(TensorData::new(emb_v, [v, dm]), dec_dev);
+    let dec_embed_t = crate::fast_linear::FastLinear::load(g, "dec.embed.token.weight", None, dm, v, dec_dev)?;
+    let dec_embed: Vec<half::f16> = g
+        .load_f32("dec.embed.token.weight")?
+        .into_iter()
+        .map(half::f16::from_f32)
+        .collect();
 
     let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
     for i in 0..hp.dec_n_layers {
@@ -1388,8 +1374,8 @@ fn load_weights<B: Backend, D: Backend>(
 
             norm_cross_w: load_1d(g, &format!("dec.blocks.{i}.norm_cross.weight"), dm, dec_dev)?,
             cross_q: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.cross_attn.q.weight"), None, dm, qd, dec_dev)?,
-            cross_k_w_t: load_linear_t(g, &format!("dec.blocks.{i}.cross_attn.k.weight"), dm, qd, dec_dev)?,
-            cross_v_w_t: load_linear_t(g, &format!("dec.blocks.{i}.cross_attn.v.weight"), dm, qd, dec_dev)?,
+            cross_k: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.cross_attn.k.weight"), None, dm, qd, dec_dev)?,
+            cross_v: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.cross_attn.v.weight"), None, dm, qd, dec_dev)?,
             cross_o: crate::fast_linear::FastLinear::load(g, &format!("dec.blocks.{i}.cross_attn.out.weight"), None, qd, dm, dec_dev)?,
             cross_q_norm: load_1d(g, &format!("dec.blocks.{i}.cross_attn.q_norm.weight"), dhd, dec_dev)?,
             cross_k_norm: load_1d(g, &format!("dec.blocks.{i}.cross_attn.k_norm.weight"), dhd, dec_dev)?,
@@ -1428,7 +1414,7 @@ fn load_weights<B: Backend, D: Backend>(
         pre_encode,
         enc_blocks,
         enc_final_norm,
-        enc_dec_proj_t,
+        enc_dec_proj,
         dec_embed,
         dec_embed_t,
         dec_blocks,
@@ -1574,7 +1560,7 @@ fn run_encoder<B: Backend, D: Backend>(
 
     let [_, ch, t_out, f_out] = x.dims();
     let mut x = x.squeeze::<3>(0).swap_dims(0, 1).reshape([t_out, ch * f_out]);
-    x = linear_opt(x, &w.pre_encode.out_w_t, Some(&w.pre_encode.out_b));
+    x = w.pre_encode.out.forward(x);
 
     let (cos_v, sin_v) = rope_tables(hp.enc_rope_theta, hp.enc_head_dim, 0, t_full);
     let cos = Tensor::<B, 3>::from_data(TensorData::new(cos_v, [1, t_full, hp.enc_head_dim]), dev);
@@ -1612,17 +1598,17 @@ fn run_encoder<B: Backend, D: Backend>(
         // 1. FF1 (SwiGLU)
         {
             let h = rms_norm_2d(x.clone(), &b.norm_ff1_w, hp.enc_rms_eps);
-            let g = silu(linear_opt(h.clone(), &b.ff1_gate_w_t, b.ff1_gate_b.as_ref()));
-            let u = linear_opt(h, &b.ff1_up_w_t, b.ff1_up_b.as_ref());
-            let o = linear_opt(g * u, &b.ff1_down_w_t, b.ff1_down_b.as_ref());
+            let g = silu(b.ff1_gate.forward(h.clone()));
+            let u = b.ff1_up.forward(h);
+            let o = b.ff1_down.forward(g * u);
             x = x + o.mul_scalar(hp.enc_ffn_scale);
         }
         // 2. Attention (QK-RMSNorm + NEOX RoPE)
         {
             let h = rms_norm_2d(x.clone(), &b.norm_attn_w, hp.enc_rms_eps);
-            let q = h.clone().mm(b.attn_q_w_t.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
-            let k = h.clone().mm(b.attn_k_w_t.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
-            let v = h.mm(b.attn_v_w_t.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
+            let q = b.attn_q.forward(h.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
+            let k = b.attn_k.forward(h.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
+            let v = b.attn_v.forward(h).reshape([t_full, nh, hd]).swap_dims(0, 1);
             let q = apply_rope(rms_norm_3d(q, &b.attn_q_norm, hp.enc_rms_eps), &cos, &sin);
             let k = apply_rope(rms_norm_3d(k, &b.attn_k_norm, hp.enc_rms_eps), &cos, &sin);
             let mut scores = q.mm_scaled(k.swap_dims(1, 2), scale);
@@ -1630,12 +1616,12 @@ fn run_encoder<B: Backend, D: Backend>(
                 scores = scores + mask.clone();
             }
             let out = softmax(scores, 2).mm(v).swap_dims(0, 1).reshape([t_full, d]);
-            x = x + linear_opt(out, &b.attn_out_w_t, b.attn_out_b.as_ref());
+            x = x + b.attn_out.forward(out);
         }
         // 3. Conv module
         {
             let h = rms_norm_2d(x.clone(), &b.norm_conv_w, hp.enc_rms_eps);
-            let h = linear_opt(h, &b.conv_pw1_w_t, b.conv_pw1_b.as_ref());
+            let h = b.conv_pw1.forward(h);
             let ca = h.clone().slice([0..t_full, 0..d]);
             let cb = h.slice([0..t_full, d..(2 * d)]);
             let mut c_act = ca * sigmoid(cb);
@@ -1647,14 +1633,14 @@ fn run_encoder<B: Backend, D: Backend>(
             let y = conv1d(c_in, b.conv_dw_w.clone(), b.conv_dw_b.clone(), ConvOptions::new([1], [kp], [1], d));
             let y = silu(y * b.conv_bn_alpha.clone() + b.conv_bn_beta.clone());
             let y = y.squeeze::<2>(0).transpose();
-            x = x + linear_opt(y, &b.conv_pw2_w_t, b.conv_pw2_b.as_ref());
+            x = x + b.conv_pw2.forward(y);
         }
         // 4. FF2 (SwiGLU)
         {
             let h = rms_norm_2d(x.clone(), &b.norm_ff2_w, hp.enc_rms_eps);
-            let g = silu(linear_opt(h.clone(), &b.ff2_gate_w_t, b.ff2_gate_b.as_ref()));
-            let u = linear_opt(h, &b.ff2_up_w_t, b.ff2_up_b.as_ref());
-            let o = linear_opt(g * u, &b.ff2_down_w_t, b.ff2_down_b.as_ref());
+            let g = silu(b.ff2_gate.forward(h.clone()));
+            let u = b.ff2_up.forward(h);
+            let o = b.ff2_down.forward(g * u);
             x = x + o.mul_scalar(hp.enc_ffn_scale);
         }
 
@@ -1667,7 +1653,7 @@ fn run_encoder<B: Backend, D: Backend>(
     }
 
     let fin = rms_norm_2d(x, &w.enc_final_norm, hp.enc_rms_eps);
-    let enc_dec_full = fin.mm(w.enc_dec_proj_t.clone());
+    let enc_dec_full = w.enc_dec_proj.forward(fin);
     let enc_dec_valid = enc_dec_full.slice([0..t_valid, 0..hp.dec_d_model]);
 
     let (ctc_logits, wbh_logits) = if want_heads {
@@ -1758,9 +1744,9 @@ fn precompute_cross_kv<B: Backend, D: Backend>(
     w.dec_blocks
         .iter()
         .map(|b| {
-            let k = enc_out.clone().mm(b.cross_k_w_t.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
+            let k = b.cross_k.forward(enc_out.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
             let k = rms_norm_3d(k, &b.cross_k_norm, hp.dec_rms_eps).swap_dims(1, 2);
-            let v = enc_out.clone().mm(b.cross_v_w_t.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
+            let v = b.cross_v.forward(enc_out.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
             CrossKvV2 { k_t: k, v }
         })
         .collect()
@@ -1780,10 +1766,15 @@ fn decoder_step<B: Backend, D: Backend>(
     let nh_kv = hp.dec_n_kv_heads;
     let n_rep = nh / nh_kv;
     let hd = hp.dec_head_dim;
+    let dm = hp.dec_d_model;
     let scale = (hd as f32).powf(-0.5);
 
-    let tok_idx = Tensor::<D, 1, Int>::from_data(TensorData::new(tokens.to_vec(), [n_tok]), dev);
-    let mut x = w.dec_embed.clone().select(0, tok_idx);
+    let mut emb = Vec::with_capacity(n_tok * dm);
+    for &tok in tokens {
+        let off = (tok as usize) * dm;
+        emb.extend(w.dec_embed[off..off + dm].iter().map(|v| v.to_f32()));
+    }
+    let mut x = Tensor::<D, 2>::from_data(TensorData::new(emb, [n_tok, dm]), dev);
 
     let (cos_v, sin_v) = rope_tables(hp.dec_rope_theta, hd, n_past, n_tok);
     let cos = Tensor::<D, 3>::from_data(TensorData::new(cos_v, [1, n_tok, hd]), dev);
