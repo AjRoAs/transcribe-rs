@@ -257,6 +257,16 @@ struct EncBlock<B: Backend> {
     ffn_down_b: Tensor<B, 1>,
 }
 
+/// Host copies of an encoder block's vectors (CPU path).
+struct EncHost {
+    norm_attn: Vec<f32>,
+    norm_ffn: Vec<f32>,
+    q_b: Vec<f32>,
+    v_b: Vec<f32>,
+    out_b: Vec<f32>,
+    down_b: Vec<f32>,
+}
+
 /// Per-layer time-conditioning MLP (`ada.linear_2(gelu(ada.linear_1(t)))`).
 struct AdaBlock<B: Backend> {
     linear_1: FastLinear<B>,
@@ -270,6 +280,8 @@ struct Weights<B: Backend> {
     conv1_b: Tensor<B, 1>,
     enc_final_norm_w: Tensor<B, 1>,
     enc_blocks: Vec<EncBlock<B>>,
+    /// CPU backend: norm weights and biases as host vectors (encoder on slices).
+    enc_host: Option<Vec<EncHost>>,
 
     proj_linear_1_w_t: FastLinear<B>,
     proj_linear_2_w_t: FastLinear<B>,
@@ -398,6 +410,9 @@ struct KvLayer<B: Backend> {
     k: Option<Tensor<B, 3>>, // [n_kv_heads, seq, head_dim]
     v: Option<Tensor<B, 3>>,
     abs_start: usize,
+    /// Host path: keys/values as `[seq, heads * head_dim]` rows from `abs_start`.
+    hk: Vec<f32>,
+    hv: Vec<f32>,
 }
 
 impl<B: Backend> KvLayer<B> {
@@ -406,6 +421,8 @@ impl<B: Backend> KvLayer<B> {
             k: None,
             v: None,
             abs_start: 0,
+            hk: Vec::new(),
+            hv: Vec::new(),
         }
     }
 
@@ -600,6 +617,19 @@ impl<B: Backend> VoxtralRealtime<B> {
             )));
         }
 
+        let enc_host = crate::fast_linear::is_cpu_backend::<B>().then(|| {
+            enc_blocks
+                .iter()
+                .map(|b| EncHost {
+                    norm_attn: crate::host_vec(&b.norm_attn_w),
+                    norm_ffn: crate::host_vec(&b.norm_ffn_w),
+                    q_b: crate::host_vec(&b.attn_q_b),
+                    v_b: crate::host_vec(&b.attn_v_b),
+                    out_b: crate::host_vec(&b.attn_out_b),
+                    down_b: crate::host_vec(&b.ffn_down_b),
+                })
+                .collect()
+        });
         let stream = StreamState::new(hp.enc_n_layers, hp.dec_n_layers, hp.default_num_delay_tokens);
 
         Ok(Self {
@@ -613,6 +643,7 @@ impl<B: Backend> VoxtralRealtime<B> {
                 conv1_b,
                 enc_final_norm_w,
                 enc_blocks,
+                enc_host,
                 proj_linear_1_w_t,
                 proj_linear_2_w_t,
                 decoder,
@@ -678,7 +709,14 @@ impl<B: Backend> VoxtralRealtime<B> {
         let q_dim = n_heads * hd;
         let scale = 1.0 / (hd as f32).sqrt();
 
-        for (il, b) in self.w.enc_blocks.iter().enumerate() {
+        let blocks = if let Some(host) = &self.w.enc_host {
+            let xs = self.encode_blocks_host(host, crate::host_vec(&x), t, pos_start, enc_kv);
+            x = Tensor::from_data(TensorData::new(xs, [t, d_model]), &self.device);
+            &[][..]
+        } else {
+            &self.w.enc_blocks[..]
+        };
+        for (il, b) in blocks.iter().enumerate() {
             let y = rms_norm_2d(x.clone(), &b.norm_attn_w, self.hp.enc_rms_norm_eps);
             let q = (y.clone().lin(&b.attn_q_w_t) + b.attn_q_b.clone().reshape([1, q_dim]))
                 .reshape([t, n_heads, hd]);
@@ -696,15 +734,9 @@ impl<B: Backend> VoxtralRealtime<B> {
                 enc_kv[il].append_and_trim(k, v, self.hp.enc_sliding_window);
             let [_, t_kv, _] = k_all.dims();
 
-            let window = crate::fast_ops::CausalWindow { q0: pos_start, k0: k_abs_start, window: self.hp.enc_sliding_window };
-            let attn = match crate::fast_ops::attention_causal_heads_host(q.clone(), k_all.clone(), v_all.clone(), scale, window) {
-                Some(a) => a,
-                None => {
-                    let mask = sw_causal_mask(t, t_kv, pos_start, k_abs_start, self.hp.enc_sliding_window, &self.device);
-                    let probs = softmax(q.mm_scaled(k_all.swap_dims(1, 2), scale) + mask, 2);
-                    probs.mm(v_all).swap_dims(0, 1).reshape([t, q_dim])
-                }
-            };
+            let mask = sw_causal_mask(t, t_kv, pos_start, k_abs_start, self.hp.enc_sliding_window, &self.device);
+            let probs = softmax(q.mm_scaled(k_all.swap_dims(1, 2), scale) + mask, 2);
+            let attn = probs.mm(v_all).swap_dims(0, 1).reshape([t, q_dim]);
             let o = attn.lin(&b.attn_out_w_t) + b.attn_out_b.clone().reshape([1, d_model]);
             x = x + o;
 
@@ -795,6 +827,85 @@ impl<B: Backend> VoxtralRealtime<B> {
             eprintln!("voxtral_realtime spec k={k}: {passes} passes, {accepted} drafts accepted, {:.1} ms/pass", dt * 1e3 / passes.max(1) as f64);
         }
         Ok(())
+    }
+
+    /// The encoder blocks on host slices (CPU backend): the linears' integer
+    /// kernels, RoPE from one table per call, tiled causal sliding-window
+    /// attention, and row-parallel elementwise work. `x`: `[t, d_model]` at
+    /// absolute positions `pos_start..`; the keys/values of each layer stay in
+    /// its [`KvLayer`] (host rows) for the next streaming chunk.
+    fn encode_blocks_host(&self, host: &[EncHost], mut x: Vec<f32>, t: usize, pos_start: usize, enc_kv: &mut [KvLayer<B>]) -> Vec<f32> {
+        use crate::voxtral::rms_norm_rows;
+        use rayon::prelude::*;
+        let (n_heads, hd) = (self.hp.enc_n_heads, self.hp.enc_head_dim);
+        let d = n_heads * hd; // q/k/v width (2048 here)
+        let dm = host[0].norm_attn.len(); // residual width (1280 here)
+        let (eps, window, half) = (self.hp.enc_rms_norm_eps, self.hp.enc_sliding_window, hd / 2);
+        let scale = 1.0 / (hd as f32).sqrt();
+        // RoPE (NeoX) table for this call's positions, as the tensor path builds it.
+        let mut cs = Vec::with_capacity(t * half * 2);
+        for p in 0..t {
+            let pos = (pos_start + p) as f64;
+            for i in 0..half {
+                let ang = pos * (self.hp.enc_rope_theta as f64).powf(-2.0 * (i as f64) / (hd as f64));
+                cs.push((ang.cos() as f32, ang.sin() as f32));
+            }
+        }
+        let rope = |v: &mut [f32]| {
+            v.par_chunks_mut(d).enumerate().for_each(|(p, row)| {
+                let tab = &cs[p * half..(p + 1) * half];
+                for h in row.chunks_exact_mut(hd) {
+                    let (x0, x1) = h.split_at_mut(half);
+                    for (i, &(c, s)) in tab.iter().enumerate() {
+                        let (a, b) = (x0[i], x1[i]);
+                        x0[i] = a * c - b * s;
+                        x1[i] = a * s + b * c;
+                    }
+                }
+            });
+        };
+        let add_rows = |dst: &mut [f32], src: &[f32], bias: Option<&[f32]>| {
+            dst.par_chunks_mut(dm).zip(src.par_chunks(dm)).for_each(|(o, s)| match bias {
+                Some(b) => o.iter_mut().zip(s).zip(b).for_each(|((o, &s), &b)| *o += s + b),
+                None => o.iter_mut().zip(s).for_each(|(o, &s)| *o += s),
+            });
+        };
+        let bias_rows = |v: &mut [f32], b: &[f32]| v.par_chunks_mut(b.len()).for_each(|r| r.iter_mut().zip(b).for_each(|(o, &b)| *o += b));
+        for (il, (b, h)) in self.w.enc_blocks.iter().zip(host).enumerate() {
+            let y = rms_norm_rows(&x, dm, &h.norm_attn, eps);
+            let mut q = b.attn_q_w_t.forward_host(&y, t);
+            bias_rows(&mut q, &h.q_b);
+            let mut k = b.attn_k_w_t.forward_host(&y, t);
+            let mut v = b.attn_v_w_t.forward_host(&y, t);
+            bias_rows(&mut v, &h.v_b);
+            rope(&mut q);
+            rope(&mut k);
+            let kv = &mut enc_kv[il];
+            kv.hk.extend_from_slice(&k);
+            kv.hv.extend_from_slice(&v);
+            let tk = kv.hk.len() / d;
+            let mask = crate::fast_ops::CausalWindow { q0: pos_start, k0: kv.abs_start, window };
+            let attn = crate::fast_ops::attention_host_masked(&q, &kv.hk, &kv.hv, t, tk, d, n_heads, scale, Some(mask));
+            // Keep the last `window` keys for the next chunk.
+            let drop = tk.saturating_sub(window);
+            if drop > 0 {
+                kv.hk.drain(..drop * d);
+                kv.hv.drain(..drop * d);
+                kv.abs_start += drop;
+            }
+            let o = b.attn_out_w_t.forward_host(&attn, t);
+            add_rows(&mut x, &o, Some(&h.out_b));
+
+            let y = rms_norm_rows(&x, dm, &h.norm_ffn, eps);
+            let mut gate = b.ffn_gate_w_t.forward_host(&y, t);
+            let up = b.ffn_up_w_t.forward_host(&y, t);
+            gate.par_chunks_mut(4096).zip(up.par_chunks(4096)).for_each(|(g, u)| {
+                g.iter_mut().zip(u).for_each(|(g, &u)| *g = *g / (1.0 + (-*g).exp()) * u);
+            });
+            let ffn = b.ffn_down_w_t.forward_host(&gate, t);
+            add_rows(&mut x, &ffn, Some(&h.down_b));
+        }
+        x
     }
 
     fn embed_tokens(&self, ids: &[i32]) -> Tensor<B, 2> {

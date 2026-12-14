@@ -485,7 +485,7 @@ impl CausalWindow {
 /// only multiplies the keys its rows can see (a causal encoder does about
 /// half the work), rows outside their own range get zero probability.
 #[allow(clippy::too_many_arguments)]
-fn attention_host_masked(
+pub(crate) fn attention_host_masked(
     q: &[f32],
     k: &[f32],
     v: &[f32],
@@ -554,28 +554,6 @@ fn attention_host_masked(
         },
     );
     out
-}
-
-/// Causal sliding-window attention on the host for `[heads, T, head_dim]`
-/// operands (no GQA); `None` off the CPU backend (callers keep their tensor
-/// path there).
-pub(crate) fn attention_causal_heads_host<B: Backend>(
-    q: Tensor<B, 3>,
-    k: Tensor<B, 3>,
-    v: Tensor<B, 3>,
-    scale: f32,
-    mask: CausalWindow,
-) -> Option<Tensor<B, 2>> {
-    if !is_cpu_backend::<B>() {
-        return None;
-    }
-    let [h, tq, hd] = q.dims();
-    let [_, tk, _] = k.dims();
-    let device = q.device();
-    let flat = |t: Tensor<B, 3>| crate::host_vec(&crate::contiguous(t.swap_dims(0, 1)));
-    let (qs, ks, vs) = (flat(q), flat(k), flat(v));
-    let out = attention_host_masked(&qs, &ks, &vs, tq, tk, h * hd, h, scale, Some(mask));
-    Some(Tensor::from_data(TensorData::new(out, [tq, h * hd]), &device))
 }
 
 /// `a.mm(b)`: [`matmul`] as a method, so model code keeps its chaining style.
