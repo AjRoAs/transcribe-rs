@@ -461,7 +461,7 @@ struct HostKv {
 }
 
 /// `x / sqrt(mean(x^2) + eps) * w` per row of `dim`.
-fn rms_norm_rows(x: &[f32], dim: usize, w: &[f32], eps: f32) -> Vec<f32> {
+pub(crate) fn rms_norm_rows(x: &[f32], dim: usize, w: &[f32], eps: f32) -> Vec<f32> {
     let mut out = Vec::with_capacity(x.len());
     for row in x.chunks_exact(dim) {
         let ms = row.iter().map(|v| v * v).sum::<f32>() / dim as f32;
@@ -471,7 +471,7 @@ fn rms_norm_rows(x: &[f32], dim: usize, w: &[f32], eps: f32) -> Vec<f32> {
     out
 }
 
-fn softmax_row(row: &mut [f32]) {
+pub(crate) fn softmax_row(row: &mut [f32]) {
     let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
     for v in row.iter_mut() {

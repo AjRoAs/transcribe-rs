@@ -24,6 +24,20 @@ use crate::sensevoice::{layer_norm_eps, load_1d, load_linear_t};
 
 const ENC_LAYER_NORM_EPS: f32 = 1e-5;
 const DEFAULT_MAX_NEW_TOKENS: usize = 448;
+/// Transcript tokens per second of audio the decode budget allows for (transcribe.cpp's
+/// `k_transcript_tokens_per_sec`): without it a long clip is cut at the fixed default.
+const BUDGET_TOKENS_PER_SEC: f64 = 12.0;
+/// Tokens kept free for the answer when checking that a prompt fits the decoder context.
+const GEN_RESERVE: usize = 256;
+
+/// Decode budget for `t_enc` audio tokens: the fixed default or 12 tokens per second of
+/// audio (each audio token covers `8 * hop` samples), whichever is larger, clamped to what
+/// is left of the `ceiling`-token context after the prompt.
+fn decode_budget(t_enc: usize, hop: usize, sample_rate: usize, t_prompt: usize, ceiling: usize) -> usize {
+    let seconds = t_enc as f64 * 8.0 * hop as f64 / sample_rate.max(1) as f64;
+    let predicted = (seconds * BUDGET_TOKENS_PER_SEC) as usize;
+    predicted.max(DEFAULT_MAX_NEW_TOKENS).min(ceiling.saturating_sub(t_prompt))
+}
 
 // ---------------------------------------------------------------------------
 // Shared Qwen3 causal LM decoder (reused by funasr_nano)
@@ -63,17 +77,40 @@ pub(crate) struct Qwen3Decoder<B: Backend> {
     pub lm_head: crate::fast_linear::FastLinear<B>,
     pub blocks: Vec<Qwen3DecBlock<B>>,
     pub final_norm_w: Tensor<B, 1>,
+    /// Host copies of the norm weights and RoPE frequencies for the CPU path (empty elsewhere).
+    host: Option<HostNorms>,
+}
+
+/// Norm weights as host vectors: the CPU decoder never builds a tensor per step.
+struct HostNorms {
+    attn: Vec<Vec<f32>>,
+    ffn: Vec<Vec<f32>>,
+    q: Vec<Vec<f32>>,
+    k: Vec<Vec<f32>>,
+    last: Vec<f32>,
+    rope_inv_freq: Vec<f64>,
+}
+
+/// Per-layer, per-KV-head keys and values, `[position][head_dim]` appended in place.
+#[derive(Default)]
+pub(crate) struct HostKvLayer {
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
 }
 
 pub(crate) struct KvCache<B: Backend> {
-    /// Per-layer `(K, V)` with shape `[n_kv_heads, seq_len, head_dim]`.
+    /// Per-layer `(K, V)` with shape `[n_kv_heads, seq_len, head_dim]` (device path).
     pub layers: Vec<Option<(Tensor<B, 3>, Tensor<B, 3>)>>,
+    /// CPU path: caches grown in place; re-concatenating tensors every token and repeating
+    /// them per query head cost more than the weight products on a long prompt.
+    host: Vec<HostKvLayer>,
 }
 
 impl<B: Backend> KvCache<B> {
     pub fn new(n_layers: usize) -> Self {
         KvCache {
             layers: vec![None; n_layers],
+            host: Vec::new(),
         }
     }
 }
@@ -194,12 +231,23 @@ impl<B: Backend> Qwen3Decoder<B> {
             });
         }
         let final_norm_w = load_1d(gguf, "dec.output_norm.weight", cfg.hidden, device)?;
+        let host = crate::fast_linear::is_cpu_backend::<B>().then(|| HostNorms {
+            attn: blocks.iter().map(|b| crate::host_vec(&b.norm_attn_w)).collect(),
+            ffn: blocks.iter().map(|b| crate::host_vec(&b.norm_ffn_w)).collect(),
+            q: blocks.iter().map(|b| crate::host_vec(&b.attn_q_norm)).collect(),
+            k: blocks.iter().map(|b| crate::host_vec(&b.attn_k_norm)).collect(),
+            last: crate::host_vec(&final_norm_w),
+            rope_inv_freq: (0..cfg.head_dim / 2)
+                .map(|k| 1.0 / (cfg.rope_theta as f64).powf((2 * k) as f64 / cfg.head_dim as f64))
+                .collect(),
+        });
         Ok(Qwen3Decoder {
             cfg,
             token_embd_cpu,
             lm_head,
             blocks,
             final_norm_w,
+            host,
         })
     }
 
@@ -213,6 +261,130 @@ impl<B: Backend> Qwen3Decoder<B> {
         Tensor::from_data(TensorData::new(buf, [ids.len(), h]), device)
     }
 
+    /// CPU forward over host slices (see [`HostKvLayer`]); same maths as the tensor path.
+    fn forward_host_logits(&self, host: &HostNorms, x: &[f32], pos_start: usize, kv: &mut KvCache<B>) -> Vec<f32> {
+        use crate::voxtral::{rms_norm_rows, softmax_row};
+        use rayon::prelude::*;
+        let (dh, n_heads, n_kv, hd) = (self.cfg.hidden, self.cfg.n_heads, self.cfg.n_kv_heads, self.cfg.head_dim);
+        let t = x.len() / dh;
+        let n_rep = n_heads / n_kv;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let eps = self.cfg.rms_norm_eps;
+        let seq = pos_start + t;
+        if kv.host.is_empty() {
+            kv.host = (0..self.cfg.n_layers)
+                .map(|_| HostKvLayer { k: vec![Vec::new(); n_kv], v: vec![Vec::new(); n_kv] })
+                .collect();
+        }
+        let half = hd / 2;
+        let mut cos = Vec::with_capacity(t * half);
+        let mut sin = Vec::with_capacity(t * half);
+        for p in 0..t {
+            let pos = (pos_start + p) as f64;
+            for inv in &host.rope_inv_freq {
+                let angle = pos * inv;
+                cos.push(angle.cos() as f32);
+                sin.push(angle.sin() as f32);
+            }
+        }
+        let rope = |v: &mut [f32], heads: usize| {
+            for (p, row) in v.chunks_exact_mut(heads * hd).enumerate() {
+                let (c, s) = (&cos[p * half..(p + 1) * half], &sin[p * half..(p + 1) * half]);
+                for h in row.chunks_exact_mut(hd) {
+                    let (x0, x1) = h.split_at_mut(half);
+                    for i in 0..half {
+                        let (a, b) = (x0[i], x1[i]);
+                        x0[i] = a * c[i] - b * s[i];
+                        x1[i] = a * s[i] + b * c[i];
+                    }
+                }
+            }
+        };
+
+        let mut x = x.to_vec();
+        for (il, blk) in self.blocks.iter().enumerate() {
+            let cache = &mut kv.host[il];
+            let y = rms_norm_rows(&x, dh, &host.attn[il], eps);
+            let mut q = rms_norm_rows(&blk.attn_q.forward_host(&y, t), hd, &host.q[il], eps);
+            let mut k = rms_norm_rows(&blk.attn_k.forward_host(&y, t), hd, &host.k[il], eps);
+            let v = blk.attn_v.forward_host(&y, t);
+            rope(&mut q, n_heads);
+            rope(&mut k, n_kv);
+            for g in 0..n_kv {
+                for p in 0..t {
+                    let o = (p * n_kv + g) * hd;
+                    cache.k[g].extend_from_slice(&k[o..o + hd]);
+                    cache.v[g].extend_from_slice(&v[o..o + hd]);
+                }
+            }
+
+            let mut attn = vec![0.0f32; t * n_heads * hd];
+            if t == 1 {
+                let mut scratch = vec![0.0f32; 2 * n_rep * seq];
+                for g in 0..n_kv {
+                    let span = g * n_rep * hd..(g + 1) * n_rep * hd;
+                    crate::fast_ops::attend_shared_kv(
+                        &q[span.clone()], &cache.k[g], &cache.v[g], hd, scale, &mut scratch, &mut attn[span],
+                    );
+                }
+            } else {
+                let heads: Vec<Vec<f32>> = (0..n_heads)
+                    .into_par_iter()
+                    .map(|h| {
+                        let (kg, vg) = (&cache.k[h / n_rep], &cache.v[h / n_rep]);
+                        let mut qh = Vec::with_capacity(t * hd);
+                        for p in 0..t {
+                            let o = (p * n_heads + h) * hd;
+                            qh.extend_from_slice(&q[o..o + hd]);
+                        }
+                        let mut scores = crate::fast_linear::matmul_f32_f32_cpu(&qh, t, hd, kg, seq, None);
+                        for (p, row) in scores.chunks_exact_mut(seq).enumerate() {
+                            let visible = pos_start + p + 1;
+                            for sc in &mut row[..visible] {
+                                *sc *= scale;
+                            }
+                            softmax_row(&mut row[..visible]);
+                            row[visible..].fill(0.0);
+                        }
+                        let mut vt = vec![0.0f32; hd * seq];
+                        for (j, vr) in vg.chunks_exact(hd).enumerate() {
+                            for (d, &vv) in vr.iter().enumerate() {
+                                vt[d * seq + j] = vv;
+                            }
+                        }
+                        crate::fast_linear::matmul_f32_f32_cpu(&scores, t, seq, &vt, hd, None)
+                    })
+                    .collect();
+                for (h, oh) in heads.iter().enumerate() {
+                    for p in 0..t {
+                        let o = (p * n_heads + h) * hd;
+                        attn[o..o + hd].copy_from_slice(&oh[p * hd..(p + 1) * hd]);
+                    }
+                }
+            }
+            let o = blk.attn_o.forward_host(&attn, t);
+            for (xv, ov) in x.iter_mut().zip(&o) {
+                *xv += ov;
+            }
+
+            let y = rms_norm_rows(&x, dh, &host.ffn[il], eps);
+            let mut gate = blk.ffn_gate.forward_host(&y, t);
+            let up = blk.ffn_up.forward_host(&y, t);
+            let act = |(g, &u): (&mut f32, &f32)| *g = *g / (1.0 + (-*g).exp()) * u;
+            if gate.len() >= (1 << 16) {
+                gate.par_iter_mut().zip(up.par_iter()).for_each(act);
+            } else {
+                gate.iter_mut().zip(up.iter()).for_each(act);
+            }
+            let ffn = blk.ffn_down.forward_host(&gate, t);
+            for (xv, fv) in x.iter_mut().zip(&ffn) {
+                *xv += fv;
+            }
+        }
+        let normed = rms_norm_rows(&x[(t - 1) * dh..], dh, &host.last, eps);
+        self.lm_head.forward_host(&normed, 1)
+    }
+
     /// Forward a sequence `[T, hidden]` starting at `pos_start`, updating `kv`.
     /// Returns logits `[vocab_size]` for the LAST token in the sequence.
     pub fn forward_last_logits(
@@ -222,6 +394,10 @@ impl<B: Backend> Qwen3Decoder<B> {
         kv: &mut KvCache<B>,
         device: &B::Device,
     ) -> Result<Vec<f32>, SessionError> {
+        if let Some(host) = &self.host {
+            let xs = crate::host_vec(&x);
+            return Ok(self.forward_host_logits(host, &xs, pos_start, kv));
+        }
         let [t, _] = x.dims();
         let n_heads = self.cfg.n_heads;
         let n_kv = self.cfg.n_kv_heads;
@@ -316,10 +492,14 @@ struct QwenAsrHParams {
     enc_downsample_hidden: usize,
     enc_output_dim: usize,
     enc_n_window: usize,
+    /// Post-CNN tokens per attention window; 0 attends over the whole clip.
+    enc_attn_window: usize,
     _audio_token_id: i32,
     audio_start_token_id: i32,
     audio_end_token_id: i32,
     eos_token_id: i32,
+    /// Decoder context window in tokens (`max_position_embeddings`).
+    dec_context: usize,
     fe_sample_rate: usize,
     fe_num_mels: usize,
     fe_n_fft: usize,
@@ -444,6 +624,15 @@ fn load_conv2d<B: Backend>(
     Ok(Tensor::from_data(TensorData::new(data, [out_c, in_c, kh, kw]), device))
 }
 
+/// Post-CNN tokens per attention window: `n_window_infer` mel frames, cut at whole
+/// `2 * n_window` chunks (13 tokens each at the stock 50 / 800). 0 if there is no window.
+fn attn_window_tokens(n_window: usize, n_window_infer: usize) -> usize {
+    if n_window == 0 || n_window_infer < 2 * n_window {
+        return 0;
+    }
+    aftercnn_len(2 * n_window) * (n_window_infer / (2 * n_window))
+}
+
 fn aftercnn_len(mel_len: usize) -> usize {
     let step = |l: usize| (l + 1) / 2;
     step(step(step(mel_len)))
@@ -515,6 +704,17 @@ impl<B: Backend> Qwen3Asr<B> {
         let enc_downsample_hidden = req_u32(gguf, "stt.qwen3_asr.encoder.downsample_hidden")?;
         let enc_output_dim = req_u32(gguf, "stt.qwen3_asr.encoder.output_dim")?;
         let enc_n_window = req_u32(gguf, "stt.qwen3_asr.encoder.n_window")?;
+        // Windowed attention (the Hugging Face / vLLM encoder: `n_window_infer` mel frames per
+        // block) is opt-in: transcribe.cpp attends over the whole clip. Only clips longer than
+        // `n_window_infer` frames (8 s) can tell the two apart. Files from
+        // `scripts/convert-qwen3_asr.py` say which one the checkpoint's own runtime uses.
+        let windowed = match std::env::var("TRANSCRIBE_QWEN3_WINDOWED").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => gguf.get_bool("stt.qwen3_asr.encoder.windowed_attention").unwrap_or(false),
+        };
+        let n_window_infer = gguf.get_u32("stt.qwen3_asr.encoder.n_window_infer").unwrap_or(0) as usize;
+        let enc_attn_window = if windowed { attn_window_tokens(enc_n_window, n_window_infer) } else { 0 };
 
         let dec_cfg = Qwen3DecConfig {
             n_layers: req_u32(gguf, "stt.qwen3_asr.decoder.n_layers")?,
@@ -537,10 +737,12 @@ impl<B: Backend> Qwen3Asr<B> {
             enc_downsample_hidden,
             enc_output_dim,
             enc_n_window,
+            enc_attn_window,
             _audio_token_id: req_u32(gguf, "stt.qwen3_asr.audio_token_id")? as i32,
             audio_start_token_id: req_u32(gguf, "stt.qwen3_asr.audio_start_token_id")? as i32,
             audio_end_token_id: req_u32(gguf, "stt.qwen3_asr.audio_end_token_id")? as i32,
             eos_token_id,
+            dec_context: gguf.get_u32("stt.qwen3_asr.decoder.max_position_embeddings").unwrap_or(65536) as usize,
             fe_sample_rate: req_u32(gguf, "stt.frontend.sample_rate")?,
             fe_num_mels: req_u32(gguf, "stt.frontend.num_mels")?,
             fe_n_fft: req_u32(gguf, "stt.frontend.n_fft")?,
@@ -670,21 +872,35 @@ impl<B: Backend> Qwen3Asr<B> {
             }
         }
 
+        // The conv stem is independent per chunk and its activations are large (conv0 alone is
+        // 480 x 64 x 50 f32 per chunk): run it a group of chunks at a time so memory stays flat
+        // on long clips (233 s used to be killed by the OOM killer), as the reference does.
+        const CONV_GROUP: usize = 16;
         let conv_opts = ConvOptions::new([2, 2], [1, 1], [1, 1], 1);
-        let x = Tensor::<B, 4>::from_data(
-            TensorData::new(packed, [n_chunks, 1, n_mels, mel_per_chunk]),
-            &self.device,
-        );
-        let x = gelu(conv2d(x, self.enc_subsample.conv0_w.clone(), Some(self.enc_subsample.conv0_b.clone()), conv_opts.clone()));
-        let x = gelu(conv2d(x, self.enc_subsample.conv1_w.clone(), Some(self.enc_subsample.conv1_b.clone()), conv_opts.clone()));
-        let x = gelu(conv2d(x, self.enc_subsample.conv2_w.clone(), Some(self.enc_subsample.conv2_b.clone()), conv_opts));
-
-        let [_, ds_h, mel_ds3, w_ds] = x.dims();
-        // [B, C, F, T] -> [B, T, C, F] -> [B*T, C*F]
-        let x = x
-            .permute([0, 3, 1, 2])
-            .reshape([n_chunks * w_ds, ds_h * mel_ds3])
-            .mm(self.enc_subsample.conv_out_w_t.clone())
+        let mut groups = Vec::with_capacity(n_chunks.div_ceil(CONV_GROUP));
+        let mut w_ds = 0;
+        for g0 in (0..n_chunks).step_by(CONV_GROUP) {
+            let g = CONV_GROUP.min(n_chunks - g0);
+            let x = Tensor::<B, 4>::from_data(
+                TensorData::new(
+                    packed[g0 * per_chunk_elems..(g0 + g) * per_chunk_elems].to_vec(),
+                    [g, 1, n_mels, mel_per_chunk],
+                ),
+                &self.device,
+            );
+            let x = gelu(conv2d(x, self.enc_subsample.conv0_w.clone(), Some(self.enc_subsample.conv0_b.clone()), conv_opts.clone()));
+            let x = gelu(conv2d(x, self.enc_subsample.conv1_w.clone(), Some(self.enc_subsample.conv1_b.clone()), conv_opts.clone()));
+            let x = gelu(conv2d(x, self.enc_subsample.conv2_w.clone(), Some(self.enc_subsample.conv2_b.clone()), conv_opts.clone()));
+            let [_, ds_h, mel_ds3, w] = x.dims();
+            w_ds = w;
+            // [B, C, F, T] -> [B, T, C, F] -> [B*T, C*F]
+            groups.push(
+                x.permute([0, 3, 1, 2])
+                    .reshape([g * w, ds_h * mel_ds3])
+                    .mm(self.enc_subsample.conv_out_w_t.clone()),
+            );
+        }
+        let x = if groups.len() == 1 { groups.pop().unwrap() } else { Tensor::cat(groups, 0) }
             .reshape([n_chunks, w_ds, self.hp.enc_d_model]);
 
         let pe = build_sinusoid_pe(self.hp.enc_d_model, w_ds);
@@ -700,6 +916,7 @@ impl<B: Backend> Qwen3Asr<B> {
         let nh = self.hp.enc_n_heads;
         let hd = dm / nh;
         let scale = 1.0f32 / (hd as f32).sqrt();
+        let win = self.hp.enc_attn_window;
 
         for blk in &self.enc_blocks {
             let xn = layer_norm_eps(x.clone(), &blk.norm_attn_w, &blk.norm_attn_b, ENC_LAYER_NORM_EPS);
@@ -712,9 +929,22 @@ impl<B: Backend> Qwen3Asr<B> {
             let v = (xn.mm(blk.attn_v_w_t.clone()) + blk.attn_v_b.clone().unsqueeze::<2>())
                 .reshape([t_enc, nh, hd])
                 .swap_dims(0, 1);
-            let o = crate::fast_ops::attention_heads(q, k, v, scale)
-                .mm(blk.attn_out_w_t.clone())
-                + blk.attn_out_b.clone().unsqueeze::<2>();
+            let ctx = if win == 0 || t_enc <= win {
+                crate::fast_ops::attention_heads(q, k, v, scale)
+            } else {
+                let mut parts = Vec::with_capacity(t_enc.div_ceil(win));
+                for a in (0..t_enc).step_by(win) {
+                    let b = (a + win).min(t_enc);
+                    parts.push(crate::fast_ops::attention_heads(
+                        q.clone().slice([0..nh, a..b, 0..hd]),
+                        k.clone().slice([0..nh, a..b, 0..hd]),
+                        v.clone().slice([0..nh, a..b, 0..hd]),
+                        scale,
+                    ));
+                }
+                Tensor::cat(parts, 0)
+            };
+            let o = ctx.mm(blk.attn_out_w_t.clone()) + blk.attn_out_b.clone().unsqueeze::<2>();
             x = x + o;
 
             let yn = layer_norm_eps(x.clone(), &blk.norm_ffn_w, &blk.norm_ffn_b, ENC_LAYER_NORM_EPS);
@@ -835,7 +1065,15 @@ impl<B: Backend> Session for Qwen3Asr<B> {
                 let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &self.dec_device)?;
                 let mut next_tok = argmax_f32(&logits);
 
-                let max_new = params.max_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS);
+                if t_prompt + GEN_RESERVE > self.hp.dec_context {
+                    return Err(SessionError::Other(format!(
+                        "qwen3_asr: input too long ({t_enc} audio tokens + prompt leave no room for the answer in the {}-token context); split the audio",
+                        self.hp.dec_context
+                    )));
+                }
+                let max_new = params.max_tokens.unwrap_or_else(|| {
+                    decode_budget(t_enc, self.hp.fe_hop_length, self.hp.fe_sample_rate, t_prompt, self.hp.dec_context)
+                });
                 let eos_id = self.hp.eos_token_id;
                 let mut generated = Vec::new();
                 let mut cur_past = t_prompt;
@@ -880,6 +1118,26 @@ mod tests {
         assert_eq!(aftercnn_len(100), 13);
         assert_eq!(aftercnn_len(128), 16);
         assert_eq!(aftercnn_len(1), 1);
+    }
+
+    #[test]
+    fn decode_budget_grows_with_audio_and_respects_the_context() {
+        // 11 s: 138 audio tokens (80 ms each) -> 132 predicted, the default wins.
+        assert_eq!(decode_budget(138, 160, 16000, 160, 65536), 448);
+        // 233 s: 2913 audio tokens -> ~2796 tokens, not 448.
+        let b = decode_budget(2913, 160, 16000, 2960, 65536);
+        assert!((2700..2900).contains(&b), "{b}");
+        // never past the context window
+        assert_eq!(decode_budget(2913, 160, 16000, 2960, 3000), 40);
+    }
+
+    #[test]
+    fn attention_window_is_104_tokens_at_stock_settings() {
+        // Hugging Face: `max_len_after_cnn (13) * n_window_infer // (n_window * 2) (8)`.
+        assert_eq!(attn_window_tokens(50, 800), 104);
+        assert_eq!(attn_window_tokens(50, 100), 13);
+        assert_eq!(attn_window_tokens(50, 99), 0);
+        assert_eq!(attn_window_tokens(0, 800), 0);
     }
 
     #[test]
