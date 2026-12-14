@@ -4,6 +4,7 @@
 //! (`src/conformer/conformer.cpp`). Also exposes `pub(crate)` FastConformer encoder
 //! types reused by `canary_qwen`.
 
+use crate::fast_linear::FastLinear;
 use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
 use crate::fast_ops::{silu, softmax};
@@ -33,15 +34,8 @@ pub(crate) fn load_linear_t<B: Backend>(
     in_dim: usize,
     out_dim: usize,
     device: &B::Device,
-) -> Result<Tensor<B, 2>, SessionError> {
-    let (v, d0, d1) = gguf.load_matrix(name)?;
-    if d0 != in_dim || d1 != out_dim {
-        return Err(SessionError::Other(format!(
-            "{name}: shape [{d0}, {d1}] expected [{in_dim}, {out_dim}]"
-        )));
-    }
-    // GGUF stores [out_dim, in_dim] row-major; transpose to [in_dim, out_dim] for x @ W_t.
-    Ok(crate::tensor_from_row_major_t(&v, out_dim, in_dim, device))
+) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(gguf, name, None, in_dim, out_dim, device)
 }
 
 pub(crate) fn load_vec1d<B: Backend>(
@@ -123,10 +117,10 @@ pub(crate) fn layer_norm_2d<B: Backend>(
 
 fn linear_2d<B: Backend>(
     x: Tensor<B, 2>,
-    w_t: &Tensor<B, 2>,
+    w: &FastLinear<B>,
     bias: Option<&Tensor<B, 1>>,
 ) -> Tensor<B, 2> {
-    let y = x.mm(w_t.clone());
+    let y = w.forward(x);
     match bias {
         Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
         None => y,
@@ -239,7 +233,7 @@ pub(crate) struct PreEncode<B: Backend> {
     conv5_b: Tensor<B, 1>,
     conv6_w: Tensor<B, 4>,
     conv6_b: Tensor<B, 1>,
-    out_w_t: Tensor<B, 2>,
+    out_w_t: FastLinear<B>,
     out_b: Tensor<B, 1>,
     channels: usize,
 }
@@ -321,41 +315,41 @@ impl<B: Backend> PreEncode<B> {
 pub(crate) struct ConformerBlock<B: Backend> {
     norm_ff1_w: Tensor<B, 1>,
     norm_ff1_b: Tensor<B, 1>,
-    ff1_lin1_w_t: Tensor<B, 2>,
+    ff1_lin1_w_t: FastLinear<B>,
     ff1_lin1_b: Tensor<B, 1>,
-    ff1_lin2_w_t: Tensor<B, 2>,
+    ff1_lin2_w_t: FastLinear<B>,
     ff1_lin2_b: Tensor<B, 1>,
 
     norm_attn_w: Tensor<B, 1>,
     norm_attn_b: Tensor<B, 1>,
-    attn_q_w_t: Tensor<B, 2>,
+    attn_q_w_t: FastLinear<B>,
     attn_q_b: Tensor<B, 1>,
-    attn_k_w_t: Tensor<B, 2>,
+    attn_k_w_t: FastLinear<B>,
     attn_k_b: Tensor<B, 1>,
-    attn_v_w_t: Tensor<B, 2>,
+    attn_v_w_t: FastLinear<B>,
     attn_v_b: Tensor<B, 1>,
-    attn_out_w_t: Tensor<B, 2>,
+    attn_out_w_t: FastLinear<B>,
     attn_out_b: Tensor<B, 1>,
-    attn_pos_w_t: Tensor<B, 2>,
+    attn_pos_w_t: FastLinear<B>,
     attn_pos_u: Tensor<B, 2>, // [n_heads, head_dim]
     attn_pos_v: Tensor<B, 2>, // [n_heads, head_dim]
 
     norm_conv_w: Tensor<B, 1>,
     norm_conv_b: Tensor<B, 1>,
-    conv_pw1_w_t: Tensor<B, 2>, // [d_model, 2*d_model]
+    conv_pw1_w_t: FastLinear<B>, // [d_model, 2*d_model]
     conv_pw1_b: Tensor<B, 1>,
     conv_dw_w: Tensor<B, 3>, // [d_model, 1, k]
     conv_dw_b: Tensor<B, 1>,
     conv_bn_scale: Tensor<B, 1>,
     conv_bn_bias: Tensor<B, 1>,
-    conv_pw2_w_t: Tensor<B, 2>, // [d_model, d_model]
+    conv_pw2_w_t: FastLinear<B>, // [d_model, d_model]
     conv_pw2_b: Tensor<B, 1>,
 
     norm_ff2_w: Tensor<B, 1>,
     norm_ff2_b: Tensor<B, 1>,
-    ff2_lin1_w_t: Tensor<B, 2>,
+    ff2_lin1_w_t: FastLinear<B>,
     ff2_lin1_b: Tensor<B, 1>,
-    ff2_lin2_w_t: Tensor<B, 2>,
+    ff2_lin2_w_t: FastLinear<B>,
     ff2_lin2_b: Tensor<B, 1>,
 
     norm_out_w: Tensor<B, 1>,
@@ -388,24 +382,9 @@ impl<B: Backend> ConformerBlock<B> {
             )));
         }
 
-        // Pointwise convs are stored as [1, d_in, d_out] in GGUF -> [d_out, d_in] row-major.
-        let pw1_raw = gguf.load_f32(&p("conv.pointwise1.weight"))?;
-        if pw1_raw.len() != 2 * d * d {
-            return Err(SessionError::Other(format!(
-                "enc.blocks.{idx}: pointwise1 len mismatch"
-            )));
-        }
-        let conv_pw1_w_t =
-            crate::tensor_from_row_major_t(&pw1_raw, 2 * d, d, device);
-
-        let pw2_raw = gguf.load_f32(&p("conv.pointwise2.weight"))?;
-        if pw2_raw.len() != d * d {
-            return Err(SessionError::Other(format!(
-                "enc.blocks.{idx}: pointwise2 len mismatch"
-            )));
-        }
-        let conv_pw2_w_t =
-            crate::tensor_from_row_major_t(&pw2_raw, d, d, device);
+        // Pointwise convs are stored as [1, d_in, d_out] in GGUF: a linear.
+        let conv_pw1_w_t = FastLinear::load(gguf, &p("conv.pointwise1.weight"), None, d, 2 * d, device)?;
+        let conv_pw2_w_t = FastLinear::load(gguf, &p("conv.pointwise2.weight"), None, d, d, device)?;
 
         // Fuse BatchNorm at load time.
         let bn_w = gguf.load_f32(&p("conv.bn.weight"))?;
@@ -545,7 +524,7 @@ pub(crate) struct FastConformerEncoder<B: Backend> {
     pub(crate) cfg: FastConformerConfig,
     pre_encode: PreEncode<B>,
     blocks: Vec<ConformerBlock<B>>,
-    proj: Option<(Tensor<B, 2>, Tensor<B, 1>)>,
+    proj: Option<(FastLinear<B>, Tensor<B, 1>)>,
 }
 
 impl<B: Backend> FastConformerEncoder<B> {
@@ -833,9 +812,9 @@ struct CanaryDecBlock<B: Backend> {
     norm2_w: Tensor<B, 1>,
     norm2_b: Tensor<B, 1>,
     cross_q: crate::fast_linear::FastLinear<B>,
-    cross_k_w_t: Tensor<B, 2>,
+    cross_k_w_t: FastLinear<B>,
     cross_k_b: Tensor<B, 1>,
-    cross_v_w_t: Tensor<B, 2>,
+    cross_v_w_t: FastLinear<B>,
     cross_v_b: Tensor<B, 1>,
     cross_o: crate::fast_linear::FastLinear<B>,
 

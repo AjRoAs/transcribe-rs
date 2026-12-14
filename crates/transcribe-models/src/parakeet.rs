@@ -9,6 +9,7 @@
 //!   VAD head + long-form pause segmenter (kestrel/ultra)
 //! - Streaming via `StreamSession` (`feed` / `flush`)
 
+use crate::fast_linear::FastLinear;
 use crate::fast_ops::Mm;
 use std::f32::consts::LN_10;
 
@@ -519,15 +520,8 @@ fn load_linear_t<B: Backend>(
     in_dim: usize,
     out_dim: usize,
     device: &B::Device,
-) -> Result<Tensor<B, 2>, SessionError> {
-    let data = gguf.load_f32(name)?;
-    if data.len() != out_dim * in_dim {
-        return Err(SessionError::Other(format!(
-            "parakeet: tensor {name} size {} != {out_dim}*{in_dim}",
-            data.len()
-        )));
-    }
-    Ok(crate::tensor_from_row_major_t(&data, out_dim, in_dim, device))
+) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(gguf, name, None, in_dim, out_dim, device)
 }
 
 fn load_conv2d<B: Backend>(
@@ -591,61 +585,61 @@ struct PreEncodeWeights<B: Backend> {
     conv5_b: Tensor<B, 1>,
     conv6_w: Tensor<B, 4>,
     conv6_b: Tensor<B, 1>,
-    out_w_t: Tensor<B, 2>,
+    out_w_t: FastLinear<B>,
     out_b: Tensor<B, 1>,
 }
 
 struct ConformerBlockWeights<B: Backend> {
     norm_ff1_w: Tensor<B, 1>,
     norm_ff1_b: Tensor<B, 1>,
-    ff1_lin1_w_t: Tensor<B, 2>,
+    ff1_lin1_w_t: FastLinear<B>,
     ff1_lin1_b: Option<Tensor<B, 1>>,
-    ff1_lin2_w_t: Tensor<B, 2>,
+    ff1_lin2_w_t: FastLinear<B>,
     ff1_lin2_b: Option<Tensor<B, 1>>,
     norm_attn_w: Tensor<B, 1>,
     norm_attn_b: Tensor<B, 1>,
-    attn_q_w_t: Tensor<B, 2>,
+    attn_q_w_t: FastLinear<B>,
     attn_q_b: Option<Tensor<B, 1>>,
-    attn_k_w_t: Tensor<B, 2>,
+    attn_k_w_t: FastLinear<B>,
     attn_k_b: Option<Tensor<B, 1>>,
-    attn_v_w_t: Tensor<B, 2>,
+    attn_v_w_t: FastLinear<B>,
     attn_v_b: Option<Tensor<B, 1>>,
-    attn_out_w_t: Tensor<B, 2>,
+    attn_out_w_t: FastLinear<B>,
     attn_out_b: Option<Tensor<B, 1>>,
-    attn_pos_w_t: Tensor<B, 2>,
+    attn_pos_w_t: FastLinear<B>,
     attn_pos_u: Tensor<B, 3>,
     attn_pos_v: Tensor<B, 3>,
     norm_conv_w: Tensor<B, 1>,
     norm_conv_b: Tensor<B, 1>,
-    conv_pw1_w_t: Tensor<B, 2>,
+    conv_pw1_w_t: FastLinear<B>,
     conv_pw1_b: Option<Tensor<B, 1>>,
     conv_dw_w: Tensor<B, 3>,
     conv_dw_b: Option<Tensor<B, 1>>,
-    conv_pw2_w_t: Tensor<B, 2>,
+    conv_pw2_w_t: FastLinear<B>,
     conv_pw2_b: Option<Tensor<B, 1>>,
     conv_norm_w: Tensor<B, 1>,
     conv_norm_b: Tensor<B, 1>,
     norm_ff2_w: Tensor<B, 1>,
     norm_ff2_b: Tensor<B, 1>,
-    ff2_lin1_w_t: Tensor<B, 2>,
+    ff2_lin1_w_t: FastLinear<B>,
     ff2_lin1_b: Option<Tensor<B, 1>>,
-    ff2_lin2_w_t: Tensor<B, 2>,
+    ff2_lin2_w_t: FastLinear<B>,
     ff2_lin2_b: Option<Tensor<B, 1>>,
     norm_out_w: Tensor<B, 1>,
     norm_out_b: Tensor<B, 1>,
 }
 
 struct PromptMlpWeights<B: Backend> {
-    mlp0_w_t: Tensor<B, 2>,
+    mlp0_w_t: FastLinear<B>,
     mlp0_b: Tensor<B, 1>,
-    mlp2_w_t: Tensor<B, 2>,
+    mlp2_w_t: FastLinear<B>,
     mlp2_b: Tensor<B, 1>,
 }
 
 struct SpkKernelFfWeights<B: Backend> {
-    lin0_w_t: Tensor<B, 2>,
+    lin0_w_t: FastLinear<B>,
     lin0_b: Tensor<B, 1>,
-    lin3_w_t: Tensor<B, 2>,
+    lin3_w_t: FastLinear<B>,
     lin3_b: Tensor<B, 1>,
 }
 
@@ -759,10 +753,10 @@ fn layer_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tensor<B, 1>
 
 fn linear_2d<B: Backend>(
     x: Tensor<B, 2>,
-    w_t: &Tensor<B, 2>,
+    w: &FastLinear<B>,
     b: Option<&Tensor<B, 1>>,
 ) -> Tensor<B, 2> {
-    let y = x.mm(w_t.clone());
+    let y = w.forward(x);
     if let Some(bias) = b {
         y + bias.clone().unsqueeze::<2>()
     } else {

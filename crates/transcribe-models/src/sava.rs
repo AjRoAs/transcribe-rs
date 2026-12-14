@@ -12,7 +12,7 @@
 //! - Turn head: `[rms(trunk) | embed(sigmoid(prev_on_time_logit))]` -> down-proj,
 //!   sliding-window attention, SwiGLU FFN, RMSNorm, multi-horizon readout.
 
-use crate::fast_ops::Mm;
+use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::silu;
 use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
@@ -284,42 +284,35 @@ fn load_lin<B: Backend>(
     in_dim: usize,
     out_dim: usize,
     device: &B::Device,
-) -> Result<Tensor<B, 2>, SessionError> {
-    let v = gguf.load_f32(name)?;
-    if v.len() != in_dim * out_dim {
-        return Err(SessionError::Other(format!(
-            "sava: tensor '{name}' len {} != {out_dim}*{in_dim}",
-            v.len()
-        )));
-    }
-    Ok(crate::tensor_from_row_major_t(&v, out_dim, in_dim, device))
+) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(gguf, name, None, in_dim, out_dim, device)
 }
 
 struct MlpWeights<B: Backend> {
     norm: Tensor<B, 1>,
-    gate_t: Tensor<B, 2>,
-    up_t: Tensor<B, 2>,
-    down_t: Tensor<B, 2>,
+    gate_t: FastLinear<B>,
+    up_t: FastLinear<B>,
+    down_t: FastLinear<B>,
 }
 
 struct AttnWeights<B: Backend> {
     norm: Tensor<B, 1>,
-    qkv_t: Tensor<B, 2>,
+    qkv_t: FastLinear<B>,
     q_norm: Tensor<B, 1>,
     k_norm: Tensor<B, 1>,
-    out_t: Tensor<B, 2>,
+    out_t: FastLinear<B>,
 }
 
 struct SsmWeights<B: Backend> {
     norm: Tensor<B, 1>,
-    in_t: Tensor<B, 2>,
+    in_t: FastLinear<B>,
     conv_w: Vec<f32>, // [conv_dim, K]
     conv_b: Vec<f32>, // [conv_dim]
     dt_b: Vec<f32>,   // [heads]
     a: Vec<f32>,      // [heads]
     d: Vec<f32>,      // [heads]
     norm_gated: Tensor<B, 1>,
-    out_t: Tensor<B, 2>,
+    out_t: FastLinear<B>,
 }
 
 enum TrunkMix<B: Backend> {
@@ -333,29 +326,29 @@ struct Block<B: Backend> {
 }
 
 struct Weights<B: Backend> {
-    mixer_proj_t: Tensor<B, 2>,
+    mixer_proj_t: FastLinear<B>,
     mixer_norm: Tensor<B, 1>,
     trunk: Vec<Block<B>>,
     trunk_norm: Tensor<B, 1>,
 
     vad_norm_in: Tensor<B, 1>,
-    vad_down_t: Tensor<B, 2>,
+    vad_down_t: FastLinear<B>,
     vad_attn: AttnWeights<B>,
     vad_mlp: MlpWeights<B>,
     vad_norm_out: Tensor<B, 1>,
-    vad_ro_w_t: Tensor<B, 2>,
+    vad_ro_w_t: FastLinear<B>,
     vad_ro_b: Tensor<B, 1>,
-    vad_la_w_t: Tensor<B, 2>,
+    vad_la_w_t: FastLinear<B>,
     vad_la_b: Tensor<B, 1>,
 
     turn_norm_in: Tensor<B, 1>,
     turn_emb_w: Tensor<B, 1>,
     turn_emb_b: Tensor<B, 1>,
-    turn_down_t: Tensor<B, 2>,
+    turn_down_t: FastLinear<B>,
     turn_attn: AttnWeights<B>,
     turn_mlp: MlpWeights<B>,
     turn_norm_out: Tensor<B, 1>,
-    turn_ro_w_t: Tensor<B, 2>,
+    turn_ro_w_t: FastLinear<B>,
     turn_ro_b: Tensor<B, 1>,
 }
 
@@ -495,9 +488,9 @@ fn rms_norm<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B
 
 fn run_mlp<B: Backend>(x: Tensor<B, 2>, w: &MlpWeights<B>, eps: f32) -> Tensor<B, 2> {
     let h = rms_norm(x.clone(), &w.norm, eps);
-    let g = silu(h.clone().mm(w.gate_t.clone()));
-    let u = h.mm(w.up_t.clone());
-    x + (g * u).mm(w.down_t.clone())
+    let g = silu(h.clone().lin(&w.gate_t));
+    let u = h.lin(&w.up_t);
+    x + (g * u).lin(&w.down_t)
 }
 
 fn fft_f64(
@@ -765,7 +758,7 @@ impl<B: Backend> Sava<B> {
         let heads_per_group = heads / groups;
 
         let h = rms_norm(x, &w.norm, hp.rms_eps);
-        let u_vec: Vec<f32> = h.mm(w.in_t.clone()).to_data().to_vec().unwrap();
+        let u_vec: Vec<f32> = h.lin(&w.in_t).to_data().to_vec().unwrap();
         let u_stride = inner + cdim + heads;
 
         let ss = self.state.ssm[layer_idx].as_mut().unwrap();
@@ -836,7 +829,7 @@ impl<B: Backend> Sava<B> {
 
         let yg = Tensor::<B, 2>::from_data(TensorData::new(yg_vec, [n, inner]), &self.device)
             * w.norm_gated.clone().unsqueeze_dim::<2>(0);
-        yg.mm(w.out_t.clone())
+        yg.lin(&w.out_t)
     }
 
     fn run_attn_layer(
@@ -856,7 +849,7 @@ impl<B: Backend> Sava<B> {
         let scale = (hd as f32).sqrt().recip();
 
         let qkv_vec: Vec<f32> = rms_norm(x, &w.norm, eps)
-            .mm(w.qkv_t.clone())
+            .lin(&w.qkv_t)
             .to_data()
             .to_vec()
             .unwrap();
@@ -972,7 +965,7 @@ impl<B: Backend> Sava<B> {
         }
 
         let o_t = Tensor::<B, 2>::from_data(TensorData::new(out_vec, [n, h_cnt * hd]), &self.device);
-        o_t.mm(w.out_t.clone())
+        o_t.lin(&w.out_t)
     }
 
     /// Step `n_frames = pcm.len() / frame_samples` whole frames through the stream.
@@ -1008,7 +1001,7 @@ impl<B: Backend> Sava<B> {
 
             let x_in = Tensor::<B, 2>::from_data(TensorData::new(mixer_in, [n, 2 * rw]), &self.device);
             let mut x = rms_norm(
-                x_in.mm(self.w.mixer_proj_t.clone()),
+                x_in.lin(&self.w.mixer_proj_t),
                 &self.w.mixer_norm,
                 eps,
             );
@@ -1042,7 +1035,7 @@ impl<B: Backend> Sava<B> {
             let hn = rms_norm(x, &self.w.trunk_norm, eps);
 
             // VAD head
-            let v = rms_norm(hn.clone(), &self.w.vad_norm_in, eps).mm(self.w.vad_down_t.clone());
+            let v = rms_norm(hn.clone(), &self.w.vad_norm_in, eps).lin(&self.w.vad_down_t);
             let vad_attn_w = AttnWeights {
                 norm: self.w.vad_attn.norm.clone(),
                 qkv_t: self.w.vad_attn.qkv_t.clone(),
@@ -1055,12 +1048,12 @@ impl<B: Backend> Sava<B> {
             attn_idx += 1;
             let v = v.clone() + self.run_attn_layer(vad_li, v, &vad_attn_w, &vad_a_hp);
             let v = rms_norm(run_mlp(v, &self.w.vad_mlp, eps), &self.w.vad_norm_out, eps);
-            let logit: Vec<f32> = (v.clone().mm(self.w.vad_ro_w_t.clone())
+            let logit: Vec<f32> = (v.clone().lin(&self.w.vad_ro_w_t)
                 + self.w.vad_ro_b.clone().unsqueeze_dim::<2>(0))
             .to_data()
             .to_vec()
             .unwrap();
-            let logit_la: Vec<f32> = (v.mm(self.w.vad_la_w_t.clone())
+            let logit_la: Vec<f32> = (v.lin(&self.w.vad_la_w_t)
                 + self.w.vad_la_b.clone().unsqueeze_dim::<2>(0))
             .to_data()
             .to_vec()
@@ -1077,7 +1070,7 @@ impl<B: Backend> Sava<B> {
                 + self.w.turn_emb_b.clone().unsqueeze_dim::<2>(0);
             let hn_turn = rms_norm(hn, &self.w.turn_norm_in, eps);
             let turn_in = Tensor::cat(vec![hn_turn, turn_emb], 1);
-            let tt = turn_in.mm(self.w.turn_down_t.clone());
+            let tt = turn_in.lin(&self.w.turn_down_t);
             let turn_attn_w = AttnWeights {
                 norm: self.w.turn_attn.norm.clone(),
                 qkv_t: self.w.turn_attn.qkv_t.clone(),
@@ -1088,7 +1081,7 @@ impl<B: Backend> Sava<B> {
             let turn_a_hp = self.hp.turn_attn.clone();
             let tt = tt.clone() + self.run_attn_layer(attn_idx, tt, &turn_attn_w, &turn_a_hp);
             let turn_hidden = rms_norm(run_mlp(tt, &self.w.turn_mlp, eps), &self.w.turn_norm_out, eps);
-            let turn_logits: Vec<f32> = (turn_hidden.mm(self.w.turn_ro_w_t.clone())
+            let turn_logits: Vec<f32> = (turn_hidden.lin(&self.w.turn_ro_w_t)
                 + self.w.turn_ro_b.clone().unsqueeze_dim::<2>(0))
             .to_data()
             .to_vec()

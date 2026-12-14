@@ -3,7 +3,7 @@
 //! Port of transcribe.cpp's `src/arch/voxtral/` (voxtral-mini-3b-2507,
 //! voxtral-small-24b-2507).
 
-use crate::fast_ops::Mm;
+use crate::fast_linear::{FastLinear, LinExt};
 use std::time::Instant;
 
 use crate::fast_ops::{attention, gelu};
@@ -326,8 +326,8 @@ struct VoxtralWeights<B: Backend, D: Backend> {
     ln_post_b: Tensor<B, 1>,
     enc_blocks: Vec<EncBlock<B>>,
 
-    proj_linear_1_w_t: Tensor<B, 2>, // [proj_in, dec_hidden]
-    proj_linear_2_w_t: Tensor<B, 2>, // [dec_hidden, dec_hidden]
+    proj_linear_1_w_t: FastLinear<B>, // [proj_in, dec_hidden]
+    proj_linear_2_w_t: FastLinear<B>, // [dec_hidden, dec_hidden]
 
     token_embd: crate::fast_linear::EmbeddingTable, // [vocab, dec_hidden], in the GGUF's precision
     output: crate::fast_linear::FastLinear<D>, // dec_hidden -> vocab (UNTIED)
@@ -357,18 +357,8 @@ fn load_linear_t<B: Backend>(
     expected_in: usize,
     expected_out: usize,
     device: &B::Device,
-) -> Result<Tensor<B, 2>, SessionError> {
-    // GGUF stores dims in ggml order [ne0, ne1] = [in, out], with row-major
-    // layout [out, in] in memory.
-    let (data, ne0, ne1) = gguf.load_matrix(name)?;
-    if ne0 != expected_in || ne1 != expected_out {
-        return Err(SessionError::Other(format!(
-            "voxtral: tensor {name} ggml shape [{ne0}, {ne1}] != [{expected_in}, {expected_out}]"
-        )));
-    }
-    let t: Tensor<B, 2> =
-        Tensor::from_data(TensorData::new(data, [expected_out, expected_in]), device);
-    Ok(crate::transpose_contiguous(t))
+) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(gguf, name, None, expected_in, expected_out, device)
 }
 
 fn load_2d<B: Backend>(
@@ -662,8 +652,8 @@ impl<B: Backend> Voxtral<B> {
         let x = layer_norm_2d(x, &self.w.ln_post_w, &self.w.ln_post_b, K_ENC_LN_EPS);
         let n_audio = self.hp.audio_tokens_per_chunk();
         let grouped = x.reshape([n_audio, self.hp.proj_in]);
-        let p = gelu(grouped.mm(self.w.proj_linear_1_w_t.clone()));
-        p.mm(self.w.proj_linear_2_w_t.clone())
+        let p = gelu(grouped.lin(&self.w.proj_linear_1_w_t));
+        p.lin(&self.w.proj_linear_2_w_t)
     }
 
     /// Embedding rows of `ids`, appended to `out`.

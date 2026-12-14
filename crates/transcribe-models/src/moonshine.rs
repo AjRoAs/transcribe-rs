@@ -10,6 +10,7 @@
 //!   encoder K/V, SwiGLU MLP `silu(gate) * x_proj`), final bias-less LN,
 //!   tied logits head, greedy decoding with repetition guard.
 
+use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::Mm;
 use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
@@ -335,18 +336,8 @@ fn load_linear_t<B: Backend>(
     in_dim: usize,
     out_dim: usize,
     device: &B::Device,
-) -> Result<Tensor<B, 2>, SessionError> {
-    let data = gguf.load_f32(name)?;
-    if data.len() != out_dim * in_dim {
-        return Err(SessionError::Other(format!(
-            "moonshine: tensor {name} len {} != expected {}x{}",
-            data.len(),
-            out_dim,
-            in_dim
-        )));
-    }
-    let w = Tensor::<B, 2>::from_data(TensorData::new(data, [out_dim, in_dim]), device);
-    Ok(crate::transpose_contiguous(w))
+) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(gguf, name, None, in_dim, out_dim, device)
 }
 
 /// Load a 3D Conv1d weight stored in GGUF as `[K, in_ch, out_ch]` (row-major `[out_ch, in_ch, K]`).
@@ -387,14 +378,14 @@ struct EncStem<B: Backend> {
 
 struct EncBlock<B: Backend> {
     norm_attn_w: Tensor<B, 1>,
-    attn_q_t: Tensor<B, 2>,
-    attn_k_t: Tensor<B, 2>,
-    attn_v_t: Tensor<B, 2>,
-    attn_out_t: Tensor<B, 2>,
+    attn_q_t: FastLinear<B>,
+    attn_k_t: FastLinear<B>,
+    attn_v_t: FastLinear<B>,
+    attn_out_t: FastLinear<B>,
     norm_ffn_w: Tensor<B, 1>,
-    ffn_fc1_t: Tensor<B, 2>,
+    ffn_fc1_t: FastLinear<B>,
     ffn_fc1_b: Tensor<B, 1>,
-    ffn_fc2_t: Tensor<B, 2>,
+    ffn_fc2_t: FastLinear<B>,
     ffn_fc2_b: Tensor<B, 1>,
 }
 
@@ -407,8 +398,8 @@ struct DecBlock<B: Backend> {
 
     norm_cross_w: Tensor<B, 1>,
     cross_q: crate::fast_linear::FastLinear<B>,
-    cross_k_t: Tensor<B, 2>,
-    cross_v_t: Tensor<B, 2>,
+    cross_k_t: FastLinear<B>,
+    cross_v_t: FastLinear<B>,
     cross_out: crate::fast_linear::FastLinear<B>,
 
     norm_ffn_w: Tensor<B, 1>,
@@ -781,16 +772,16 @@ impl<B: Backend> Moonshine<B> {
             let y = layer_norm_no_bias(h.clone(), &blk.norm_attn_w, 1e-5);
             let q = y
                 .clone()
-                .mm(blk.attn_q_t.clone())
+                .lin(&blk.attn_q_t)
                 .reshape([t, n_heads, head_dim])
                 .swap_dims(0, 1);
             let k = y
                 .clone()
-                .mm(blk.attn_k_t.clone())
+                .lin(&blk.attn_k_t)
                 .reshape([t, n_heads, head_dim])
                 .swap_dims(0, 1);
             let v = y
-                .mm(blk.attn_v_t.clone())
+                .lin(&blk.attn_v_t)
                 .reshape([t, n_heads, head_dim])
                 .swap_dims(0, 1);
 
@@ -798,12 +789,12 @@ impl<B: Backend> Moonshine<B> {
             let k = apply_partial_rope(k, 0, rot_dim, self.hp.rope_theta, &self.device);
 
             let ctx = crate::fast_ops::attention_heads(q, k, v, scale)
-                .mm(blk.attn_out_t.clone());
+                .lin(&blk.attn_out_t);
             h = h + ctx;
 
             let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
-            let ff = gelu(y.mm(blk.ffn_fc1_t.clone()) + blk.ffn_fc1_b.clone().unsqueeze_dim(0))
-                .mm(blk.ffn_fc2_t.clone())
+            let ff = gelu(y.lin(&blk.ffn_fc1_t) + blk.ffn_fc1_b.clone().unsqueeze_dim(0))
+                .lin(&blk.ffn_fc2_t)
                 + blk.ffn_fc2_b.clone().unsqueeze_dim(0);
             h = h + ff;
         }
@@ -831,12 +822,12 @@ impl<B: Backend> Moonshine<B> {
         for blk in &self.weights.dec_blocks {
             let ck = enc_out
                 .clone()
-                .mm(blk.cross_k_t.clone())
+                .lin(&blk.cross_k_t)
                 .reshape([t_enc, n_heads, head_dim])
                 .swap_dims(0, 1);
             let cv = enc_out
                 .clone()
-                .mm(blk.cross_v_t.clone())
+                .lin(&blk.cross_v_t)
                 .reshape([t_enc, n_heads, head_dim])
                 .swap_dims(0, 1);
             // Stored as K^T, compacted once: the per-token matmul reuses it as-is.

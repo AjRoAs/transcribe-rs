@@ -4,7 +4,7 @@
 //! with Kaldi HTK fbank + LFR + CMVN frontend, 4-token prefix embedding
 //! (language / event+emotion / ITN), sinusoidal PE, and greedy CTC decoding.
 
-use crate::fast_ops::Mm;
+use crate::fast_linear::{FastLinear, LinExt};
 use burn::tensor::activation::relu;
 use burn::tensor::backend::Backend;
 use crate::conv1d;
@@ -29,20 +29,20 @@ pub(crate) struct SanmBlock<B: Backend> {
     pub norm_attn_w: Tensor<B, 1>,
     pub norm_attn_b: Tensor<B, 1>,
     /// Transposed [d_in, 3 * d_model] for `x @ w_t`.
-    pub attn_qkv_w_t: Tensor<B, 2>,
+    pub attn_qkv_w_t: FastLinear<B>,
     pub attn_qkv_b: Tensor<B, 1>,
     /// Transposed [d_model, d_model].
-    pub attn_out_w_t: Tensor<B, 2>,
+    pub attn_out_w_t: FastLinear<B>,
     pub attn_out_b: Tensor<B, 1>,
     /// Depthwise conv1d kernel [d_model, 1, kernel].
     pub attn_fsmn_w: Tensor<B, 3>,
     pub norm_ffn_w: Tensor<B, 1>,
     pub norm_ffn_b: Tensor<B, 1>,
     /// Transposed [d_model, d_ff].
-    pub ffn_fc1_w_t: Tensor<B, 2>,
+    pub ffn_fc1_w_t: FastLinear<B>,
     pub ffn_fc1_b: Tensor<B, 1>,
     /// Transposed [d_ff, d_model].
-    pub ffn_fc2_w_t: Tensor<B, 2>,
+    pub ffn_fc2_w_t: FastLinear<B>,
     pub ffn_fc2_b: Tensor<B, 1>,
 }
 
@@ -70,15 +70,8 @@ pub(crate) fn load_linear_t<B: Backend>(
     d_in: usize,
     d_out: usize,
     device: &B::Device,
-) -> Result<Tensor<B, 2>, SessionError> {
-    let (data, ne0, ne1) = gguf.load_matrix(name)?;
-    if ne0 != d_in || ne1 != d_out {
-        return Err(SessionError::Other(format!(
-            "{name}: expected ggml dims [{d_in}, {d_out}], got [{ne0}, {ne1}]"
-        )));
-    }
-    let w = Tensor::<B, 2>::from_data(TensorData::new(data, [d_out, d_in]), device);
-    Ok(crate::transpose_contiguous(w))
+) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(gguf, name, None, d_in, d_out, device)
 }
 
 pub(crate) fn load_sanm_block<B: Backend>(
@@ -178,7 +171,7 @@ pub(crate) fn sanm_attention<B: Backend>(
     let head_dim = d_model / n_heads;
     let scale = 1.0f32 / (head_dim as f32).sqrt();
 
-    let qkv = x.mm(b.attn_qkv_w_t.clone()) + b.attn_qkv_b.clone().unsqueeze::<2>();
+    let qkv = x.lin(&b.attn_qkv_w_t) + b.attn_qkv_b.clone().unsqueeze::<2>();
     let q = qkv.clone().slice([0..t, 0..d_model]);
     let k = qkv.clone().slice([0..t, d_model..(2 * d_model)]);
     let v = qkv.slice([0..t, (2 * d_model)..(3 * d_model)]);
@@ -200,15 +193,15 @@ pub(crate) fn sanm_attention<B: Backend>(
     let vh = v.reshape([t, n_heads, head_dim]).swap_dims(0, 1); // [H, T, D_h]
 
     let o = crate::fast_ops::attention_heads(qh, kh, vh, scale); // [T, d_model]
-    let o = o.mm(b.attn_out_w_t.clone()) + b.attn_out_b.clone().unsqueeze::<2>();
+    let o = o.lin(&b.attn_out_w_t) + b.attn_out_b.clone().unsqueeze::<2>();
 
     o + fsmn
 }
 
 pub(crate) fn sanm_ffn<B: Backend>(x: Tensor<B, 2>, b: &SanmBlock<B>) -> Tensor<B, 2> {
-    let h = x.mm(b.ffn_fc1_w_t.clone()) + b.ffn_fc1_b.clone().unsqueeze::<2>();
+    let h = x.lin(&b.ffn_fc1_w_t) + b.ffn_fc1_b.clone().unsqueeze::<2>();
     let h = relu(h);
-    h.mm(b.ffn_fc2_w_t.clone()) + b.ffn_fc2_b.clone().unsqueeze::<2>()
+    h.lin(&b.ffn_fc2_w_t) + b.ffn_fc2_b.clone().unsqueeze::<2>()
 }
 
 pub(crate) fn sanm_block_projection<B: Backend>(
@@ -383,7 +376,7 @@ pub struct SenseVoice<B: Backend> {
     tp_encoders: Vec<SanmBlock<B>>,
     tp_norm_w: Tensor<B, 1>,
     tp_norm_b: Tensor<B, 1>,
-    ctc_head_w_t: Tensor<B, 2>,
+    ctc_head_w_t: FastLinear<B>,
     ctc_head_b: Tensor<B, 1>,
 }
 
@@ -603,7 +596,7 @@ impl<B: Backend> Session for SenseVoice<B> {
                 }
                 x = sv_layer_norm(x, &self.tp_norm_w, &self.tp_norm_b);
 
-                let logits = x.mm(self.ctc_head_w_t.clone())
+                let logits = x.lin(&self.ctc_head_w_t)
                     + self.ctc_head_b.clone().unsqueeze::<2>();
                 let logits_vec: Vec<f32> = logits
                     .into_data()

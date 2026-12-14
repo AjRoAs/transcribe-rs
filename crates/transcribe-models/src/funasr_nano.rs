@@ -5,7 +5,7 @@
 //! adaptor (linear1 -> ReLU -> linear2 -> MHA + bottleneck FFN blocks)
 //! -> Qwen3-0.6B causal LM decoder.
 
-use crate::fast_ops::Mm;
+use crate::fast_linear::{FastLinear, LinExt};
 use burn::tensor::activation::relu;
 use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
@@ -55,26 +55,26 @@ struct FunAsrNanoHParams {
 struct AdaptorBlock<B: Backend> {
     norm_attn_w: Tensor<B, 1>,
     norm_attn_b: Tensor<B, 1>,
-    attn_q_w_t: Tensor<B, 2>,
+    attn_q_w_t: FastLinear<B>,
     attn_q_b: Tensor<B, 1>,
-    attn_k_w_t: Tensor<B, 2>,
+    attn_k_w_t: FastLinear<B>,
     attn_k_b: Tensor<B, 1>,
-    attn_v_w_t: Tensor<B, 2>,
+    attn_v_w_t: FastLinear<B>,
     attn_v_b: Tensor<B, 1>,
-    attn_out_w_t: Tensor<B, 2>,
+    attn_out_w_t: FastLinear<B>,
     attn_out_b: Tensor<B, 1>,
     norm_ffn_w: Tensor<B, 1>,
     norm_ffn_b: Tensor<B, 1>,
-    ffn_fc1_w_t: Tensor<B, 2>,
+    ffn_fc1_w_t: FastLinear<B>,
     ffn_fc1_b: Tensor<B, 1>,
-    ffn_fc2_w_t: Tensor<B, 2>,
+    ffn_fc2_w_t: FastLinear<B>,
     ffn_fc2_b: Tensor<B, 1>,
 }
 
 struct Adaptor<B: Backend> {
-    linear1_w_t: Tensor<B, 2>,
+    linear1_w_t: FastLinear<B>,
     linear1_b: Tensor<B, 1>,
-    linear2_w_t: Tensor<B, 2>,
+    linear2_w_t: FastLinear<B>,
     linear2_b: Tensor<B, 1>,
     blocks: Vec<AdaptorBlock<B>>,
 }
@@ -362,31 +362,31 @@ impl<B: Backend> FunasrNano<B> {
         let scale = 1.0f32 / (hd as f32).sqrt();
 
         let mut x = relu(
-            enc_out.mm(self.adaptor.linear1_w_t.clone())
+            enc_out.lin(&self.adaptor.linear1_w_t)
                 + self.adaptor.linear1_b.clone().unsqueeze::<2>(),
         );
-        x = x.mm(self.adaptor.linear2_w_t.clone())
+        x = x.lin(&self.adaptor.linear2_w_t)
             + self.adaptor.linear2_b.clone().unsqueeze::<2>();
 
         for blk in &self.adaptor.blocks {
             let y = layer_norm_eps(x.clone(), &blk.norm_attn_w, &blk.norm_attn_b, eps);
-            let q = (y.clone().mm(blk.attn_q_w_t.clone()) + blk.attn_q_b.clone().unsqueeze::<2>())
+            let q = (y.clone().lin(&blk.attn_q_w_t) + blk.attn_q_b.clone().unsqueeze::<2>())
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
-            let k = (y.clone().mm(blk.attn_k_w_t.clone()) + blk.attn_k_b.clone().unsqueeze::<2>())
+            let k = (y.clone().lin(&blk.attn_k_w_t) + blk.attn_k_b.clone().unsqueeze::<2>())
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
-            let v = (y.mm(blk.attn_v_w_t.clone()) + blk.attn_v_b.clone().unsqueeze::<2>())
+            let v = (y.lin(&blk.attn_v_w_t) + blk.attn_v_b.clone().unsqueeze::<2>())
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
             let o = crate::fast_ops::attention_heads(q, k, v, scale)
-                .mm(blk.attn_out_w_t.clone())
+                .lin(&blk.attn_out_w_t)
                 + blk.attn_out_b.clone().unsqueeze::<2>();
             x = x + o;
 
             let z = layer_norm_eps(x.clone(), &blk.norm_ffn_w, &blk.norm_ffn_b, eps);
-            let ffn = relu(z.mm(blk.ffn_fc1_w_t.clone()) + blk.ffn_fc1_b.clone().unsqueeze::<2>())
-                .mm(blk.ffn_fc2_w_t.clone())
+            let ffn = relu(z.lin(&blk.ffn_fc1_w_t) + blk.ffn_fc1_b.clone().unsqueeze::<2>())
+                .lin(&blk.ffn_fc2_w_t)
                 + blk.ffn_fc2_b.clone().unsqueeze::<2>();
             x = x + ffn;
         }

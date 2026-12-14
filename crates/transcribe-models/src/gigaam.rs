@@ -7,6 +7,7 @@
 //! downsampling, gated attention, and optional FiLM/fusion language
 //! conditioning) and both decoder heads (RNN-T LSTM+Joint and CTC).
 
+use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
 use crate::fast_ops::{silu, softmax};
@@ -416,15 +417,8 @@ fn load_lin<B: Backend>(
     in_dim: usize,
     out_dim: usize,
     device: &B::Device,
-) -> Result<Tensor<B, 2>, SessionError> {
-    let v = gguf.load_f32(name)?;
-    if v.len() != in_dim * out_dim {
-        return Err(SessionError::Other(format!(
-            "gigaam: tensor '{name}' len {} != {out_dim}*{in_dim}",
-            v.len()
-        )));
-    }
-    Ok(crate::tensor_from_row_major_t(&v, out_dim, in_dim, device))
+) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(gguf, name, None, in_dim, out_dim, device)
 }
 
 fn load_conv1d<B: Backend>(
@@ -471,38 +465,38 @@ fn load_conv2d<B: Backend>(
 struct ConformerBlock<B: Backend> {
     norm_ff1_w: Tensor<B, 1>,
     norm_ff1_b: Tensor<B, 1>,
-    ff1_lin1_t: Tensor<B, 2>,
+    ff1_lin1_t: FastLinear<B>,
     ff1_lin1_b: Tensor<B, 1>,
-    ff1_lin2_t: Tensor<B, 2>,
+    ff1_lin2_t: FastLinear<B>,
     ff1_lin2_b: Tensor<B, 1>,
 
     norm_attn_w: Tensor<B, 1>,
     norm_attn_b: Tensor<B, 1>,
-    attn_q_t: Tensor<B, 2>,
+    attn_q_t: FastLinear<B>,
     attn_q_b: Tensor<B, 1>,
-    attn_k_t: Tensor<B, 2>,
+    attn_k_t: FastLinear<B>,
     attn_k_b: Tensor<B, 1>,
-    attn_v_t: Tensor<B, 2>,
+    attn_v_t: FastLinear<B>,
     attn_v_b: Tensor<B, 1>,
-    attn_out_t: Tensor<B, 2>,
+    attn_out_t: FastLinear<B>,
     attn_out_b: Tensor<B, 1>,
 
     norm_conv_w: Tensor<B, 1>,
     norm_conv_b: Tensor<B, 1>,
-    conv_pw1_t: Tensor<B, 2>,
+    conv_pw1_t: FastLinear<B>,
     conv_pw1_b: Tensor<B, 1>,
     conv_dw_w: Tensor<B, 3>,
     conv_dw_b: Tensor<B, 1>,
     conv_ln_w: Tensor<B, 1>,
     conv_ln_b: Tensor<B, 1>,
-    conv_pw2_t: Tensor<B, 2>,
+    conv_pw2_t: FastLinear<B>,
     conv_pw2_b: Tensor<B, 1>,
 
     norm_ff2_w: Tensor<B, 1>,
     norm_ff2_b: Tensor<B, 1>,
-    ff2_lin1_t: Tensor<B, 2>,
+    ff2_lin1_t: FastLinear<B>,
     ff2_lin1_b: Tensor<B, 1>,
-    ff2_lin2_t: Tensor<B, 2>,
+    ff2_lin2_t: FastLinear<B>,
     ff2_lin2_b: Tensor<B, 1>,
 
     norm_out_w: Tensor<B, 1>,
@@ -572,53 +566,53 @@ struct ZapFrontend<B: Backend> {
     cn_pw1_b: Tensor<B, 1>,
     cn_pw2_w: Tensor<B, 4>,
     cn_pw2_b: Tensor<B, 1>,
-    out_w_t: Tensor<B, 2>,
+    out_w_t: FastLinear<B>,
     out_b: Tensor<B, 1>,
 }
 
 struct ZapConv<B: Backend> {
-    in_w_t: Tensor<B, 2>,
+    in_w_t: FastLinear<B>,
     in_b: Tensor<B, 1>,
     dw_w: Tensor<B, 3>,
     dw_b: Tensor<B, 1>,
     weighted_mean_w: Tensor<B, 1>,
-    out_w_t: Tensor<B, 2>,
+    out_w_t: FastLinear<B>,
     out_b: Tensor<B, 1>,
-    ff2_in_w_t: Tensor<B, 2>,
+    ff2_in_w_t: FastLinear<B>,
     ff2_in_b: Tensor<B, 1>,
-    ff2_out_w_t: Tensor<B, 2>,
+    ff2_out_w_t: FastLinear<B>,
     ff2_out_b: Tensor<B, 1>,
 }
 
 struct ZapLayer<B: Backend> {
-    ff1_in_w_t: Tensor<B, 2>,
+    ff1_in_w_t: FastLinear<B>,
     ff1_in_b: Tensor<B, 1>,
-    ff1_out_w_t: Tensor<B, 2>,
+    ff1_out_w_t: FastLinear<B>,
     ff1_out_b: Tensor<B, 1>,
     attn_in_norm_w: Tensor<B, 1>,
-    attn_qk_in_w_t: Tensor<B, 2>,
+    attn_qk_in_w_t: FastLinear<B>,
     attn_qk_in_b: Tensor<B, 1>,
-    attn_vg_in_w_t: Tensor<B, 2>,
+    attn_vg_in_w_t: FastLinear<B>,
     attn_vg_in_b: Tensor<B, 1>,
-    attn_out_w_t: Tensor<B, 2>,
+    attn_out_w_t: FastLinear<B>,
     attn_out_b: Tensor<B, 1>,
     conv: Option<ZapConv<B>>,
     out_norm_w: Tensor<B, 1>,
-    film: Option<(Tensor<B, 2>, Tensor<B, 1>)>,
+    film: Option<(FastLinear<B>, Tensor<B, 1>)>,
 }
 
 struct ZapStage<B: Backend> {
-    proj_w_t: Tensor<B, 2>,
-    proj_out_w_t: Tensor<B, 2>,
+    proj_w_t: FastLinear<B>,
+    proj_out_w_t: FastLinear<B>,
     layers: Vec<ZapLayer<B>>,
 }
 
 struct ZapLanguage<B: Backend> {
     embed: Vec<f32>, // [n_rows, language_dim]
-    fusion_in_w_t: Tensor<B, 2>,
-    fusion_lang_w_t: Tensor<B, 2>,
+    fusion_in_w_t: FastLinear<B>,
+    fusion_lang_w_t: FastLinear<B>,
     fusion_in_b: Tensor<B, 1>,
-    fusion_out_w_t: Tensor<B, 2>,
+    fusion_out_w_t: FastLinear<B>,
     fusion_out_b: Tensor<B, 1>,
 }
 
@@ -1191,31 +1185,31 @@ impl<B: Backend> Gigaam<B> {
         for b in &enc.blocks {
             // Macaron FF1
             let y = layer_norm(x.clone(), &b.norm_ff1_w, &b.norm_ff1_b, CONFORMER_LN_EPS);
-            let y = silu(y.mm(b.ff1_lin1_t.clone()) + b.ff1_lin1_b.clone().unsqueeze_dim::<2>(0))
-                .mm(b.ff1_lin2_t.clone())
+            let y = silu(y.lin(&b.ff1_lin1_t) + b.ff1_lin1_b.clone().unsqueeze_dim::<2>(0))
+                .lin(&b.ff1_lin2_t)
                 + b.ff1_lin2_b.clone().unsqueeze_dim::<2>(0);
             x = x + y * 0.5;
 
             // Pre-projection Rotary Self-Attention
             let y = layer_norm(x.clone(), &b.norm_attn_w, &b.norm_attn_b, CONFORMER_LN_EPS);
             let y_rot = apply_rope_neox(y.clone().reshape([t_enc, n_heads, hd]), &cos, &sin).reshape([t_enc, d]);
-            let q = (y_rot.clone().mm(b.attn_q_t.clone()) + b.attn_q_b.clone().unsqueeze_dim::<2>(0))
+            let q = (y_rot.clone().lin(&b.attn_q_t) + b.attn_q_b.clone().unsqueeze_dim::<2>(0))
                 .reshape([t_enc, n_heads, hd])
                 .swap_dims(0, 1);
-            let k_t = (y_rot.mm(b.attn_k_t.clone()) + b.attn_k_b.clone().unsqueeze_dim::<2>(0))
+            let k_t = (y_rot.lin(&b.attn_k_t) + b.attn_k_b.clone().unsqueeze_dim::<2>(0))
                 .reshape([t_enc, n_heads, hd])
                 .swap_dims(0, 1)
                 .swap_dims(1, 2);
-            let v = (y.mm(b.attn_v_t.clone()) + b.attn_v_b.clone().unsqueeze_dim::<2>(0))
+            let v = (y.lin(&b.attn_v_t) + b.attn_v_b.clone().unsqueeze_dim::<2>(0))
                 .reshape([t_enc, n_heads, hd])
                 .swap_dims(0, 1);
             let o = crate::fast_ops::attention_heads(q, k_t.swap_dims(1, 2), v, scale);
-            let o = o.mm(b.attn_out_t.clone()) + b.attn_out_b.clone().unsqueeze_dim::<2>(0);
+            let o = o.lin(&b.attn_out_t) + b.attn_out_b.clone().unsqueeze_dim::<2>(0);
             x = x + o;
 
             // Conv module
             let y = layer_norm(x.clone(), &b.norm_conv_w, &b.norm_conv_b, CONFORMER_LN_EPS);
-            let pw1 = y.mm(b.conv_pw1_t.clone()) + b.conv_pw1_b.clone().unsqueeze_dim::<2>(0);
+            let pw1 = y.lin(&b.conv_pw1_t) + b.conv_pw1_b.clone().unsqueeze_dim::<2>(0);
             let a = pw1.clone().slice([0..t_enc, 0..d]);
             let g = sigmoid(pw1.slice([0..t_enc, d..2 * d]));
             let gated = (a * g).transpose().unsqueeze_dim::<3>(0); // [1, d, T_enc]
@@ -1228,13 +1222,13 @@ impl<B: Backend> Gigaam<B> {
             .squeeze::<2>(0)
             .transpose();
             let dw = silu(layer_norm(dw, &b.conv_ln_w, &b.conv_ln_b, CONFORMER_LN_EPS));
-            let y = dw.mm(b.conv_pw2_t.clone()) + b.conv_pw2_b.clone().unsqueeze_dim::<2>(0);
+            let y = dw.lin(&b.conv_pw2_t) + b.conv_pw2_b.clone().unsqueeze_dim::<2>(0);
             x = x + y;
 
             // Macaron FF2
             let y = layer_norm(x.clone(), &b.norm_ff2_w, &b.norm_ff2_b, CONFORMER_LN_EPS);
-            let y = silu(y.mm(b.ff2_lin1_t.clone()) + b.ff2_lin1_b.clone().unsqueeze_dim::<2>(0))
-                .mm(b.ff2_lin2_t.clone())
+            let y = silu(y.lin(&b.ff2_lin1_t) + b.ff2_lin1_b.clone().unsqueeze_dim::<2>(0))
+                .lin(&b.ff2_lin2_t)
                 + b.ff2_lin2_b.clone().unsqueeze_dim::<2>(0);
             x = x + y * 0.5;
 
@@ -1290,7 +1284,7 @@ impl<B: Backend> Gigaam<B> {
         let x = res + y;
         // [1, c2, t_orig, f_out] -> [t_orig, c2 * f_out]
         let x = x.squeeze::<3>(0).swap_dims(0, 1).reshape([t_orig, c2 * f_out]);
-        let mut x = x.mm(enc.fe.out_w_t.clone()) + enc.fe.out_b.clone().unsqueeze_dim::<2>(0);
+        let mut x = x.lin(&enc.fe.out_w_t) + enc.fe.out_b.clone().unsqueeze_dim::<2>(0);
 
         let max_ds = self.hp.zap_max_downsampling;
         let pad_t = if t_orig % max_ds == 0 { 0 } else { max_ds - (t_orig % max_ds) };
@@ -1316,7 +1310,7 @@ impl<B: Backend> Gigaam<B> {
                 x = x.reshape([t_s, d * ds]);
             }
             let stack_res = x.clone();
-            x = x.mm(sw.proj_w_t.clone());
+            x = x.lin(&sw.proj_w_t);
             let mut bypass = x.clone() * shp.residual_scales[0];
             x = x * shp.input_scale;
 
@@ -1333,34 +1327,34 @@ impl<B: Backend> Gigaam<B> {
 
                 // FF1
                 let ff1 = zap_act_2d(
-                    x.clone().mm(lw.ff1_in_w_t.clone()) + lw.ff1_in_b.clone().unsqueeze_dim::<2>(0),
+                    x.clone().lin(&lw.ff1_in_w_t) + lw.ff1_in_b.clone().unsqueeze_dim::<2>(0),
                     swish,
                     false,
                 )
-                .mm(lw.ff1_out_w_t.clone())
+                .lin(&lw.ff1_out_w_t)
                     + lw.ff1_out_b.clone().unsqueeze_dim::<2>(0);
                 x = x + ff1;
 
                 // Attention
                 let qk_norm = zap_rms_norm(qk_in, &lw.attn_in_norm_w);
-                let qk = qk_norm.mm(lw.attn_qk_in_w_t.clone()) + lw.attn_qk_in_b.clone().unsqueeze_dim::<2>(0);
+                let qk = qk_norm.lin(&lw.attn_qk_in_w_t) + lw.attn_qk_in_b.clone().unsqueeze_dim::<2>(0);
                 let qk_rot = apply_zap_rope_pairs(qk.reshape([t_s, 2 * h_cnt, qdim]), &rope_cos, &rope_sin);
                 let q = qk_rot.clone().slice([0..t_s, 0..h_cnt, 0..qdim]).swap_dims(0, 1);
                 let k_t = qk_rot.slice([0..t_s, h_cnt..2 * h_cnt, 0..qdim]).swap_dims(0, 1).swap_dims(1, 2);
-                let vg = x.clone().mm(lw.attn_vg_in_w_t.clone()) + lw.attn_vg_in_b.clone().unsqueeze_dim::<2>(0);
+                let vg = x.clone().lin(&lw.attn_vg_in_w_t) + lw.attn_vg_in_b.clone().unsqueeze_dim::<2>(0);
                 let v_raw = vg.clone().slice([0..t_s, 0..dv]);
                 let g_in = sigmoid(vg.clone().slice([0..t_s, dv..2 * dv]));
                 let g_out = sigmoid(vg.slice([0..t_s, 2 * dv..3 * dv]));
                 let v = (v_raw * g_in).reshape([t_s, h_cnt, vdim]).swap_dims(0, 1);
                 let scores = softmax(q.mm_scaled(k_t, scale), 2);
                 let o = scores.mm(v).swap_dims(0, 1).reshape([t_s, dv]) * g_out;
-                let o = o.mm(lw.attn_out_w_t.clone()) + lw.attn_out_b.clone().unsqueeze_dim::<2>(0);
+                let o = o.lin(&lw.attn_out_w_t) + lw.attn_out_b.clone().unsqueeze_dim::<2>(0);
                 x = x + o;
 
                 // Optional Conv + FF2
                 if let Some(cv) = &lw.conv {
                     let sd = shp.dim;
-                    let cg = x.clone().mm(cv.in_w_t.clone()) + cv.in_b.clone().unsqueeze_dim::<2>(0);
+                    let cg = x.clone().lin(&cv.in_w_t) + cv.in_b.clone().unsqueeze_dim::<2>(0);
                     let cx = cg.clone().slice([0..t_s, 0..sd]);
                     let gate = sigmoid(cg.slice([0..t_s, sd..2 * sd]));
                     let mean = cx.clone().mean_dim(0) * cv.weighted_mean_w.clone().unsqueeze_dim::<2>(0);
@@ -1373,16 +1367,16 @@ impl<B: Backend> Gigaam<B> {
                     )
                     .squeeze::<2>(0)
                     .transpose();
-                    let cy = zap_act_2d((dw + mean) * gate, swish, false).mm(cv.out_w_t.clone())
+                    let cy = zap_act_2d((dw + mean) * gate, swish, false).lin(&cv.out_w_t)
                         + cv.out_b.clone().unsqueeze_dim::<2>(0);
                     x = x + cy;
 
                     let ff2 = zap_act_2d(
-                        x.clone().mm(cv.ff2_in_w_t.clone()) + cv.ff2_in_b.clone().unsqueeze_dim::<2>(0),
+                        x.clone().lin(&cv.ff2_in_w_t) + cv.ff2_in_b.clone().unsqueeze_dim::<2>(0),
                         swish,
                         false,
                     )
-                    .mm(cv.ff2_out_w_t.clone())
+                    .lin(&cv.ff2_out_w_t)
                         + cv.ff2_out_b.clone().unsqueeze_dim::<2>(0);
                     x = x + ff2;
                 }
@@ -1390,7 +1384,7 @@ impl<B: Backend> Gigaam<B> {
                 let blended = residual.clone() + (x - residual) * 0.25;
                 x = zap_rms_norm(blended, &lw.out_norm_w);
                 if let (Some((fw, fb)), Some(lv)) = (&lw.film, &lang_vec) {
-                    let film = lv.clone().mm(fw.clone()) + fb.clone().unsqueeze_dim::<2>(0);
+                    let film = lv.clone().lin(fw) + fb.clone().unsqueeze_dim::<2>(0);
                     let sd = shp.dim;
                     let gamma = film.clone().slice([0..1, 0..sd]) + 1.0;
                     let beta = film.slice([0..1, sd..2 * sd]);
@@ -1399,7 +1393,7 @@ impl<B: Backend> Gigaam<B> {
                 bypass = bypass + x.clone() * shp.residual_scales[l + 1];
             }
 
-            x = stack_res + bypass.mm(sw.proj_out_w_t.clone());
+            x = stack_res + bypass.lin(&sw.proj_out_w_t);
             if ds > 1 {
                 x = x.reshape([t_pad, d]);
             }
@@ -1413,8 +1407,8 @@ impl<B: Backend> Gigaam<B> {
         x = x * (ms + eps2).sqrt().recip() * self.hp.zap_out_norm_scale;
 
         if let (Some(zl), Some(lv)) = (&enc.lang, &lang_vec) {
-            let bias = lv.clone().mm(zl.fusion_lang_w_t.clone()) + zl.fusion_in_b.clone().unsqueeze_dim::<2>(0);
-            let y = relu(x.clone().mm(zl.fusion_in_w_t.clone()) + bias).mm(zl.fusion_out_w_t.clone())
+            let bias = lv.clone().lin(&zl.fusion_lang_w_t) + zl.fusion_in_b.clone().unsqueeze_dim::<2>(0);
+            let y = relu(x.clone().lin(&zl.fusion_in_w_t) + bias).lin(&zl.fusion_out_w_t)
                 + zl.fusion_out_b.clone().unsqueeze_dim::<2>(0);
             x = x + y;
         }

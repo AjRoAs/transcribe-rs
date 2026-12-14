@@ -3,6 +3,7 @@
 //! Port of transcribe.cpp's `src/arch/canary_qwen/` (FastConformer perception encoder
 //! + Linear(1024 -> 2048) projection + Qwen3-1.7B causal LM decoder).
 
+use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::Mm;
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
@@ -217,15 +218,15 @@ fn causal_mask<B: Backend>(n_tokens: usize, n_kv: usize, n_past: usize, device: 
 struct QwenDecBlock<B: Backend> {
     norm_attn_w: Tensor<B, 1>,
     norm_ffn_w: Tensor<B, 1>,
-    attn_q_w_t: Tensor<B, 2>,
-    attn_k_w_t: Tensor<B, 2>,
-    attn_v_w_t: Tensor<B, 2>,
-    attn_o_w_t: Tensor<B, 2>,
+    attn_q_w_t: FastLinear<B>,
+    attn_k_w_t: FastLinear<B>,
+    attn_v_w_t: FastLinear<B>,
+    attn_o_w_t: FastLinear<B>,
     attn_q_norm: Tensor<B, 1>,
     attn_k_norm: Tensor<B, 1>,
-    ffn_gate_w_t: Tensor<B, 2>,
-    ffn_up_w_t: Tensor<B, 2>,
-    ffn_down_w_t: Tensor<B, 2>,
+    ffn_gate_w_t: FastLinear<B>,
+    ffn_up_w_t: FastLinear<B>,
+    ffn_down_w_t: FastLinear<B>,
 }
 
 impl<B: Backend> QwenDecBlock<B> {
@@ -357,16 +358,16 @@ impl<B: Backend> CanaryQwen<B> {
             let xn = rms_norm_2d(x.clone(), &blk.norm_attn_w, eps);
             let q = xn
                 .clone()
-                .mm(blk.attn_q_w_t.clone())
+                .lin(&blk.attn_q_w_t)
                 .reshape([n_tokens, nh, hd])
                 .swap_dims(0, 1);
             let k = xn
                 .clone()
-                .mm(blk.attn_k_w_t.clone())
+                .lin(&blk.attn_k_w_t)
                 .reshape([n_tokens, nkv, hd])
                 .swap_dims(0, 1);
             let v_new = xn
-                .mm(blk.attn_v_w_t.clone())
+                .lin(&blk.attn_v_w_t)
                 .reshape([n_tokens, nkv, hd])
                 .swap_dims(0, 1);
 
@@ -392,14 +393,14 @@ impl<B: Backend> CanaryQwen<B> {
             }
             let attn = softmax(scores, 2);
             let o = attn.mm(v_rep).swap_dims(0, 1).reshape([n_tokens, hidden]);
-            let o = o.mm(blk.attn_o_w_t.clone());
+            let o = o.lin(&blk.attn_o_w_t);
             x = x + o;
 
             // SwiGLU FFN
             let xn = rms_norm_2d(x.clone(), &blk.norm_ffn_w, eps);
-            let gate = silu(xn.clone().mm(blk.ffn_gate_w_t.clone()));
-            let up = xn.mm(blk.ffn_up_w_t.clone());
-            let ff = (gate * up).mm(blk.ffn_down_w_t.clone());
+            let gate = silu(xn.clone().lin(&blk.ffn_gate_w_t));
+            let up = xn.lin(&blk.ffn_up_w_t);
+            let ff = (gate * up).lin(&blk.ffn_down_w_t);
             x = x + ff;
         }
 

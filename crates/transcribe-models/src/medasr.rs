@@ -6,7 +6,7 @@
 //! bias=false LayerNorms/linears, load-time fused BatchNorm in the conv module,
 //! scaled macaron FF [1.5, 0.5] and conv [2.0, 1.0] residuals, and a k=1 CTC head.
 
-use crate::fast_ops::Mm;
+use crate::fast_linear::{FastLinear, LinExt};
 use burn::tensor::activation::{relu, sigmoid};
 use crate::fast_ops::silu;
 use burn::tensor::backend::Backend;
@@ -154,15 +154,8 @@ fn load_lin<B: Backend>(
     in_dim: usize,
     out_dim: usize,
     device: &B::Device,
-) -> Result<Tensor<B, 2>, SessionError> {
-    let v = gguf.load_f32(name)?;
-    if v.len() != in_dim * out_dim {
-        return Err(SessionError::Other(format!(
-            "medasr: tensor '{name}' len {} != {out_dim}*{in_dim}",
-            v.len()
-        )));
-    }
-    Ok(crate::tensor_from_row_major_t(&v, out_dim, in_dim, device))
+) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(gguf, name, None, in_dim, out_dim, device)
 }
 
 fn load_conv1d<B: Backend>(
@@ -184,34 +177,34 @@ fn load_conv1d<B: Backend>(
 }
 
 struct Subsampling<B: Backend> {
-    dense0_w_t: Tensor<B, 2>,
+    dense0_w_t: FastLinear<B>,
     dense0_b: Tensor<B, 1>,
     conv0_w: Tensor<B, 3>,
     conv0_b: Tensor<B, 1>,
     conv1_w: Tensor<B, 3>,
     conv1_b: Tensor<B, 1>,
-    dense1_w_t: Tensor<B, 2>,
+    dense1_w_t: FastLinear<B>,
     dense1_b: Tensor<B, 1>,
 }
 
 struct ConformerBlock<B: Backend> {
     norm_ff1_w: Tensor<B, 1>,
-    ff1_up_t: Tensor<B, 2>,
-    ff1_down_t: Tensor<B, 2>,
+    ff1_up_t: FastLinear<B>,
+    ff1_down_t: FastLinear<B>,
     norm_attn_w: Tensor<B, 1>,
-    attn_q_t: Tensor<B, 2>,
-    attn_k_t: Tensor<B, 2>,
-    attn_v_t: Tensor<B, 2>,
-    attn_o_t: Tensor<B, 2>,
+    attn_q_t: FastLinear<B>,
+    attn_k_t: FastLinear<B>,
+    attn_v_t: FastLinear<B>,
+    attn_o_t: FastLinear<B>,
     norm_conv_w: Tensor<B, 1>,
-    conv_pw1_t: Tensor<B, 2>,
+    conv_pw1_t: FastLinear<B>,
     conv_dw_w: Tensor<B, 3>, // [d_model, 1, k]
     conv_bn_scale: Tensor<B, 1>,
     conv_bn_bias: Tensor<B, 1>,
-    conv_pw2_t: Tensor<B, 2>,
+    conv_pw2_t: FastLinear<B>,
     norm_ff2_w: Tensor<B, 1>,
-    ff2_up_t: Tensor<B, 2>,
-    ff2_down_t: Tensor<B, 2>,
+    ff2_up_t: FastLinear<B>,
+    ff2_down_t: FastLinear<B>,
     norm_post_w: Tensor<B, 1>,
 }
 
@@ -301,7 +294,7 @@ pub struct MedAsr<B: Backend> {
     sub: Subsampling<B>,
     blocks: Vec<ConformerBlock<B>>,
     enc_out_norm_w: Tensor<B, 1>,
-    ctc_proj_w_t: Tensor<B, 2>,
+    ctc_proj_w_t: FastLinear<B>,
     ctc_proj_b: Tensor<B, 1>,
     device: B::Device,
 }
@@ -413,7 +406,7 @@ impl<B: Backend> MedAsr<B> {
 
     fn run_subsampling(&self, mel_t_major: Tensor<B, 2>) -> Tensor<B, 2> {
         let x = relu(
-            mel_t_major.mm(self.sub.dense0_w_t.clone())
+            mel_t_major.lin(&self.sub.dense0_w_t)
                 + self.sub.dense0_b.clone().unsqueeze_dim::<2>(0),
         );
         // [T, d] -> [1, d, T]
@@ -423,7 +416,7 @@ impl<B: Backend> MedAsr<B> {
         let x = relu(conv1d(x, self.sub.conv1_w.clone(), Some(self.sub.conv1_b.clone()), opts));
         // [1, sub_c, T_enc] -> [T_enc, sub_c]
         let x = x.squeeze::<2>(0).transpose();
-        x.mm(self.sub.dense1_w_t.clone()) + self.sub.dense1_b.clone().unsqueeze_dim::<2>(0)
+        x.lin(&self.sub.dense1_w_t) + self.sub.dense1_b.clone().unsqueeze_dim::<2>(0)
     }
 
     fn run_block(&self, b: &ConformerBlock<B>, mut x: Tensor<B, 2>, cos: &Tensor<B, 3>, sin: &Tensor<B, 3>) -> Tensor<B, 2> {
@@ -436,24 +429,24 @@ impl<B: Backend> MedAsr<B> {
 
         // Macaron FF1
         let y = lasr_layer_norm(x.clone(), &b.norm_ff1_w, eps);
-        let y = silu(y.mm(b.ff1_up_t.clone())).mm(b.ff1_down_t.clone());
+        let y = silu(y.lin(&b.ff1_up_t)).lin(&b.ff1_down_t);
         x = x * self.hp.enc_ff_resid_w0 + y * self.hp.enc_ff_resid_w1;
 
         // Self-attention with NeoX RoPE
         let y = lasr_layer_norm(x.clone(), &b.norm_attn_w, eps);
-        let q = apply_rope_neox(y.clone().mm(b.attn_q_t.clone()).reshape([t, n_heads, hd]), cos, sin);
-        let k = apply_rope_neox(y.clone().mm(b.attn_k_t.clone()).reshape([t, n_heads, hd]), cos, sin);
-        let v = y.mm(b.attn_v_t.clone()).reshape([t, n_heads, hd]);
+        let q = apply_rope_neox(y.clone().lin(&b.attn_q_t).reshape([t, n_heads, hd]), cos, sin);
+        let k = apply_rope_neox(y.clone().lin(&b.attn_k_t).reshape([t, n_heads, hd]), cos, sin);
+        let v = y.lin(&b.attn_v_t).reshape([t, n_heads, hd]);
         // [H, T, hd]
         let q = q.swap_dims(0, 1);
         let k_t = k.swap_dims(0, 1).swap_dims(1, 2); // [H, hd, T]
         let v = v.swap_dims(0, 1);
         let o = crate::fast_ops::attention_heads(q, k_t.swap_dims(1, 2), v, scale);
-        x = x + o.mm(b.attn_o_t.clone());
+        x = x + o.lin(&b.attn_o_t);
 
         // Conv module (GLU + asymmetric-pad depthwise conv + fused BN + SiLU + pw2)
         let y = lasr_layer_norm(x.clone(), &b.norm_conv_w, eps);
-        let pw1 = y.mm(b.conv_pw1_t.clone()); // [T, 2*d]
+        let pw1 = y.lin(&b.conv_pw1_t); // [T, 2*d]
         let a = pw1.clone().slice([0..t, 0..d]);
         let g = sigmoid(pw1.slice([0..t, d..2 * d]));
         let gated = (a * g).transpose().unsqueeze_dim::<3>(0); // [1, d, T]
@@ -486,12 +479,12 @@ impl<B: Backend> MedAsr<B> {
             dw * b.conv_bn_scale.clone().unsqueeze_dim::<2>(0)
                 + b.conv_bn_bias.clone().unsqueeze_dim::<2>(0),
         );
-        let y = dw.mm(b.conv_pw2_t.clone());
+        let y = dw.lin(&b.conv_pw2_t);
         x = x * self.hp.enc_conv_resid_w0 + y * self.hp.enc_conv_resid_w1;
 
         // Macaron FF2
         let y = lasr_layer_norm(x.clone(), &b.norm_ff2_w, eps);
-        let y = silu(y.mm(b.ff2_up_t.clone())).mm(b.ff2_down_t.clone());
+        let y = silu(y.lin(&b.ff2_up_t)).lin(&b.ff2_down_t);
         x = x * self.hp.enc_ff_resid_w0 + y * self.hp.enc_ff_resid_w1;
 
         lasr_layer_norm(x, &b.norm_post_w, eps)
@@ -540,7 +533,7 @@ impl<B: Backend> Session for MedAsr<B> {
                     x = self.run_block(b, x, &cos, &sin);
                 }
                 x = lasr_layer_norm(x, &self.enc_out_norm_w, self.hp.enc_layer_norm_eps);
-                let logits_t = x.mm(self.ctc_proj_w_t.clone())
+                let logits_t = x.lin(&self.ctc_proj_w_t)
                     + self.ctc_proj_b.clone().unsqueeze_dim::<2>(0);
                 let logits: Vec<f32> = logits_t.to_data().to_vec().unwrap();
                 let (tokens, frames) = decode_ctc_greedy(

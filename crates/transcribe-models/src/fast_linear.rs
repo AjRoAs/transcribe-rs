@@ -6,6 +6,7 @@
 //! Rayon-parallelized GEMV/GEMM using hardware F16C + AVX2 + FMA intrinsics
 //! (`_mm256_cvtph_ps` + `_mm256_fmadd_ps`) on x86_64 with a portable fallback.
 
+use std::sync::Arc;
 use std::any::{Any, TypeId};
 
 use burn::tensor::backend::Backend;
@@ -1302,10 +1303,12 @@ impl EmbeddingTable {
     }
 }
 
+/// Cloning is O(1) on every variant (shared weights), like a tensor handle.
+#[derive(Clone)]
 pub(crate) enum FastLinear<B: Backend> {
     Cpu {
-        w: HostW,
-        bias: Option<Vec<f32>>,
+        w: Arc<HostW>,
+        bias: Option<Arc<[f32]>>,
         in_dim: usize,
         out_dim: usize,
     },
@@ -1328,7 +1331,21 @@ pub(crate) enum FastLinear<B: Backend> {
     },
 }
 
+/// `x.lin(&w)`: [`FastLinear::forward_nd`] in method-chain position, the
+/// drop-in for `x.mm(w_t.clone())` over a pre-transposed weight.
+pub(crate) trait LinExt<B: Backend> {
+    fn lin(self, w: &FastLinear<B>) -> Self;
+}
+
+impl<B: Backend, const D: usize> LinExt<B> for Tensor<B, D> {
+    #[inline]
+    fn lin(self, w: &FastLinear<B>) -> Self {
+        w.forward_nd(self)
+    }
+}
+
 /// `y += scale * (x @ a_t) @ b_t` with `a_t: [in, rank]`, `b_t: [rank, out]`.
+#[derive(Clone)]
 pub(crate) struct LoraBranch<B: Backend> {
     pub(crate) a_t: Tensor<B, 2>,
     pub(crate) b_t: Tensor<B, 2>,
@@ -1365,8 +1382,8 @@ impl<B: Backend> FastLinear<B> {
                 HostW::F32(w.to_vec())
             };
             Self::Cpu {
-                w,
-                bias,
+                w: Arc::new(w),
+                bias: bias.map(Arc::from),
                 in_dim,
                 out_dim,
             }
@@ -1433,6 +1450,13 @@ impl<B: Backend> FastLinear<B> {
         out_dim: usize,
         device: &B::Device,
     ) -> Result<Self, SessionError> {
+        // ggml order: a linear weight is [in_dim, out_dim]; same element
+        // count with the axes swapped would load silently transposed.
+        if let Some(t) = gguf.tensor(w_name) {
+            if t.dims.len() == 2 && t.dims[..] != [in_dim, out_dim] {
+                return Err(SessionError::Other(format!("{w_name}: dims {:?} expected [{in_dim}, {out_dim}]", t.dims)));
+            }
+        }
         let bias = match b_name {
             Some(bn) => {
                 let b = gguf.load_f32(bn)?;
@@ -1452,7 +1476,7 @@ impl<B: Backend> FastLinear<B> {
         // silence), F16 weights load without an f32 detour.
         if is_cpu_backend::<B>() {
             if let Some(w) = HostW::load_native(gguf, w_name, in_dim, out_dim)? {
-                return Ok(Self::Cpu { w, bias, in_dim, out_dim });
+                return Ok(Self::Cpu { w: Arc::new(w), bias: bias.map(Arc::from), in_dim, out_dim });
             }
         }
         let w = gguf.load_f32(w_name)?;
@@ -1468,9 +1492,18 @@ impl<B: Backend> FastLinear<B> {
         Ok(Self::from_row_major_with(&w, bias, in_dim, out_dim, device, quantized))
     }
 
-    /// Forward `x: [m, in_dim]` -> `[m, out_dim]`.
-    #[inline]
-/// [`Self::forward`] on host rows: `x` is `[m, in_dim]` row-major, the
+    /// [`Self::forward`] over the last axis of any rank: `[.., in_dim]` ->
+    /// `[.., out_dim]`.
+    pub(crate) fn forward_nd<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+        let mut dims = x.dims();
+        let k = dims[D - 1];
+        let m = dims.iter().product::<usize>() / k.max(1);
+        let y = self.forward(x.reshape([m, k]));
+        dims[D - 1] = self.dims().1;
+        y.reshape(dims)
+    }
+
+    /// [`Self::forward`] on host rows: `x` is `[m, in_dim]` row-major, the
     /// result `[m, out_dim]`. Skips the tensor round trip of a decoder step.
     pub(crate) fn forward_host(&self, x: &[f32], m: usize) -> Vec<f32> {
         match self {
@@ -1491,6 +1524,7 @@ impl<B: Backend> FastLinear<B> {
         }
     }
 
+    /// Forward `x: [m, in_dim]` -> `[m, out_dim]`.
     pub(crate) fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
         match self {
             Self::Cpu {
@@ -1546,8 +1580,8 @@ mod tests {
         let inexact = [0.1f32, -1.25, 3.0, 0.0, 2.0, -0.75];
         let a = FastLinear::<Cpu>::from_row_major(&exact, None, 3, 2, &dev);
         let b = FastLinear::<Cpu>::from_row_major(&inexact, None, 3, 2, &dev);
-        assert!(matches!(a, FastLinear::Cpu { w: HostW::F16(_), .. }));
-        assert!(matches!(b, FastLinear::Cpu { w: HostW::F32(_), .. }));
+        assert!(matches!(&a, FastLinear::Cpu { w, .. } if matches!(**w, HostW::F16(_))));
+        assert!(matches!(&b, FastLinear::Cpu { w, .. } if matches!(**w, HostW::F32(_))));
         // Full-precision path: y = x @ W^T as computed in f32.
         let x = Tensor::<Cpu, 2>::from_data(TensorData::new(vec![1.0f32, 2.0, 3.0], [1, 3]), &dev);
         let y: Vec<f32> = b.forward(x).into_data().into_vec().unwrap();

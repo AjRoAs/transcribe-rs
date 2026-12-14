@@ -8,6 +8,7 @@
 //! - Energy-based long-form chunker
 //! - TextProcessor (BPE with merges, CTC text normalization, CJK/JA script detection)
 
+use crate::fast_linear::FastLinear;
 use crate::fast_ops::Mm;
 use std::collections::{BinaryHeap, HashMap};
 use std::time::Instant;
@@ -1129,12 +1130,8 @@ fn load_1d<B: Backend>(g: &GgufFile, name: &str, len: usize, dev: &B::Device) ->
     Ok(Tensor::from_data(TensorData::new(v, [len]), dev))
 }
 
-fn load_linear_t<B: Backend>(g: &GgufFile, name: &str, in_dim: usize, out_dim: usize, dev: &B::Device) -> Result<Tensor<B, 2>, SessionError> {
-    let v = g.load_f32(name)?;
-    if v.len() != out_dim * in_dim {
-        return Err(SessionError::Other(format!("cohere_v2: {name} len {} != {out_dim}*{in_dim}", v.len())));
-    }
-    Ok(crate::tensor_from_row_major_t(&v, out_dim, in_dim, dev))
+fn load_linear_t<B: Backend>(g: &GgufFile, name: &str, in_dim: usize, out_dim: usize, dev: &B::Device) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(g, name, None, in_dim, out_dim, dev)
 }
 
 fn load_conv2d<B: Backend>(g: &GgufFile, name: &str, shape: [usize; 4], dev: &B::Device) -> Result<Tensor<B, 4>, SessionError> {
@@ -1221,7 +1218,7 @@ struct BoundaryBlockV2<B: Backend> {
     norm_b: Tensor<B, 1>,
     conv_w: Tensor<B, 3>,
     conv_b: Tensor<B, 1>,
-    pw_w_t: Tensor<B, 2>,
+    pw_w_t: FastLinear<B>,
     pw_b: Tensor<B, 1>,
 }
 
@@ -1237,15 +1234,15 @@ struct WeightsV2<B: Backend, D: Backend> {
     dec_blocks: Vec<DecBlockV2<D>>,
     dec_final_norm: Tensor<D, 1>,
 
-    ctc_w_t: Tensor<B, 2>,
+    ctc_w_t: FastLinear<B>,
     ctc_b: Tensor<B, 1>,
-    wbh_enc_proj_w_t: Tensor<B, 2>,
+    wbh_enc_proj_w_t: FastLinear<B>,
     wbh_enc_proj_b: Tensor<B, 1>,
     wbh_subframe: Tensor<B, 2>, // [sub_factor, H]
     wbh_mel_proj_w: Tensor<B, 3>,
     wbh_mel_proj_b: Tensor<B, 1>,
     wbh_blocks: Vec<BoundaryBlockV2<B>>,
-    wbh_cls_w_t: Tensor<B, 2>,
+    wbh_cls_w_t: FastLinear<B>,
     wbh_cls_b: Tensor<B, 1>,
 }
 
@@ -1446,8 +1443,8 @@ fn rms_norm_3d<B: Backend>(x: Tensor<B, 3>, w: &Tensor<B, 1>, eps: f32) -> Tenso
     (x / (ms + eps).sqrt()) * w.clone().unsqueeze::<2>().unsqueeze::<3>()
 }
 
-fn linear_opt<B: Backend>(x: Tensor<B, 2>, w_t: &Tensor<B, 2>, b: Option<&Tensor<B, 1>>) -> Tensor<B, 2> {
-    let y = x.mm(w_t.clone());
+fn linear_opt<B: Backend>(x: Tensor<B, 2>, w: &FastLinear<B>, b: Option<&Tensor<B, 1>>) -> Tensor<B, 2> {
+    let y = w.forward(x);
     match b {
         Some(bias) => y + bias.clone().unsqueeze::<2>(),
         None => y,

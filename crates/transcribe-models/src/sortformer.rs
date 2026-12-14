@@ -8,6 +8,7 @@
 //! Product path runs NeMo's synchronous AOSC speaker-cache + FIFO streaming
 //! loop (`diar_streaming_sortformer_4spk-v2.1`).
 
+use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
 use crate::fast_ops::{silu, softmax};
@@ -170,18 +171,8 @@ fn load_linear_w<B: Backend>(
     in_dim: usize,
     out_dim: usize,
     device: &B::Device,
-) -> Result<Tensor<B, 2>, SessionError> {
-    let data = gguf.load_f32(name)?;
-    if data.len() != in_dim * out_dim {
-        return Err(SessionError::Other(format!(
-            "sortformer: tensor {name} len {} != {}*{}",
-            data.len(),
-            in_dim,
-            out_dim
-        )));
-    }
-    let t: Tensor<B, 2> = Tensor::from_data(TensorData::new(data, [out_dim, in_dim]), device);
-    Ok(crate::transpose_contiguous(t))
+) -> Result<FastLinear<B>, SessionError> {
+    FastLinear::load(gguf, name, None, in_dim, out_dim, device)
 }
 
 /// Load a 4D Conv2d weight stored in GGUF as ne=[KW, KH, IC, OC] (row-major [OC, IC, KH, KW]).
@@ -238,48 +229,48 @@ struct PreEncodeWeights<B: Backend> {
     conv5_b: Tensor<B, 1>,
     conv6_w: Tensor<B, 4>, // [C, C, 1, 1] pointwise
     conv6_b: Tensor<B, 1>,
-    out_w: Tensor<B, 2>,   // [C * (n_mels/8), enc_d_model]
+    out_w: FastLinear<B>,   // [C * (n_mels/8), enc_d_model]
     out_b: Tensor<B, 1>,   // [enc_d_model]
 }
 
 struct ConformerBlockWeights<B: Backend> {
     norm_ff1_w: Tensor<B, 1>,
     norm_ff1_b: Tensor<B, 1>,
-    ff1_lin1_w: Tensor<B, 2>, // [d, d_ff]
+    ff1_lin1_w: FastLinear<B>, // [d, d_ff]
     ff1_lin1_b: Tensor<B, 1>,
-    ff1_lin2_w: Tensor<B, 2>, // [d_ff, d]
+    ff1_lin2_w: FastLinear<B>, // [d_ff, d]
     ff1_lin2_b: Tensor<B, 1>,
 
     norm_attn_w: Tensor<B, 1>,
     norm_attn_b: Tensor<B, 1>,
-    attn_q_w: Tensor<B, 2>,
+    attn_q_w: FastLinear<B>,
     attn_q_b: Tensor<B, 1>,
-    attn_k_w: Tensor<B, 2>,
+    attn_k_w: FastLinear<B>,
     attn_k_b: Tensor<B, 1>,
-    attn_v_w: Tensor<B, 2>,
+    attn_v_w: FastLinear<B>,
     attn_v_b: Tensor<B, 1>,
-    attn_out_w: Tensor<B, 2>,
+    attn_out_w: FastLinear<B>,
     attn_out_b: Tensor<B, 1>,
-    attn_pos_w: Tensor<B, 2>,
+    attn_pos_w: FastLinear<B>,
     attn_pos_u: Tensor<B, 2>, // [n_heads, head_dim]
     attn_pos_v: Tensor<B, 2>, // [n_heads, head_dim]
 
     norm_conv_w: Tensor<B, 1>,
     norm_conv_b: Tensor<B, 1>,
-    conv_pw1_w: Tensor<B, 2>, // [d, 2*d]
+    conv_pw1_w: FastLinear<B>, // [d, 2*d]
     conv_pw1_b: Tensor<B, 1>,
     conv_dw_w: Tensor<B, 3>,  // [d, 1, k]
     conv_dw_b: Tensor<B, 1>,
     conv_bn_scale: Tensor<B, 1>, // fused BN scale [d]
     conv_bn_bias: Tensor<B, 1>,  // fused BN bias [d]
-    conv_pw2_w: Tensor<B, 2>, // [d, d]
+    conv_pw2_w: FastLinear<B>, // [d, d]
     conv_pw2_b: Tensor<B, 1>,
 
     norm_ff2_w: Tensor<B, 1>,
     norm_ff2_b: Tensor<B, 1>,
-    ff2_lin1_w: Tensor<B, 2>,
+    ff2_lin1_w: FastLinear<B>,
     ff2_lin1_b: Tensor<B, 1>,
-    ff2_lin2_w: Tensor<B, 2>,
+    ff2_lin2_w: FastLinear<B>,
     ff2_lin2_b: Tensor<B, 1>,
 
     norm_out_w: Tensor<B, 1>,
@@ -289,31 +280,31 @@ struct ConformerBlockWeights<B: Backend> {
 struct TfBlockWeights<B: Backend> {
     norm1_w: Tensor<B, 1>,
     norm1_b: Tensor<B, 1>,
-    attn_q_w: Tensor<B, 2>,
+    attn_q_w: FastLinear<B>,
     attn_q_b: Tensor<B, 1>,
-    attn_k_w: Tensor<B, 2>,
+    attn_k_w: FastLinear<B>,
     attn_k_b: Tensor<B, 1>,
-    attn_v_w: Tensor<B, 2>,
+    attn_v_w: FastLinear<B>,
     attn_v_b: Tensor<B, 1>,
-    attn_o_w: Tensor<B, 2>,
+    attn_o_w: FastLinear<B>,
     attn_o_b: Tensor<B, 1>,
     norm2_w: Tensor<B, 1>,
     norm2_b: Tensor<B, 1>,
-    ff_in_w: Tensor<B, 2>,
+    ff_in_w: FastLinear<B>,
     ff_in_b: Tensor<B, 1>,
-    ff_out_w: Tensor<B, 2>,
+    ff_out_w: FastLinear<B>,
     ff_out_b: Tensor<B, 1>,
 }
 
 struct SortformerWeights<B: Backend> {
     pre_encode: PreEncodeWeights<B>,
     enc_blocks: Vec<ConformerBlockWeights<B>>,
-    enc_proj_w: Tensor<B, 2>,
+    enc_proj_w: FastLinear<B>,
     enc_proj_b: Tensor<B, 1>,
     tf_blocks: Vec<TfBlockWeights<B>>,
-    fc1_w: Tensor<B, 2>,
+    fc1_w: FastLinear<B>,
     fc1_b: Tensor<B, 1>,
-    single_spk_head_w: Tensor<B, 2>,
+    single_spk_head_w: FastLinear<B>,
     single_spk_head_b: Tensor<B, 1>,
 }
 
@@ -460,8 +451,8 @@ fn layer_norm<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tensor<B, 1>, e
     norm * w.clone().unsqueeze::<2>() + b.clone().unsqueeze::<2>()
 }
 
-fn linear<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 2>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
-    x.mm(w.clone()) + b.clone().unsqueeze::<2>()
+fn linear<B: Backend>(x: Tensor<B, 2>, w: &FastLinear<B>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
+    w.forward(x) + b.clone().unsqueeze::<2>()
 }
 
 /// Sinusoidal relative-position table `[pos_len, d_model]` (matches `fill_rel_pos_emb`).
@@ -552,7 +543,7 @@ fn run_conformer_block<B: Backend>(
     let pos_len = pos_emb.dims()[0];
     let p = pos_emb
         .clone()
-        .mm(b.attn_pos_w.clone())
+        .lin(&b.attn_pos_w)
         .reshape([pos_len, n_heads, hd])
         .swap_dims(0, 1);
 
