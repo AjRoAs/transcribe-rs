@@ -249,7 +249,7 @@ impl<B: Backend> Session for CanaryQwen<B> {
     fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let eos = self.hp.eos_token_id;
-        crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos, &self.device)
+        crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos, params.abort.as_ref(), &self.device)
             .into_iter()
             .map(|r| {
                 let (seq, (duration, t0)) = r?;

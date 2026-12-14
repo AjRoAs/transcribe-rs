@@ -64,6 +64,25 @@ pub struct RunParams {
     /// Speculative decoding: draft tokens verified per decoder pass (greedy,
     /// output unchanged). `None` = the family default, `Some(0)` = off.
     pub spec_drafts: Option<usize>,
+    /// Polled between decoder steps by families that support cancellation;
+    /// returning true ends the run with [`SessionError::Aborted`].
+    pub abort: Option<AbortHook>,
+}
+
+/// A cancellation callback (`transcribe_abort_callback`).
+#[derive(Clone)]
+pub struct AbortHook(pub std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl AbortHook {
+    pub fn fired(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for AbortHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AbortHook")
+    }
 }
 
 impl Default for RunParams {
@@ -83,6 +102,7 @@ impl Default for RunParams {
             pad_to_seconds: None,
             phrases: Vec::new(),
             spec_drafts: None,
+            abort: None,
         }
     }
 }
@@ -186,6 +206,8 @@ pub enum SessionError {
     Unsupported(String),
     #[error("{0}")]
     Other(String),
+    #[error("aborted by callback")]
+    Aborted,
 }
 
 /// Object-safe session trait: run transcription over 16 kHz mono audio.

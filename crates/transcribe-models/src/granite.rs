@@ -781,7 +781,7 @@ impl<B: Backend> Session for Granite<B> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let eos = self.eos_id;
         let mult = self.hparams.dec_embedding_multiplier;
-        crate::qwen3_asr::decode_prepared(&self.decoder, prepared, mult, &|t| t == eos, &self.device)
+        crate::qwen3_asr::decode_prepared(&self.decoder, prepared, mult, &|t| t == eos, params.abort.as_ref(), &self.device)
             .into_iter()
             .map(|r| {
                 let (seq, (clip_secs, t0)) = r?;

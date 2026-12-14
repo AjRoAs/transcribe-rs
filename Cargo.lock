@@ -3212,6 +3212,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "transcribe-capi"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "transcribe-core",
+ "transcribe-models",
+]
+
+[[package]]
 name = "transcribe-cli"
 version = "0.1.0"
 dependencies = [

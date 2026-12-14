@@ -57,6 +57,12 @@ Both run on existing families; only the checkpoint conversion is new. Checked ag
 
 `qwen3_asr` attends in windows of `n_window_infer` mel frames (8 s) when the GGUF says `stt.qwen3_asr.encoder.windowed_attention` (the converter writes it; `--full-attention` writes whole-clip attention, which is what transcribe.cpp does). Clips under 8 s are identical either way; on longer ones whole-clip attention flips near-tied punctuation relative to `transformers`/vLLM. Override at run time with `TRANSCRIBE_QWEN3_WINDOWED=0|1`. The decode budget grows with the audio (12 tokens/s), so long clips are no longer cut at 448 tokens, and the conv stem runs 16 chunks at a time (a 233 s clip needs ~10 GB, it used to be OOM-killed). On CPU the Qwen3 decoder now runs on host slices with a KV cache grown in place (no per-token concatenation or per-head repeat): the same 233 s clip decodes in 156 s instead of 608 s, with identical text.
 
+## Batching, KV precision, C API
+
+- `transcribe asr --batch N` / `Session::run_batch`: the shared-LLM-decoder families (Qwen3-ASR, FunASR-nano, canary-qwen, MOSS, Granite) decode the clips in lockstep, so a step for N clips reads the weights once (4 clips: ~1.5-2x less decode time); the rest run one by one.
+- `--kv-type auto|f32|f16`: decoder KV cache precision; `auto` is f16 for quantized weights (transcribe.cpp's rule).
+- `crates/transcribe-capi` builds `libtranscribe.{so,a}` implementing a drop-in subset of transcribe.cpp's `transcribe.h` (open/close, run, run_batch, segments/words, abort callback, timings, feature probes); compile C against `crates/transcribe-capi/include/transcribe.h`. Streaming, tokens, devices and family extensions are not exported yet (missing symbols fail at link time).
+
 ## Quantize
 
 ```bash

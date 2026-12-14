@@ -1,0 +1,15 @@
+[package]
+name = "transcribe-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI for transcribe-rs: a drop-in subset of transcribe.cpp's transcribe.h."
+
+[lib]
+name = "transcribe"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+transcribe-core = { path = "../transcribe-core" }
+transcribe-models = { path = "../transcribe-models" }
+rayon = { workspace = true }

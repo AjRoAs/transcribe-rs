@@ -1,0 +1,9 @@
+transcribe.h is transcribe.cpp's public header, copied unchanged so C callers
+compile against the exact ABI this crate implements (a subset of it; see the
+crate README). src/sys.rs is generated from it with bindgen 0.73:
+
+  bindgen include/transcribe.h --allowlist-type 'transcribe_.*' \
+    --allowlist-var 'TRANSCRIBE_.*' --no-prepend-enum-name \
+    --default-enum-style consts --use-core -o src/sys.rs
+
+transcribe.cpp is MIT licensed: Copyright (c) 2026 The transcribe.cpp authors.

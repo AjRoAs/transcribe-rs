@@ -25,5 +25,5 @@ pub mod session;
 pub mod stream;
 pub mod tokenizer;
 
-pub use session::{Feature, RunParams, Segment, Session, SessionError, StreamSession, Task, TimestampKind, Transcript, Word};
+pub use session::{AbortHook, Feature, RunParams, Segment, Session, SessionError, StreamSession, Task, TimestampKind, Transcript, Word};
 pub use tokenizer::{DecodeMode, Pretokenizer, Tokenizer};

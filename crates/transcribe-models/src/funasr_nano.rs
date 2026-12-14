@@ -411,7 +411,7 @@ impl<B: Backend> Session for FunasrNano<B> {
     fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let (eos, im_end) = (self.hp.eos_token_id, self.im_end);
-        crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos || t == im_end, &self.device)
+        crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos || t == im_end, params.abort.as_ref(), &self.device)
             .into_iter()
             .map(|r| {
                 let (seq, (dur, t0)) = r?;

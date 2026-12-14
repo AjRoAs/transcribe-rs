@@ -5,6 +5,7 @@ members = [
     "crates/transcribe-models",
     "crates/transcribe-cli",
     "crates/transcribe-tools",
+    "crates/transcribe-capi",
 ]
 
 [workspace.package]
