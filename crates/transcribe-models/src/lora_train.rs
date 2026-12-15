@@ -66,7 +66,138 @@ pub(crate) fn target_xent<A: Backend>(logits: Tensor<A, 2>, first: usize, target
     logp.gather(1, idx).mean().neg()
 }
 
-/// A family whose answer comes from the shared LLM decoder
+/// CTC negative log-likelihood of `targets` (no blanks) under `logits:
+/// [T, vocab]` (pre-softmax), divided by the target length (PyTorch's `mean`
+/// reduction for one sequence).
+///
+/// Computed on the host in f64 log space (alpha-beta); the graph gets an
+/// exact surrogate `sum(logits * G) + c` whose value is the loss and whose
+/// gradient is the analytic CTC gradient `G = (softmax - occupancy) / L`,
+/// so the T-step recursion never enters the autodiff tape.
+pub(crate) fn ctc_loss<A: Backend>(logits: Tensor<A, 2>, targets: &[i32], blank: i32, device: &A::Device) -> Result<Tensor<A, 1>, SessionError> {
+    let [t, vocab] = logits.dims();
+    let host = crate::host_vec(&logits);
+    let (nll, mut grad) = ctc_nll_grad(&host, t, vocab, targets, blank)?;
+    let norm = targets.len().max(1) as f64;
+    grad.iter_mut().for_each(|g| *g /= norm as f32);
+    let linear: f64 = host.iter().zip(&grad).map(|(&x, &g)| x as f64 * g as f64).sum();
+    if std::env::var_os("TRANSCRIBE_LORA_CHECK").is_some() {
+        let mut path = Vec::new();
+        let mut prev = -1;
+        for row in host.chunks(vocab) {
+            let best = crate::qwen3_asr::argmax_f32(row);
+            if best != prev && best != blank {
+                path.push(best);
+            }
+            prev = best;
+        }
+        match path.iter().zip(targets).position(|(a, b)| a != b).or((path.len() != targets.len()).then(|| path.len().min(targets.len()))) {
+            None => eprintln!("  check: greedy CTC path matches the {} targets", targets.len()),
+            Some(i) => eprintln!(
+                "  check: greedy CTC path ({} ids) differs from the {} targets at #{i}: path {:?} vs targets {:?}",
+                path.len(),
+                targets.len(),
+                &path[i.saturating_sub(2)..(i + 3).min(path.len())],
+                &targets[i.saturating_sub(2)..(i + 3).min(targets.len())]
+            ),
+        }
+    }
+    let g = Tensor::<A, 2>::from_data(TensorData::new(grad, [t, vocab]), device);
+    let c = Tensor::<A, 1>::from_data(TensorData::new(vec![(nll / norm - linear) as f32], [1]), device);
+    Ok((logits * g).sum() + c)
+}
+
+/// CTC `-log p(targets | logits)` and its gradient w.r.t. the logits
+/// (`softmax - occupancy`), host f64 log space.
+fn ctc_nll_grad(logits: &[f32], t: usize, vocab: usize, targets: &[i32], blank: i32) -> Result<(f64, Vec<f32>), SessionError> {
+    const NEG: f64 = f64::NEG_INFINITY;
+    let lse2 = |a: f64, b: f64| {
+        let m = a.max(b);
+        if m == NEG { NEG } else { m + ((a - m).exp() + (b - m).exp()).ln() }
+    };
+    // Extended labels: blank, y1, blank, y2, ..., blank.
+    let mut ext = vec![blank];
+    for &y in targets {
+        if y < 0 || y as usize >= vocab || y == blank {
+            return Err(SessionError::Other(format!("ctc: target id {y} out of range or blank")));
+        }
+        ext.push(y);
+        ext.push(blank);
+    }
+    let s_len = ext.len();
+    let repeats = targets.windows(2).filter(|w| w[0] == w[1]).count();
+    if t < targets.len() + repeats {
+        return Err(SessionError::Other(format!("ctc: {} targets need at least {} frames, audio has {t}", targets.len(), targets.len() + repeats)));
+    }
+    // Log-softmax rows.
+    let mut lp = vec![0f64; t * vocab];
+    for f in 0..t {
+        let row = &logits[f * vocab..(f + 1) * vocab];
+        let m = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let z = row.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln() + m;
+        for v in 0..vocab {
+            lp[f * vocab + v] = row[v] as f64 - z;
+        }
+    }
+    let skip = |s: usize| s >= 2 && ext[s] != blank && ext[s] != ext[s - 2];
+    // alpha includes the emission at t; beta covers t+1.. only.
+    let mut alpha = vec![NEG; t * s_len];
+    alpha[0] = lp[ext[0] as usize];
+    if s_len > 1 {
+        alpha[1] = lp[ext[1] as usize];
+    }
+    for f in 1..t {
+        for s in 0..s_len {
+            let prev = &alpha[(f - 1) * s_len..f * s_len];
+            let mut a = prev[s];
+            if s >= 1 {
+                a = lse2(a, prev[s - 1]);
+            }
+            if skip(s) {
+                a = lse2(a, prev[s - 2]);
+            }
+            alpha[f * s_len + s] = if a == NEG { NEG } else { a + lp[f * vocab + ext[s] as usize] };
+        }
+    }
+    let mut beta = vec![NEG; t * s_len];
+    beta[(t - 1) * s_len + s_len - 1] = 0.0;
+    if s_len > 1 {
+        beta[(t - 1) * s_len + s_len - 2] = 0.0;
+    }
+    for f in (0..t - 1).rev() {
+        for s in 0..s_len {
+            let next = |s2: usize| beta[(f + 1) * s_len + s2] + lp[(f + 1) * vocab + ext[s2] as usize];
+            let mut b = next(s);
+            if s + 1 < s_len {
+                b = lse2(b, next(s + 1));
+            }
+            if s + 2 < s_len && skip(s + 2) {
+                b = lse2(b, next(s + 2));
+            }
+            beta[f * s_len + s] = b;
+        }
+    }
+    let last = &alpha[(t - 1) * s_len..];
+    let log_p = if s_len > 1 { lse2(last[s_len - 1], last[s_len - 2]) } else { last[0] };
+    if !log_p.is_finite() {
+        return Err(SessionError::Other("ctc: targets unreachable".into()));
+    }
+    let mut grad = vec![0f32; t * vocab];
+    let mut occ = vec![NEG; vocab];
+    for f in 0..t {
+        occ.iter_mut().for_each(|o| *o = NEG);
+        for s in 0..s_len {
+            let v = ext[s] as usize;
+            occ[v] = lse2(occ[v], alpha[f * s_len + s] + beta[f * s_len + s]);
+        }
+        for v in 0..vocab {
+            grad[f * vocab + v] = (lp[f * vocab + v].exp() - (occ[v] - log_p).exp()) as f32;
+        }
+    }
+    Ok((-log_p, grad))
+}
+
+
 /// ([`crate::qwen3_asr::Qwen3Decoder`]).
 pub(crate) trait PromptFamily {
     fn decoder(&self) -> &crate::qwen3_asr::Qwen3Decoder<Cpu>;
@@ -191,7 +322,7 @@ fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 }
 
 /// Architectures [`train_lora`] can fine-tune.
-pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite", "canary", "cohere_asr", "cohere_v2", "moonshine", "moonshine_streaming"];
+pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite", "canary", "cohere_asr", "cohere_v2", "moonshine", "moonshine_streaming", "wav2vec2"];
 
 /// Fine-tune the model at `model` on `samples`. `resume` continues from an
 /// adapter (same rank and layers); `on_step` is called after every sample.
@@ -225,6 +356,7 @@ pub fn train_lora(
         "cohere" | "cohere_asr" => train(&mut crate::cohere::CohereTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         "cohere_v2" => train(&mut crate::cohere_v2::CohereV2Trainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         "moonshine" => train(&mut crate::moonshine::MoonshineTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
+        "wav2vec2" => train(&mut crate::wav2vec2::Wav2Vec2Trainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         "moonshine_streaming" => train(&mut crate::moonshine_streaming::MoonshineStreamingTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         other => {
             return Err(SessionError::Unsupported(format!(
@@ -378,6 +510,48 @@ fn train<M: LoraModel<Ad>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CTC against brute force: every frame labelling that collapses to the
+    /// targets, summed; and the gradient against finite differences.
+    #[test]
+    fn ctc_matches_brute_force_and_finite_differences() {
+        let (t, vocab, blank) = (5usize, 4usize, 0i32);
+        let logits: Vec<f32> = (0..t * vocab).map(|i| ((i * 7919 % 23) as f32 - 11.0) * 0.21).collect();
+        for targets in [vec![1, 2], vec![2, 2], vec![3], vec![1, 3, 1]] {
+            let (nll, grad) = ctc_nll_grad(&logits, t, vocab, &targets, blank).unwrap();
+            let lp = |f: usize, v: usize| {
+                let row = &logits[f * vocab..(f + 1) * vocab];
+                let z: f64 = row.iter().map(|&x| (x as f64).exp()).sum::<f64>().ln();
+                row[v] as f64 - z
+            };
+            let mut p = 0f64;
+            for code in 0..vocab.pow(t as u32) {
+                let path: Vec<i32> = (0..t).map(|f| (code / vocab.pow(f as u32) % vocab) as i32).collect();
+                let mut out = Vec::new();
+                let mut prev = -1;
+                for &x in &path {
+                    if x != prev && x != blank {
+                        out.push(x);
+                    }
+                    prev = x;
+                }
+                if out == targets {
+                    p += (0..t).map(|f| lp(f, path[f] as usize)).sum::<f64>().exp();
+                }
+            }
+            assert!((nll + p.ln()).abs() < 1e-9, "{targets:?}: {nll} vs {}", -p.ln());
+            for i in [0, 3, 6, 9, 13, 19] {
+                let h = 1e-3f32;
+                let mut up = logits.clone();
+                up[i] += h;
+                let mut dn = logits.clone();
+                dn[i] -= h;
+                let fd = (ctc_nll_grad(&up, t, vocab, &targets, blank).unwrap().0 - ctc_nll_grad(&dn, t, vocab, &targets, blank).unwrap().0) / (2.0 * h as f64);
+                assert!((fd - grad[i] as f64).abs() < 1e-3, "{targets:?} grad[{i}]: {} vs fd {fd}", grad[i]);
+            }
+        }
+        assert!(ctc_nll_grad(&logits, 2, vocab, &[1, 1], blank).is_err(), "too few frames for a repeat");
+    }
 
     /// `y = x W^T` regressed onto a target that differs from the frozen
     /// weights by a rank-1 matrix: the branch must learn it.

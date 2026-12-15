@@ -313,6 +313,73 @@ fn greedy_ctc(logits: &[f32], t: usize, vocab: usize, blank: i32) -> (Vec<i32>, 
     (ids, frames)
 }
 
+impl<B: Backend> Wav2Vec2<B> {
+    /// Every linear with its GGUF weight name (LoRA training).
+    fn linears_mut(&mut self) -> Vec<(String, &mut FastLinear<B>)> {
+        let mut out = vec![("proj.linear.weight".to_string(), &mut self.proj)];
+        for (l, b) in self.blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("enc.blocks.{l}.{s}.weight");
+            out.push((p("attn.q"), &mut b.q));
+            out.push((p("attn.k"), &mut b.k));
+            out.push((p("attn.v"), &mut b.v));
+            out.push((p("attn.out"), &mut b.out));
+            out.push((p("ffn.fc1"), &mut b.fc1));
+            out.push((p("ffn.fc2"), &mut b.fc2));
+        }
+        out.push(("head.weight".to_string(), &mut self.head));
+        out
+    }
+
+    /// CTC label ids of a transcript: characters of the vocabulary (tried
+    /// as written, then upper/lower-cased), each word closed by `|` — the
+    /// fairseq letter-target format the 960h checkpoints learned (they emit
+    /// a final `|`).
+    fn char_targets(&self, text: &str) -> Result<Vec<i32>, SessionError> {
+        let find = |p: &str| self.tokens.iter().position(|t| t == p).map(|i| i as i32);
+        let sep = find("|").ok_or_else(|| SessionError::Other("wav2vec2: vocabulary has no word separator '|'".into()))?;
+        let mut ids = Vec::new();
+        for word in text.split_whitespace() {
+            for c in word.chars() {
+                let s = c.to_string();
+                let id = find(&s).or_else(|| find(&s.to_uppercase())).or_else(|| find(&s.to_lowercase()));
+                ids.push(id.ok_or_else(|| SessionError::Other(format!("wav2vec2: character {c:?} is not in the vocabulary")))?);
+            }
+            ids.push(sep);
+        }
+        Ok(ids)
+    }
+}
+
+/// LoRA training with the CTC loss (whole model in the CPU autodiff graph,
+/// weights in their GGUF storage).
+pub(crate) struct Wav2Vec2Trainer {
+    m: Wav2Vec2<crate::qlora::Ad>,
+}
+
+impl Wav2Vec2Trainer {
+    pub(crate) fn load(g: &GgufFile) -> Result<Self, SessionError> {
+        Ok(Wav2Vec2Trainer { m: Wav2Vec2::load(g, &Default::default())? })
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for Wav2Vec2Trainer {
+    fn linears(&mut self) -> Vec<(String, &mut FastLinear<crate::qlora::Ad>)> {
+        self.m.linears_mut()
+    }
+
+    fn loss(&self, audio: &[f32], text: &str, _language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        let m = &self.m;
+        if audio.len() > CHUNK_SECS * m.hp.sample_rate || audio.len() < 400 {
+            return Err(SessionError::Other(format!("wav2vec2: training clips must be 0.025-{CHUNK_SECS} s")));
+        }
+        let targets = m.char_targets(text.trim())?;
+        if targets.is_empty() {
+            return Err(SessionError::Other("wav2vec2: empty training transcript".into()));
+        }
+        crate::lora_train::ctc_loss(m.logits(audio), &targets, m.hp.blank_id, &m.device)
+    }
+}
+
 impl<B: Backend> Session for Wav2Vec2<B> {
     fn arch(&self) -> &'static str {
         "wav2vec2"
