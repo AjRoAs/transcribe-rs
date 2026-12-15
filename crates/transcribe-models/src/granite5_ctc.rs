@@ -18,7 +18,7 @@ use burn::tensor::{Int, Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
-    Feature, RunParams, Segment, Session, SessionError, TimestampKind, Transcript,
+    Feature, RunParams, Segment, Session, SessionError, TimestampKind, Transcript, Word,
 };
 use transcribe_core::tokenizer::Tokenizer;
 
@@ -789,6 +789,65 @@ fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Seconds per encoder output frame: `hop * stack * 2^len(subsample_layers) / sample_rate`.
+fn sec_per_encoder_frame(hp: &Granite5CtcHParams) -> f64 {
+    let stride = hp.fe_hop_length
+        * hp.fe_stack_factor.max(1)
+        * (1usize << hp.enc_subsample_layers.len());
+    stride as f64 / hp.fe_sample_rate.max(1) as f64
+}
+
+/// Group frame-aligned CTC subword tokens into word-level timestamps.
+fn group_ctc_words(
+    tokens: &[CtcToken],
+    mut decode_piece: impl FnMut(i32) -> String,
+    frame_s: f64,
+    clip_secs: f64,
+) -> Vec<Word> {
+    let mut words = Vec::new();
+    let mut cur_word = String::new();
+    let mut cur_start = 0.0f64;
+    let mut cur_end = 0.0f64;
+
+    for tok in tokens {
+        let raw = decode_piece(tok.id).replace('\u{2581}', " ");
+        if raw.is_empty() {
+            continue;
+        }
+        let t0 = (tok.frame as f64 * frame_s).min(clip_secs);
+        let t1 = ((tok.frame + 1) as f64 * frame_s).min(clip_secs);
+        let starts_ws = raw.chars().next().is_some_and(char::is_whitespace);
+        let trimmed = raw.trim();
+
+        if starts_ws && !cur_word.is_empty() {
+            words.push(Word {
+                start: cur_start,
+                end: cur_end,
+                text: cur_word.trim().to_string(),
+            });
+            cur_word.clear();
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if cur_word.is_empty() {
+            cur_start = t0;
+            cur_word.push_str(raw.trim_start());
+        } else {
+            cur_word.push_str(&raw);
+        }
+        cur_end = t1;
+    }
+    if !cur_word.trim().is_empty() {
+        words.push(Word {
+            start: cur_start,
+            end: cur_end,
+            text: cur_word.trim().to_string(),
+        });
+    }
+    words
+}
+
 /// LoRA training with the CTC loss on the final layer's logits (whole
 /// encoder in the CPU autodiff graph, weights in their GGUF storage).
 pub(crate) struct Granite5CtcTrainer {
@@ -822,20 +881,10 @@ impl<B: Backend> Session for Granite5Ctc<B> {
     }
 
     fn supports(&self, feature: Feature) -> bool {
-        let _ = feature;
-        false
+        matches!(feature, Feature::Timestamps)
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
-        if matches!(
-            params.timestamps,
-            TimestampKind::Segment | TimestampKind::Word | TimestampKind::Token
-        ) {
-            return Err(SessionError::Unsupported(
-                "granite5_ctc does not support timestamps".into(),
-            ));
-        }
-
         let t0 = Instant::now();
         let logits_t = self.logits(audio)?;
         if params.aborted() {
@@ -860,13 +909,25 @@ impl<B: Backend> Session for Granite5Ctc<B> {
 
         let elapsed = t0.elapsed().as_secs_f64();
         let clip_secs = audio.len() as f64 / self.hparams.fe_sample_rate.max(1) as f64;
+        let frame_s = sec_per_encoder_frame(&self.hparams);
+        let words = if matches!(params.timestamps, TimestampKind::None) {
+            Vec::new()
+        } else {
+            group_ctc_words(&tokens, |id| self.tok.decode(&[id]), frame_s, clip_secs)
+        };
+        let (seg_start, seg_end) = if let (Some(first), Some(last)) = (words.first(), words.last()) {
+            (first.start, last.end)
+        } else {
+            (0.0, clip_secs)
+        };
+        let emit_words = !matches!(params.timestamps, TimestampKind::None | TimestampKind::Segment);
         let mut tr = Transcript::new(text.clone());
         if !tokens.is_empty() {
             tr.segments.push(Segment {
-                start: 0.0,
-                end: clip_secs,
+                start: seg_start,
+                end: seg_end,
                 text,
-                words: Vec::new(),
+                words: if emit_words { words } else { Vec::new() },
                 speaker: None,
             });
         }
@@ -917,5 +978,31 @@ mod tests {
             assert_eq!(mask[16 + q * 4 + 2], -1e30);
             assert_eq!(mask[16 + q * 4 + 3], -1e30);
         }
+    }
+
+    #[test]
+    fn test_group_ctc_words_subwords_and_clamp() {
+        let toks = vec![
+            CtcToken { id: 1, frame: 0 },
+            CtcToken { id: 2, frame: 2 },
+            CtcToken { id: 3, frame: 5 },
+            CtcToken { id: 4, frame: 12 },
+        ];
+        let decode = |id: i32| match id {
+            1 => " hel".to_string(),
+            2 => "lo".to_string(),
+            3 => " world".to_string(),
+            4 => "!".to_string(),
+            _ => String::new(),
+        };
+        // 0.08 s/frame, clip clamped at 1.0 s (frame 12 end = 1.04 -> 1.0)
+        let words = group_ctc_words(&toks, decode, 0.08, 1.0);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "hello");
+        assert!((words[0].start - 0.0).abs() < 1e-6);
+        assert!((words[0].end - 0.24).abs() < 1e-6);
+        assert_eq!(words[1].text, "world!");
+        assert!((words[1].start - 0.40).abs() < 1e-6);
+        assert!((words[1].end - 1.0).abs() < 1e-6);
     }
 }

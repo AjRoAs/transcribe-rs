@@ -60,6 +60,11 @@ pub struct MossHParams {
     pub prompt_prefix_tokens: Vec<u32>,
     pub prompt_suffix_tokens: Vec<u32>,
     pub digit_tokens: Vec<u32>,
+    /// Instruction split of the suffix (head + encode(instruction) + tail),
+    /// for the vocabulary hint; empty on GGUFs that predate it.
+    pub prompt_instruction: String,
+    pub prompt_instruction_head_tokens: Vec<u32>,
+    pub prompt_instruction_tail_tokens: Vec<u32>,
 
     pub eos_token_id: u32,
 
@@ -115,6 +120,9 @@ impl MossHParams {
             prompt_prefix_tokens: req_u32_arr(gguf, "stt.moss.prompt_prefix_tokens")?,
             prompt_suffix_tokens: req_u32_arr(gguf, "stt.moss.prompt_suffix_tokens")?,
             digit_tokens: req_u32_arr(gguf, "stt.moss.digit_tokens")?,
+            prompt_instruction: gguf.get_str("stt.moss.prompt_instruction").unwrap_or_default().to_string(),
+            prompt_instruction_head_tokens: req_u32_arr(gguf, "stt.moss.prompt_instruction_head_tokens").unwrap_or_default(),
+            prompt_instruction_tail_tokens: req_u32_arr(gguf, "stt.moss.prompt_instruction_tail_tokens").unwrap_or_default(),
             eos_token_id: gguf.get_u32("tokenizer.ggml.eos_token_id").unwrap_or(151645),
             fe_num_mels: req_u32(gguf, "stt.frontend.num_mels")?,
             fe_sample_rate: req_u32(gguf, "stt.frontend.sample_rate")?,
@@ -619,7 +627,14 @@ pub struct Moss<B: Backend> {
     tok: Tokenizer,
     mel: MelFrontend,
     device: B::Device,
+    /// The GGUF splits the prompt suffix around its instruction (head +
+    /// encode(instruction) + tail reproduces it), so a vocabulary hint can
+    /// be appended to the instruction.
+    hotword_suffix_ok: bool,
 }
+
+/// Generation reserve of transcribe.cpp's moss (`k_max_new`).
+const K_MAX_NEW: usize = 256;
 
 impl<B: Backend> Moss<B> {
     pub fn load(gguf: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
@@ -641,7 +656,16 @@ impl<B: Backend> Moss<B> {
             ..MelConfig::default()
         };
         let mel = MelFrontend::new(mel_cfg);
+        let hotword_suffix_ok = !hp.prompt_instruction.is_empty()
+            && tok.has_encoder()
+            && tok.encode(&hp.prompt_instruction).is_ok_and(|instr| {
+                let mut ids = hp.prompt_instruction_head_tokens.clone();
+                ids.extend(instr.iter().map(|&i| i as u32));
+                ids.extend_from_slice(&hp.prompt_instruction_tail_tokens);
+                ids == hp.prompt_suffix_tokens
+            });
         Ok(Self {
+            hotword_suffix_ok,
             hp,
             weights,
             tok,
@@ -756,7 +780,11 @@ impl<B: Backend> Session for Moss<B> {
     }
 
     fn supports(&self, feature: Feature) -> bool {
-        matches!(feature, Feature::Diarization | Feature::Timestamps | Feature::Prompting)
+        match feature {
+            Feature::Diarization | Feature::Timestamps | Feature::Prompting => true,
+            Feature::Vocabulary => self.hotword_suffix_ok,
+            _ => false,
+        }
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
@@ -798,13 +826,20 @@ impl<B: Backend> Session for Moss<B> {
 }
 
 impl<B: Backend> Moss<B> {
-    /// The prompt rows `[P, hidden]` of one clip: template embeddings with
-    /// the audio embeddings at their positions.
-    fn prompt_rows(&self, audio: &[f32]) -> Vec<f32> {
+    /// The prompt rows `[P, hidden]` of one clip (template embeddings with
+    /// the audio embeddings at their positions) and its audio token count.
+    fn prompt_rows(&self, audio: &[f32], params: &RunParams) -> Result<(Vec<f32>, usize), SessionError> {
         let enc_host = self.encode_audio(audio);
         let dh = self.hp.dec_hidden;
         let audio_seq_len = enc_host.len() / dh;
-        let (prompt_ids, audio_positions) = build_prompt_tokens(&self.hp, audio_seq_len);
+        let (mut prompt_ids, audio_positions) = build_prompt_tokens(&self.hp, audio_seq_len);
+        if !transcribe_core::prompting::terms(&params.phrases).is_empty() {
+            // The suffix follows the audio: swapping it keeps the audio positions.
+            let budget = self.hp.dec_max_position_embeddings.saturating_sub(K_MAX_NEW + prompt_ids.len());
+            let suffix = self.prompt_suffix(params, budget)?;
+            prompt_ids.truncate(prompt_ids.len() - self.hp.prompt_suffix_tokens.len());
+            prompt_ids.extend(suffix);
+        }
         let prompt_len = prompt_ids.len();
         let ids: Vec<i32> = prompt_ids.iter().map(|&id| id.min(i32::MAX as u32) as i32).collect();
         let mut prompt_emb = crate::host_vec(&self.weights.decoder.embed_ids(&ids, &self.device));
@@ -813,7 +848,41 @@ impl<B: Backend> Moss<B> {
                 prompt_emb[pos * dh..(pos + 1) * dh].copy_from_slice(&enc_host[j * dh..(j + 1) * dh]);
             }
         }
-        prompt_emb
+        Ok((prompt_emb, audio_seq_len))
+    }
+
+    /// Prompt suffix with the vocabulary appended to the instruction as
+    /// upstream's hotword hint (transcribe.cpp `moss_prompt_suffix`):
+    /// "热词提示：{terms}" after a Chinese instruction, " Hotwords: {terms}"
+    /// otherwise, terms fitted to `budget` tokens.
+    fn prompt_suffix(&self, params: &RunParams, budget: usize) -> Result<Vec<u32>, SessionError> {
+        let hp = &self.hp;
+        if !self.hotword_suffix_ok {
+            eprintln!("moss: this GGUF has no instruction split; ignoring the vocabulary");
+            return Ok(hp.prompt_suffix_tokens.clone());
+        }
+        let terms = transcribe_core::prompting::terms(&params.phrases);
+        let cjk = hp.prompt_instruction.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        let lead = if cjk { "热词提示：" } else { " Hotwords: " };
+        let fit = transcribe_core::prompting::fit_terms_and_context(
+            &self.tok,
+            &terms,
+            &transcribe_core::prompting::TermsFormat { lead, sep: ", ", trail: "" },
+            "",
+            budget,
+            &|t| Ok(self.tok.encode(t)?),
+        )?;
+        if let Some(w) = &fit.warning {
+            eprintln!("moss: {w}");
+        }
+        if fit.n_terms == 0 {
+            return Ok(hp.prompt_suffix_tokens.clone());
+        }
+        let instr = self.tok.encode(&format!("{}{}", hp.prompt_instruction, fit.terms_text))?;
+        let mut out = hp.prompt_instruction_head_tokens.clone();
+        out.extend(instr.iter().map(|&i| i as u32));
+        out.extend_from_slice(&hp.prompt_instruction_tail_tokens);
+        Ok(out)
     }
 
     /// Encoder, prompt and prefill of one clip (`audio_ms < 0`: empty clip,
@@ -821,15 +890,22 @@ impl<B: Backend> Moss<B> {
     #[allow(clippy::type_complexity)]
     fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (i64, std::time::Instant)), SessionError> {
         let t0 = std::time::Instant::now();
-        let max_new = params.max_tokens.unwrap_or(512);
+        // transcribe.cpp's budget: room for the [t]/[Sxx] markers, at least
+        // K_MAX_NEW, within the context (set below once the prompt is known).
+        let max_new = params.max_tokens;
         if audio.is_empty() {
             let seq = crate::qwen3_asr::BatchSeq { kv: KvCache::new(0), pos: 0, next: self.hp.eos_token_id as i32, generated: Vec::new(), max_new: 0 };
             return Ok((seq, (-1, t0)));
         }
         let audio_ms = (audio.len() as i64 * 1000) / self.hp.fe_sample_rate as i64;
-        let prompt_emb = self.prompt_rows(audio);
+        let (prompt_emb, t_enc) = self.prompt_rows(audio, params)?;
         let dh = self.hp.dec_hidden;
         let prompt_len = prompt_emb.len() / dh;
+        let ceiling = self.hp.dec_max_position_embeddings;
+        if prompt_len + K_MAX_NEW > ceiling {
+            return Err(SessionError::Other(format!("moss: input too long — {prompt_len} prompt + {K_MAX_NEW} generation exceed the {ceiling}-token context")));
+        }
+        let max_new = max_new.unwrap_or_else(|| (2 * t_enc + 128).max(K_MAX_NEW)).min(ceiling - prompt_len);
 
         let mut cache = KvCache::new(self.hp.dec_n_layers);
         let x0: Tensor<B, 2> = Tensor::from_data(TensorData::new(prompt_emb, [prompt_len, dh]), &self.device);
@@ -869,7 +945,7 @@ impl crate::lora_train::PromptFamily for Moss<transcribe_core::backend::Cpu> {
         }
         let mut targets = encode_marked(&self.tok, text.trim())?;
         targets.push(self.hp.eos_token_id as i32);
-        Ok((vec![crate::qwen3_asr::PromptPiece::Rows(self.prompt_rows(audio))], targets))
+        Ok((vec![crate::qwen3_asr::PromptPiece::Rows(self.prompt_rows(audio, &RunParams::default())?.0)], targets))
     }
 }
 

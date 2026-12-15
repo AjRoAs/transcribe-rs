@@ -14,7 +14,7 @@ use transcribe_core::fbank::{KaldiFbankFrontend, KaldiFbankParams};
 use transcribe_core::gguf::{GgufError, GgufFile};
 use std::time::Instant;
 use transcribe_core::session::{
-    Feature, RunParams, Segment, Session, SessionError, Transcript,
+    Feature, RunParams, Segment, Session, SessionError, TimestampKind, Transcript, Word,
 };
 use transcribe_core::tokenizer::Tokenizer;
 
@@ -596,7 +596,11 @@ impl crate::lora_train::LoraModel<crate::qlora::Ad> for SenseVoiceTrainer {
     }
 }
 
-fn greedy_ctc_collapse(logits: &[f32], t_full: usize, vocab: usize) -> Vec<i32> {
+fn greedy_ctc_collapse_with_frames(
+    logits: &[f32],
+    t_full: usize,
+    vocab: usize,
+) -> Vec<(i32, usize)> {
     let mut out = Vec::new();
     let mut prev: i32 = -1;
     for t in 0..t_full {
@@ -611,12 +615,86 @@ fn greedy_ctc_collapse(logits: &[f32], t_full: usize, vocab: usize) -> Vec<i32> 
         }
         if best_id != prev {
             if best_id != 0 {
-                out.push(best_id);
+                out.push((best_id, t));
             }
             prev = best_id;
         }
     }
     out
+}
+
+fn greedy_ctc_collapse(logits: &[f32], t_full: usize, vocab: usize) -> Vec<i32> {
+    greedy_ctc_collapse_with_frames(logits, t_full, vocab)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3040..=0x30FF // Hiragana / Katakana
+        | 0x3400..=0x4DBF // CJK Ext A
+        | 0x4E00..=0x9FFF // CJK Unified
+        | 0xAC00..=0xD7AF // Hangul
+        | 0xF900..=0xFAFF // CJK Compatibility
+    )
+}
+
+/// Group SenseVoice CTC emissions `(id, enc_frame)` into word timestamps.
+/// `prefix_frames` (4: lid/emo/event/itn) is subtracted from `enc_frame`.
+fn group_sensevoice_words(
+    tokens: &[(i32, usize)],
+    mut decode_piece: impl FnMut(i32) -> String,
+    prefix_frames: usize,
+    frame_s: f64,
+    clip_secs: f64,
+) -> Vec<Word> {
+    let mut words = Vec::new();
+    let mut cur_word = String::new();
+    let mut cur_start = 0.0f64;
+    let mut cur_end = 0.0f64;
+
+    for &(id, enc_frame) in tokens {
+        let raw = decode_piece(id).replace('\u{2581}', " ");
+        if raw.is_empty() {
+            continue;
+        }
+        let af = enc_frame.saturating_sub(prefix_frames);
+        let t0 = (af as f64 * frame_s).min(clip_secs);
+        let t1 = ((af + 1) as f64 * frame_s).min(clip_secs);
+        let first_ch = raw.chars().next();
+        let starts_ws = first_ch.is_some_and(char::is_whitespace);
+        let starts_cjk = raw.trim_start().chars().next().is_some_and(is_cjk);
+        let prev_cjk = cur_word.chars().last().is_some_and(is_cjk);
+        let trimmed = raw.trim();
+
+        if (starts_ws || starts_cjk || prev_cjk) && !cur_word.is_empty() {
+            words.push(Word {
+                start: cur_start,
+                end: cur_end,
+                text: cur_word.trim().to_string(),
+            });
+            cur_word.clear();
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if cur_word.is_empty() {
+            cur_start = t0;
+            cur_word.push_str(raw.trim_start());
+        } else {
+            cur_word.push_str(&raw);
+        }
+        cur_end = t1;
+    }
+    if !cur_word.trim().is_empty() {
+        words.push(Word {
+            start: cur_start,
+            end: cur_end,
+            text: cur_word.trim().to_string(),
+        });
+    }
+    words
 }
 
 impl<B: Backend> Session for SenseVoice<B> {
@@ -625,7 +703,7 @@ impl<B: Backend> Session for SenseVoice<B> {
     }
 
     fn supports(&self, feature: Feature) -> bool {
-        matches!(feature, Feature::Itn)
+        matches!(feature, Feature::Itn | Feature::Timestamps)
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
@@ -643,8 +721,8 @@ impl<B: Backend> Session for SenseVoice<B> {
                     .to_vec()
                     .map_err(|e| SessionError::Other(format!("to_vec: {e:?}")))?;
 
-                let token_ids = greedy_ctc_collapse(&logits_vec, t_full, self.hp.vocab_size);
-                let n_tokens = token_ids.len();
+                let token_frames = greedy_ctc_collapse_with_frames(&logits_vec, t_full, self.hp.vocab_size);
+                let n_tokens = token_frames.len();
 
                 let mut detected_language = None;
                 let user_supplied_lang = params
@@ -652,7 +730,7 @@ impl<B: Backend> Session for SenseVoice<B> {
                     .as_deref()
                     .is_some_and(|l| !l.is_empty() && l != "auto");
                 if !user_supplied_lang {
-                    if let Some(&first_id) = token_ids.first() {
+                    if let Some(&(first_id, _)) = token_frames.first() {
                         if self.tok.is_control(first_id) {
                             let s = self.tok.decode(&[first_id]);
                             let s = s.strip_prefix(' ').unwrap_or(&s);
@@ -667,11 +745,12 @@ impl<B: Backend> Session for SenseVoice<B> {
                     }
                 }
 
-                let text_ids: Vec<i32> = token_ids
+                let text_frames: Vec<(i32, usize)> = token_frames
                     .iter()
                     .copied()
-                    .filter(|&id| !self.tok.is_control(id))
+                    .filter(|&(id, _)| !self.tok.is_control(id))
                     .collect();
+                let text_ids: Vec<i32> = text_frames.iter().map(|&(id, _)| id).collect();
                 let raw = if text_ids.is_empty() {
                     String::new()
                 } else {
@@ -680,14 +759,33 @@ impl<B: Backend> Session for SenseVoice<B> {
                 let text = raw.strip_prefix(' ').unwrap_or(&raw).to_string();
 
                 let dur = audio.len() as f64 / self.hp.fe_sample_rate as f64;
+                let frame_s = (self.hp.fe_hop_length * self.hp.fe_lfr_n.max(1)) as f64
+                    / self.hp.fe_sample_rate.max(1) as f64;
+                let words = if matches!(params.timestamps, TimestampKind::None) {
+                    Vec::new()
+                } else {
+                    group_sensevoice_words(
+                        &text_frames,
+                        |id| self.tok.decode(&[id]),
+                        4,
+                        frame_s,
+                        dur,
+                    )
+                };
+                let (seg_start, seg_end) = if let (Some(first), Some(last)) = (words.first(), words.last()) {
+                    (first.start, last.end)
+                } else {
+                    (0.0, dur)
+                };
+                let emit_words = !matches!(params.timestamps, TimestampKind::None | TimestampKind::Segment);
                 let mut tr = Transcript::new(text.clone());
                 tr.language = detected_language;
-                if !token_ids.is_empty() {
+                if !token_frames.is_empty() {
                     tr.segments.push(Segment {
-                        start: 0.0,
-                        end: dur,
+                        start: seg_start,
+                        end: seg_end,
                         text,
-                        words: Vec::new(),
+                        words: if emit_words { words } else { Vec::new() },
                         speaker: None,
                     });
                 }
@@ -723,5 +821,34 @@ mod tests {
             0.0, 0.0, 5.0, 0.0,
         ];
         assert_eq!(greedy_ctc_collapse(&logits, 5, 4), vec![2, 2]);
+        assert_eq!(
+            greedy_ctc_collapse_with_frames(&logits, 5, 4),
+            vec![(2, 1), (2, 4)]
+        );
+    }
+
+    #[test]
+    fn group_sensevoice_words_subtracts_prefix_and_splits_cjk() {
+        let toks = vec![(1, 5), (2, 7), (3, 10), (4, 12), (5, 13)];
+        let decode = |id: i32| match id {
+            1 => "How".to_string(),
+            2 => "ever".to_string(),
+            3 => " ok".to_string(),
+            4 => "你".to_string(),
+            5 => "好".to_string(),
+            _ => String::new(),
+        };
+        // 4 prefix frames, 0.06 s/frame, clip 2.0 s
+        let words = group_sensevoice_words(&toks, decode, 4, 0.06, 2.0);
+        assert_eq!(words.len(), 4);
+        assert_eq!(words[0].text, "However");
+        assert!((words[0].start - 0.06).abs() < 1e-6); // frame 5 - 4 = 1
+        assert!((words[0].end - 0.24).abs() < 1e-6);   // (7 - 4 + 1) * 0.06
+        assert_eq!(words[1].text, "ok");
+        assert!((words[1].start - 0.36).abs() < 1e-6); // (10 - 4) * 0.06
+        assert_eq!(words[2].text, "你");
+        assert!((words[2].start - 0.48).abs() < 1e-6); // (12 - 4) * 0.06
+        assert_eq!(words[3].text, "好");
+        assert!((words[3].start - 0.54).abs() < 1e-6); // (13 - 4) * 0.06
     }
 }
