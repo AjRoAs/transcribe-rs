@@ -4,6 +4,7 @@
 //! (`src/conformer/conformer.cpp`). Also exposes `pub(crate)` FastConformer encoder
 //! types reused by `canary_qwen`.
 
+use std::time::Instant;
 use crate::fast_linear::FastLinear;
 use crate::fast_ops::Mm;
 use burn::tensor::activation::{relu, sigmoid};
@@ -989,6 +990,66 @@ impl<D: Backend> CanaryDec<D> {
         self.head.forward(rows)
     }
 
+    /// One decoding step for several sequences in lockstep: token `ids[b]`
+    /// at position `pos[b]` of sequence `b`. The linears, norms and head run
+    /// on all rows at once; self- and cross-attention per sequence over its
+    /// own caches. Logits `[B, vocab]`.
+    fn step_batch(
+        &self,
+        hp: &CanaryHParams,
+        ids: &[i32],
+        pos: &[usize],
+        self_kv: &mut [&mut SelfKv<D>],
+        cross_kv: &[&[(Tensor<D, 3>, Tensor<D, 3>)]],
+        device: &D::Device,
+    ) -> Tensor<D, 2> {
+        let nb = ids.len();
+        let d = hp.dec_d_model;
+        let h = hp.dec_n_heads;
+        let hd = d / h;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let tok_t = Tensor::<D, 1, Int>::from_data(TensorData::new(ids.to_vec(), [nb]), device);
+        let pos_v: Vec<i32> = pos.iter().map(|&p| p as i32).collect();
+        let pos_t = Tensor::<D, 1, Int>::from_data(TensorData::new(pos_v, [nb]), device);
+        let emb = self.token_w.clone().select(0, tok_t) + self.pos_enc.clone().select(0, pos_t);
+        let mut x = layer_norm_2d(emb, &self.embed_norm_w, &self.embed_norm_b, K_LAYER_NORM_EPS);
+        let row = |t: &Tensor<D, 2>, b: usize| t.clone().slice([b..b + 1, 0..d]).reshape([1, h, hd]).swap_dims(0, 1);
+        for (il, blk) in self.blocks.iter().enumerate() {
+            let xn = layer_norm_2d(x.clone(), &blk.norm1_w, &blk.norm1_b, K_LAYER_NORM_EPS);
+            let (q, k, v) = (blk.self_q.forward(xn.clone()), blk.self_k.forward(xn.clone()), blk.self_v.forward(xn));
+            let outs: Vec<Tensor<D, 2>> = (0..nb)
+                .map(|b| {
+                    let (k_all, v_all) = match self_kv[b][il].take() {
+                        Some((kp, vp)) => (Tensor::cat(vec![kp, row(&k, b)], 1), Tensor::cat(vec![vp, row(&v, b)], 1)),
+                        None => (row(&k, b), row(&v, b)),
+                    };
+                    self_kv[b][il] = Some((k_all.clone(), v_all.clone()));
+                    let attn = softmax(row(&q, b).mm_scaled(k_all.swap_dims(1, 2), scale), 2);
+                    attn.mm(v_all).swap_dims(0, 1).reshape([1, d])
+                })
+                .collect();
+            x = x + blk.self_o.forward(Tensor::cat(outs, 0));
+
+            let xn = layer_norm_2d(x.clone(), &blk.norm2_w, &blk.norm2_b, K_LAYER_NORM_EPS);
+            let q = blk.cross_q.forward(xn);
+            let outs: Vec<Tensor<D, 2>> = (0..nb)
+                .map(|b| {
+                    let (ref kc_t, ref vc) = cross_kv[b][il];
+                    let attn = softmax(row(&q, b).mm_scaled(kc_t.clone(), scale), 2);
+                    attn.mm(vc.clone()).swap_dims(0, 1).reshape([1, d])
+                })
+                .collect();
+            x = x + blk.cross_o.forward(Tensor::cat(outs, 0));
+
+            let xn = layer_norm_2d(x.clone(), &blk.norm3_w, &blk.norm3_b, K_LAYER_NORM_EPS);
+            let ff = blk.ffn_up.forward(xn);
+            let ff = if hp.dec_activation == "relu" { relu(ff) } else { silu(ff) };
+            x = x + blk.ffn_down.forward(ff);
+        }
+        let rows = layer_norm_2d(x, &self.final_norm_w, &self.final_norm_b, K_LAYER_NORM_EPS);
+        self.head.forward(rows)
+    }
+
     /// Every linear with its GGUF weight name (LoRA training).
     fn linears_mut(&mut self) -> Vec<(String, &mut crate::fast_linear::FastLinear<D>)> {
         let mut out = Vec::new();
@@ -1408,6 +1469,127 @@ impl<B: Backend> Session for Canary<B> {
             tr.tokens_per_second = n_generated as f64 / tr.decode_secs;
         }
         transcribe_core::session::partial(Ok(tr), aborted)
+    }
+
+    /// Clips encoded and prefilled one by one, then decoded in lockstep
+    /// (transcribe.cpp's batched canary decode). A single clip takes `run`.
+    fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
+        if audios.len() <= 1 {
+            return audios.iter().map(|a| self.run(a, params)).collect();
+        }
+        struct Seq {
+            cross: Vec<(Tensor<Cpu, 3>, Tensor<Cpu, 3>)>,
+            kv: SelfKv<Cpu>,
+            pos: usize,
+            next: i32,
+            generated: Vec<i32>,
+            max_new: usize,
+            done: bool,
+            t0: Instant,
+        }
+        let t_start = Instant::now();
+        let prepared: Vec<Result<Seq, SessionError>> = audios
+            .iter()
+            .map(|audio| {
+                if audio.is_empty() {
+                    return Err(SessionError::Other("canary: empty audio".into()));
+                }
+                let t0 = Instant::now();
+                let prompt_ids = self.build_prompt(params)?;
+                if prompt_ids.len() >= self.hp.dec_max_position {
+                    return Err(SessionError::Other(format!("canary: prompt len {} exceeds dec_max_position {}", prompt_ids.len(), self.hp.dec_max_position)));
+                }
+                let cross = self.dec.cross_kv(&self.hp, self.encode_clip(audio)?);
+                let mut kv: SelfKv<Cpu> = vec![None; self.dec.blocks.len()];
+                let max_new = params.max_tokens.unwrap_or(K_GEN_RESERVE).min(self.hp.dec_max_position.saturating_sub(prompt_ids.len()));
+                let next = self.decode_step(&prompt_ids, 0, &mut kv, &cross);
+                Ok(Seq { cross, kv, pos: prompt_ids.len(), next, generated: Vec::new(), max_new, done: false, t0 })
+            })
+            .collect();
+        let mut seqs: Vec<Seq> = Vec::new();
+        let mut slot = Vec::with_capacity(prepared.len());
+        let mut results: Vec<Option<Result<Transcript, SessionError>>> = Vec::with_capacity(prepared.len());
+        for r in prepared {
+            match r {
+                Ok(s) => {
+                    slot.push(Some(seqs.len()));
+                    seqs.push(s);
+                    results.push(None);
+                }
+                Err(e) => {
+                    slot.push(None);
+                    results.push(Some(Err(e)));
+                }
+            }
+        }
+        // Same stop rules as `run`: a token is kept unless it is EOS, and a
+        // sequence stops at its budget.
+        let eos = self.hp.eos_token_id;
+        for s in seqs.iter_mut() {
+            s.done = s.next == eos || s.max_new == 0;
+        }
+        let mut aborted = false;
+        loop {
+            let mut live: Vec<usize> = Vec::new();
+            for (i, s) in seqs.iter_mut().enumerate() {
+                if s.done {
+                    continue;
+                }
+                s.generated.push(s.next);
+                if s.generated.len() >= s.max_new {
+                    s.done = true;
+                } else {
+                    live.push(i);
+                }
+            }
+            if live.is_empty() {
+                break;
+            }
+            if params.aborted() {
+                aborted = true;
+                break;
+            }
+            let ids: Vec<i32> = live.iter().map(|&i| seqs[i].next).collect();
+            let pos: Vec<usize> = live.iter().map(|&i| seqs[i].pos).collect();
+            let logits = {
+                // `live` is exactly the sequences not done, in order.
+                let (mut kvs, crosses): (Vec<&mut SelfKv<Cpu>>, Vec<&[(Tensor<Cpu, 3>, Tensor<Cpu, 3>)]>) =
+                    seqs.iter_mut().filter(|s| !s.done).map(|s| (&mut s.kv, s.cross.as_slice())).unzip();
+                crate::host_vec(&self.dec.step_batch(&self.hp, &ids, &pos, &mut kvs, &crosses, &self.dec_device))
+            };
+            let vocab = logits.len() / live.len();
+            for (j, &i) in live.iter().enumerate() {
+                let s = &mut seqs[i];
+                s.next = crate::qwen3_asr::argmax_f32(&logits[j * vocab..(j + 1) * vocab]);
+                s.pos += 1;
+                s.done = s.next == eos;
+            }
+        }
+        let duration = |a: &[f32]| a.len() as f64 / self.hp.fe_sample_rate as f64;
+        let mut seqs = seqs.into_iter();
+        results
+            .into_iter()
+            .zip(slot)
+            .zip(audios)
+            .map(|((r, sl), audio)| {
+                if sl.is_none() {
+                    return r.expect("error kept for a failed clip");
+                }
+                let s = seqs.next().expect("one sequence per prepared clip");
+                let clean: Vec<i32> = s.generated.iter().copied().filter(|&id| !self.tok.is_strippable_special(id)).collect();
+                let text = self.tok.decode(&clean).trim().to_string();
+                let mut tr = Transcript::new(text.clone());
+                tr.language = Some(params.language.clone().unwrap_or_else(|| "en".into()));
+                if !text.is_empty() {
+                    tr.segments.push(Segment { start: 0.0, end: duration(audio), text, words: Vec::new(), speaker: None });
+                }
+                tr.decode_secs = s.t0.elapsed().as_secs_f64().min(t_start.elapsed().as_secs_f64());
+                if tr.decode_secs > 0.0 {
+                    tr.tokens_per_second = s.generated.len() as f64 / tr.decode_secs;
+                }
+                transcribe_core::session::partial(Ok(tr), aborted)
+            })
+            .collect()
     }
 }
 
