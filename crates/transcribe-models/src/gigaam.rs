@@ -9,8 +9,8 @@
 
 use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::Mm;
-use burn::tensor::activation::{relu, sigmoid};
-use crate::fast_ops::{silu, softmax};
+use burn::tensor::activation::relu;
+use crate::fast_ops::{sigmoid, silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::{conv1d, conv2d};
 use burn::tensor::ops::ConvOptions;
@@ -294,30 +294,77 @@ fn read_hparams(gguf: &GgufFile) -> Result<GigaamHParams, SessionError> {
 // GigaAM Mel Frontend (mixed-radix FFT for n_fft=320)
 // ---------------------------------------------------------------------------
 
-fn dft_naive(input: &[f32], n: usize, out: &mut [f32]) {
-    let two_pi = -2.0 * std::f64::consts::PI / (n as f64);
+/// Twiddle tables of [`mixed_radix_fft`] for one size: the radix-2
+/// factors of every level and the cos/sin table of the odd-size DFT at the
+/// bottom, computed once with the same expressions the transform used to
+/// evaluate per call (results are bit-identical; n_fft = 320 spent ~2000
+/// `sincos` per frame).
+struct FftTables {
+    /// Per radix-2 level, outermost first: `(n, cos, sin)` for `k < n / 2`.
+    levels: Vec<(usize, Vec<f32>, Vec<f32>)>,
+    /// Odd base size and its `(cos, sin)` of `theta(k * j)`, `[k * n + j]`.
+    base: usize,
+    dft: Vec<(f64, f64)>,
+}
+
+impl FftTables {
+    fn new(mut n: usize) -> Self {
+        let mut levels = Vec::new();
+        while n > 1 && n % 2 == 0 {
+            let step = -2.0 * std::f64::consts::PI / (n as f64);
+            let (re, im) = (0..n / 2)
+                .map(|k| {
+                    let theta = step * (k as f64);
+                    (theta.cos() as f32, theta.sin() as f32)
+                })
+                .unzip();
+            levels.push((n, re, im));
+            n /= 2;
+        }
+        let two_pi = -2.0 * std::f64::consts::PI / (n as f64);
+        let dft = (0..n * n)
+            .map(|kj| {
+                let theta = two_pi * ((kj / n) * (kj % n)) as f64;
+                (theta.cos(), theta.sin())
+            })
+            .collect();
+        FftTables { levels, base: n, dft }
+    }
+}
+
+fn dft_naive(input: &[f32], n: usize, out: &mut [f32], table: &[(f64, f64)]) {
     for k in 0..n {
         let mut re = 0.0f64;
         let mut im = 0.0f64;
         for j in 0..n {
-            let theta = two_pi * (k * j) as f64;
+            let (c, s) = table[k * n + j];
             let v = input[j] as f64;
-            re += v * theta.cos();
-            im += v * theta.sin();
+            re += v * c;
+            im += v * s;
         }
         out[2 * k] = re as f32;
         out[2 * k + 1] = im as f32;
     }
 }
 
+/// Complex DFT of the real `input` (length `n`) into interleaved `out`
+/// (`2 * n`): radix-2 decimation in time down to an odd size, then a direct
+/// DFT.
+#[cfg(test)]
 fn mixed_radix_fft(input: &[f32], n: usize, out: &mut [f32]) {
+    fft_level(input, out, &FftTables::new(n), 0);
+}
+
+fn fft_level(input: &[f32], out: &mut [f32], t: &FftTables, level: usize) {
+    let n = input.len();
     if n == 1 {
         out[0] = input[0];
         out[1] = 0.0;
         return;
     }
-    if n & 1 == 1 {
-        dft_naive(input, n, out);
+    if level == t.levels.len() {
+        debug_assert_eq!(n, t.base);
+        dft_naive(input, n, out, &t.dft);
         return;
     }
     let half = n / 2;
@@ -329,13 +376,11 @@ fn mixed_radix_fft(input: &[f32], n: usize, out: &mut [f32]) {
     }
     let mut even_fft = vec![0.0f32; n];
     let mut odd_fft = vec![0.0f32; n];
-    mixed_radix_fft(&even, half, &mut even_fft);
-    mixed_radix_fft(&odd, half, &mut odd_fft);
-    let step = -2.0 * std::f64::consts::PI / (n as f64);
+    fft_level(&even, &mut even_fft, t, level + 1);
+    fft_level(&odd, &mut odd_fft, t, level + 1);
+    let (_, w_re, w_im) = &t.levels[level];
     for k in 0..half {
-        let theta = step * (k as f64);
-        let w_re = theta.cos() as f32;
-        let w_im = theta.sin() as f32;
+        let (w_re, w_im) = (w_re[k], w_im[k]);
         let re_o = odd_fft[2 * k];
         let im_o = odd_fft[2 * k + 1];
         let tr = w_re * re_o - w_im * im_o;
@@ -357,6 +402,7 @@ struct GigaamMel {
     clamp_max: f32,
     hann: Vec<f32>,
     mel_fb: Vec<f32>, // [n_mels, n_freq]
+    fft: FftTables,
 }
 
 impl GigaamMel {
@@ -365,36 +411,38 @@ impl GigaamMel {
         if pcm.len() < self.win_length {
             return (Vec::new(), 0);
         }
+        use rayon::prelude::*;
         let n_frames = (pcm.len() - self.win_length) / self.hop_length + 1;
         let mut power = vec![0.0f32; n_frames * self.n_freq];
-        let mut fft_in = vec![0.0f32; self.n_fft];
-        let mut fft_out = vec![0.0f32; 2 * self.n_fft];
-        for t in 0..n_frames {
-            let start = t * self.hop_length;
-            fft_in.fill(0.0);
-            for k in 0..self.win_length {
-                fft_in[k] = pcm[start + k] * self.hann[k];
-            }
-            mixed_radix_fft(&fft_in, self.n_fft, &mut fft_out);
-            let p_row = &mut power[t * self.n_freq..(t + 1) * self.n_freq];
-            for k in 0..self.n_freq {
-                let re = fft_out[2 * k];
-                let im = fft_out[2 * k + 1];
-                p_row[k] = re * re + im * im;
-            }
-        }
+        // Frames are independent: one (input, output) scratch pair per task.
+        power.par_chunks_mut(self.n_freq).enumerate().for_each_init(
+            || (vec![0.0f32; self.n_fft], vec![0.0f32; 2 * self.n_fft]),
+            |(fft_in, fft_out), (t, p_row)| {
+                let start = t * self.hop_length;
+                fft_in.fill(0.0);
+                for k in 0..self.win_length {
+                    fft_in[k] = pcm[start + k] * self.hann[k];
+                }
+                fft_level(fft_in, fft_out, &self.fft, 0);
+                for k in 0..self.n_freq {
+                    let re = fft_out[2 * k];
+                    let im = fft_out[2 * k + 1];
+                    p_row[k] = re * re + im * im;
+                }
+            },
+        );
         let mut out = vec![0.0f32; self.n_mels * n_frames];
-        for m in 0..self.n_mels {
+        out.par_chunks_mut(n_frames).enumerate().for_each(|(m, row)| {
             let filt = &self.mel_fb[m * self.n_freq..(m + 1) * self.n_freq];
-            for t in 0..n_frames {
+            for (t, o) in row.iter_mut().enumerate() {
                 let p_row = &power[t * self.n_freq..(t + 1) * self.n_freq];
                 let mut acc = 0.0f32;
                 for k in 0..self.n_freq {
                     acc += filt[k] * p_row[k];
                 }
-                out[m * n_frames + t] = acc.clamp(self.clamp_min, self.clamp_max).ln();
+                *o = acc.clamp(self.clamp_min, self.clamp_max).ln();
             }
-        }
+        });
         (out, n_frames)
     }
 }
@@ -622,24 +670,31 @@ struct ZapformerEncoder<B: Backend> {
     lang: Option<ZapLanguage<B>>,
 }
 
+/// RMS norm of the rows. `x` is often shared (the attention input keeps a
+/// clone of the residual stream), so nothing here works on it in place:
+/// the square is a fresh map (`powf_scalar(2.0)` is `a * a` in
+/// burn-ndarray) and the scale multiplies into the `[T, 1]` factor's new
+/// output. Same operations, same results.
 fn zap_rms_norm<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>) -> Tensor<B, 2> {
-    let ms = x.clone().powf_scalar(2.0).mean_dim(1);
-    x * (ms + ZAP_RMS_EPS).sqrt().recip() * w.clone().unsqueeze_dim::<2>(0)
+    let sq = if crate::fast_ops::use_fast(&x) { crate::fast_ops::map_par(x.clone(), |a| a * a) } else { x.clone().powf_scalar(2.0) };
+    let ms = sq.mean_dim(1);
+    (ms + ZAP_RMS_EPS).sqrt().recip() * x * w.clone().unsqueeze_dim::<2>(0)
 }
 
 fn zap_act_2d<B: Backend>(x: Tensor<B, 2>, swish: bool, left: bool) -> Tensor<B, 2> {
-    if !swish {
-        return silu(x);
-    }
-    let (scale, shift, slope, offset) = if left {
-        (0.639521598815918f32, -2.087040662765503f32, -0.021007252857089043f32, 0.2303316444158554f32)
-    } else {
-        (0.683202862739563f32, -0.31602001190185547f32, -0.012898006476461887f32, 0.133248575988922f32)
-    };
-    silu(x.clone() * scale + shift) + x * slope + offset
+    zap_act(x, swish, left)
 }
 
 fn zap_act_4d<B: Backend>(x: Tensor<B, 4>, swish: bool, left: bool) -> Tensor<B, 4> {
+    zap_act(x, swish, left)
+}
+
+/// `silu(x * scale + shift) + x * slope + offset` (the swish approximation),
+/// or plain silu. On large CPU tensors it runs as one fused map with the
+/// same scalar steps in the same order as the tensor expression (and the
+/// same `silu` as [`crate::fast_ops::silu`]'s fast path), instead of five
+/// passes, two of them copying the shared input.
+fn zap_act<const D: usize, B: Backend>(x: Tensor<B, D>, swish: bool, left: bool) -> Tensor<B, D> {
     if !swish {
         return silu(x);
     }
@@ -648,6 +703,12 @@ fn zap_act_4d<B: Backend>(x: Tensor<B, 4>, swish: bool, left: bool) -> Tensor<B,
     } else {
         (0.683202862739563f32, -0.31602001190185547f32, -0.012898006476461887f32, 0.133248575988922f32)
     };
+    if crate::fast_ops::use_fast(&x) {
+        return crate::fast_ops::map_par(x, move |a| {
+            let t = a * scale + shift;
+            t / (1.0 + (-t).exp()) + a * slope + offset
+        });
+    }
     silu(x.clone() * scale + shift) + x * slope + offset
 }
 
@@ -675,6 +736,30 @@ fn build_zap_rope_tables<B: Backend>(t: usize, qdim: usize, base: f32, device: &
 fn apply_zap_rope_pairs<B: Backend>(x: Tensor<B, 3>, cos: &Tensor<B, 4>, sin: &Tensor<B, 4>) -> Tensor<B, 3> {
     let [t, h, qdim] = x.dims();
     let half = qdim / 2;
+    if crate::fast_ops::use_fast(&x) {
+        // One pass on the host, the same products in the same order as the
+        // tensor form below (whose four products each copied a strided
+        // slice of the shared pair view element by element first).
+        use rayon::prelude::*;
+        let (c, s) = (crate::host_vec(cos), crate::host_vec(sin)); // [t, half]
+        let device = x.device();
+        let out = crate::fast_linear::with_host_slice(&x, |src| {
+            let mut out = vec![0.0f32; src.len()];
+            out.par_chunks_mut(h * qdim).zip(src.par_chunks(h * qdim)).enumerate().for_each(|(ti, (o, xs))| {
+                let (c, s) = (&c[ti * half..(ti + 1) * half], &s[ti * half..(ti + 1) * half]);
+                for hh in 0..h {
+                    for i in 0..half {
+                        let p = hh * qdim + 2 * i;
+                        let (x0, x1) = (xs[p], xs[p + 1]);
+                        o[p] = x0 * c[i] - x1 * s[i];
+                        o[p + 1] = x0 * s[i] + x1 * c[i];
+                    }
+                }
+            });
+            out
+        });
+        return Tensor::from_data(TensorData::new(out, [t, h, qdim]), &device);
+    }
     let pairs = x.reshape([t, h, half, 2]);
     let x0 = pairs.clone().slice([0..t, 0..h, 0..half, 0..1]);
     let x1 = pairs.slice([0..t, 0..h, 0..half, 1..2]);
@@ -951,6 +1036,7 @@ impl<B: Backend> Gigaam<B> {
             clamp_max: hp.fe_log_clamp_max,
             hann,
             mel_fb,
+            fft: FftTables::new(hp.fe_n_fft),
         };
 
         let d = hp.enc_d_model;
@@ -1352,8 +1438,8 @@ impl<B: Backend> Gigaam<B> {
             }
             let stack_res = x.clone();
             x = x.lin(&sw.proj_w_t);
-            let mut bypass = x.clone() * shp.residual_scales[0];
-            x = x * shp.input_scale;
+            let mut bypass = crate::fast_ops::mul_scalar_fresh(&x, shp.residual_scales[0]);
+            x = crate::fast_ops::mul_scalar_fresh(&x, shp.input_scale);
 
             let h_cnt = shp.n_heads;
             let qdim = shp.qdim;
@@ -1374,7 +1460,10 @@ impl<B: Backend> Gigaam<B> {
                 )
                 .lin(&lw.ff1_out_w_t)
                     + lw.ff1_out_b.clone().unsqueeze_dim::<2>(0);
-                x = x + ff1;
+                // The fresh operand goes on the left: `x` still has clones
+                // (`residual`, `qk_in`), and an in-place op on a shared
+                // tensor makes burn copy it element by element.
+                x = ff1 + x;
 
                 // Attention
                 let qk_norm = zap_rms_norm(qk_in, &lw.attn_in_norm_w);
@@ -1386,11 +1475,11 @@ impl<B: Backend> Gigaam<B> {
                 let v_raw = vg.clone().slice([0..t_s, 0..dv]);
                 let g_in = sigmoid(vg.clone().slice([0..t_s, dv..2 * dv]));
                 let g_out = sigmoid(vg.slice([0..t_s, 2 * dv..3 * dv]));
-                let v = (v_raw * g_in).reshape([t_s, h_cnt, vdim]).swap_dims(0, 1);
+                let v = (g_in * v_raw).reshape([t_s, h_cnt, vdim]).swap_dims(0, 1);
                 let scores = softmax(q.mm_scaled(k_t, scale), 2);
                 let o = scores.mm(v).swap_dims(0, 1).reshape([t_s, dv]) * g_out;
                 let o = o.lin(&lw.attn_out_w_t) + lw.attn_out_b.clone().unsqueeze_dim::<2>(0);
-                x = x + o;
+                x = o + x;
 
                 // Optional Conv + FF2
                 if let Some(cv) = &lw.conv {
@@ -1410,7 +1499,7 @@ impl<B: Backend> Gigaam<B> {
                     .transpose();
                     let cy = zap_act_2d((dw + mean) * gate, swish, false).lin(&cv.out_w_t)
                         + cv.out_b.clone().unsqueeze_dim::<2>(0);
-                    x = x + cy;
+                    x = cy + x;
 
                     let ff2 = zap_act_2d(
                         x.clone().lin(&cv.ff2_in_w_t) + cv.ff2_in_b.clone().unsqueeze_dim::<2>(0),
@@ -1419,10 +1508,10 @@ impl<B: Backend> Gigaam<B> {
                     )
                     .lin(&cv.ff2_out_w_t)
                         + cv.ff2_out_b.clone().unsqueeze_dim::<2>(0);
-                    x = x + ff2;
+                    x = ff2 + x;
                 }
 
-                let blended = residual.clone() + (x - residual) * 0.25;
+                let blended = (x - residual.clone()) * 0.25 + residual;
                 x = zap_rms_norm(blended, &lw.out_norm_w);
                 if let (Some((fw, fb)), Some(lv)) = (&lw.film, &lang_vec) {
                     let film = lv.clone().lin(fw) + fb.clone().unsqueeze_dim::<2>(0);
@@ -1431,7 +1520,7 @@ impl<B: Backend> Gigaam<B> {
                     let beta = film.slice([0..1, sd..2 * sd]);
                     x = x * gamma + beta;
                 }
-                bypass = bypass + x.clone() * shp.residual_scales[l + 1];
+                bypass = bypass + crate::fast_ops::mul_scalar_fresh(&x, shp.residual_scales[l + 1]);
             }
 
             x = stack_res + bypass.lin(&sw.proj_out_w_t);

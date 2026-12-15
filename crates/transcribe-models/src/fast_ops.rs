@@ -23,7 +23,7 @@ const MIN_PAR_ELEMS: usize = 1 << 15;
 const PAR_GRAIN: usize = 1 << 13;
 
 /// `out[i] = f(src[i])` in parallel, written into a fresh buffer.
-fn map_par<const D: usize, B: Backend>(
+pub(crate) fn map_par<const D: usize, B: Backend>(
     x: Tensor<B, D>,
     f: impl Fn(f32) -> f32 + Sync,
 ) -> Tensor<B, D> {
@@ -40,8 +40,34 @@ fn map_par<const D: usize, B: Backend>(
 }
 
 #[inline]
-fn use_fast<const D: usize, B: Backend>(x: &Tensor<B, D>) -> bool {
+pub(crate) fn use_fast<const D: usize, B: Backend>(x: &Tensor<B, D>) -> bool {
     is_cpu_backend::<B>() && x.dims().iter().product::<usize>() >= MIN_PAR_ELEMS
+}
+
+/// Logistic sigmoid with burn's formula, `exp(-log(1 + exp(-x)))`
+/// (burn-ndarray has no override: five element-wise passes, the first of
+/// which copies a shared input), as one parallel map on large CPU tensors.
+/// Same scalar operations (`f32::exp`/`f32::ln`, as burn-ndarray's f32
+/// element ops), so the same results.
+pub(crate) fn sigmoid<const D: usize, B: Backend>(x: Tensor<B, D>) -> Tensor<B, D> {
+    if !use_fast(&x) {
+        return burn::tensor::activation::sigmoid(x);
+    }
+    map_par(x, |a| (-((-a).exp() + 1.0).ln()).exp())
+}
+
+/// `x * s` as a new tensor, `x` untouched.
+///
+/// `x.clone() * s` on a CPU tensor that other handles still share makes
+/// burn-ndarray copy it element by element through an `IxDyn` iterator
+/// before scaling in place; this reads the storage once and writes the
+/// products in parallel (same single multiply per element).
+pub(crate) fn mul_scalar_fresh<const D: usize, B: Backend>(x: &Tensor<B, D>, s: f32) -> Tensor<B, D> {
+    if use_fast(x) {
+        map_par(x.clone(), move |a| a * s)
+    } else {
+        x.clone() * s
+    }
 }
 
 /// `dst[i] = exp(src[i] - max)`; returns the sum of `dst`.
