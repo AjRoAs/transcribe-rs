@@ -1874,11 +1874,23 @@ pub struct CohereV2<B: Backend> {
 
 impl<B: Backend> CohereV2<B> {
     pub fn load(gguf: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
-        let hp = read_hparams(gguf)?;
-        let text = TextProcessor::load(gguf)?;
+        let (hp, text, mel) = Self::load_parts(gguf)?;
         let dec_device = <Cpu as Backend>::Device::default();
         let weights = load_weights(gguf, &hp, device, &dec_device)?;
+        Ok(CohereV2 {
+            hp,
+            text,
+            mel,
+            weights,
+            device: device.clone(),
+            dec_device,
+        })
+    }
 
+    /// Hyper-parameters, text processor and mel frontend (no weights).
+    fn load_parts(gguf: &GgufFile) -> Result<(HParams, TextProcessor, MelFrontend), SessionError> {
+        let hp = read_hparams(gguf)?;
+        let text = TextProcessor::load(gguf)?;
         let mut mel_cfg = MelConfig {
             sample_rate: hp.fe_sample_rate,
             num_mels: hp.n_mels,
@@ -1899,47 +1911,148 @@ impl<B: Backend> CohereV2<B> {
                 mel_cfg.filterbank = gguf.load_f32("frontend.mel_filterbank")?;
             }
         }
-        let mel = MelFrontend::new(mel_cfg);
-
-        Ok(CohereV2 {
-            hp,
-            text,
-            mel,
-            weights,
-            device: device.clone(),
-            dec_device,
-        })
+        Ok((hp, text, MelFrontend::new(mel_cfg)))
     }
 
     fn build_prompt(&self, params: &RunParams) -> Result<(Vec<i32>, String), SessionError> {
-        let mut prompt = self.hp.prompt_prefix_ids.clone();
-        let style_id = self
-            .hp
-            .prompt_styles
-            .iter()
-            .position(|s| s == &self.hp.prompt_default_style)
-            .map(|i| self.hp.prompt_style_ids[i])
-            .ok_or_else(|| SessionError::Other("cohere_v2: default style not found".into()))?;
-        prompt.push(style_id);
+        build_prompt(&self.hp, params)
+    }
+}
 
-        let lang = match params.language.as_deref() {
-            None | Some("") | Some("auto") => {
-                prompt.push(self.hp.prompt_auto_language_id);
-                "auto".to_string()
-            }
-            Some(code) => {
-                let lang_id = self
-                    .hp
-                    .prompt_languages
-                    .iter()
-                    .position(|l| l == code)
-                    .map(|i| self.hp.prompt_language_ids[i])
-                    .ok_or_else(|| SessionError::Unsupported(format!("cohere_v2: unsupported language '{code}'")))?;
-                prompt.push(lang_id);
-                code.to_string()
-            }
+/// Decoder prompt for `params` and the language it names (`auto` when none).
+fn build_prompt(hp: &HParams, params: &RunParams) -> Result<(Vec<i32>, String), SessionError> {
+    let mut prompt = hp.prompt_prefix_ids.clone();
+    let style_id = hp
+        .prompt_styles
+        .iter()
+        .position(|s| s == &hp.prompt_default_style)
+        .map(|i| hp.prompt_style_ids[i])
+        .ok_or_else(|| SessionError::Other("cohere_v2: default style not found".into()))?;
+    prompt.push(style_id);
+
+    let lang = match params.language.as_deref() {
+        None | Some("") | Some("auto") => {
+            prompt.push(hp.prompt_auto_language_id);
+            "auto".to_string()
+        }
+        Some(code) => {
+            let lang_id = hp
+                .prompt_languages
+                .iter()
+                .position(|l| l == code)
+                .map(|i| hp.prompt_language_ids[i])
+                .ok_or_else(|| SessionError::Unsupported(format!("cohere_v2: unsupported language '{code}'")))?;
+            prompt.push(lang_id);
+            code.to_string()
+        }
+    };
+    Ok((prompt, lang))
+}
+
+impl<B: Backend, D: Backend> WeightsV2<B, D> {
+    /// Encoder and decoder linears with their GGUF weight names (LoRA
+    /// training). The tied embedding/head is left out: its embedding side
+    /// is a separate table, so an adapter could only change half of it.
+    fn linears_mut(&mut self) -> (Vec<(String, &mut FastLinear<B>)>, Vec<(String, &mut FastLinear<D>)>) {
+        let mut enc = vec![("enc.pre_encode.out.weight".to_string(), &mut self.pre_encode.out)];
+        for (i, b) in self.enc_blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("enc.blocks.{i}.{s}.weight");
+            enc.push((p("ff1.gate_proj"), &mut b.ff1_gate));
+            enc.push((p("ff1.up_proj"), &mut b.ff1_up));
+            enc.push((p("ff1.down_proj"), &mut b.ff1_down));
+            enc.push((p("attn.linear_q"), &mut b.attn_q));
+            enc.push((p("attn.linear_k"), &mut b.attn_k));
+            enc.push((p("attn.linear_v"), &mut b.attn_v));
+            enc.push((p("attn.linear_out"), &mut b.attn_out));
+            enc.push((p("conv.pointwise1"), &mut b.conv_pw1));
+            enc.push((p("conv.pointwise2"), &mut b.conv_pw2));
+            enc.push((p("ff2.gate_proj"), &mut b.ff2_gate));
+            enc.push((p("ff2.up_proj"), &mut b.ff2_up));
+            enc.push((p("ff2.down_proj"), &mut b.ff2_down));
+        }
+        enc.push(("enc_dec_proj.weight".to_string(), &mut self.enc_dec_proj));
+        let mut dec = Vec::new();
+        for (i, b) in self.dec_blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("dec.blocks.{i}.{s}.weight");
+            dec.push((p("self_attn.q"), &mut b.self_q));
+            dec.push((p("self_attn.k"), &mut b.self_k));
+            dec.push((p("self_attn.v"), &mut b.self_v));
+            dec.push((p("self_attn.out"), &mut b.self_o));
+            dec.push((p("cross_attn.q"), &mut b.cross_q));
+            dec.push((p("cross_attn.k"), &mut b.cross_k));
+            dec.push((p("cross_attn.v"), &mut b.cross_v));
+            dec.push((p("cross_attn.out"), &mut b.cross_o));
+            dec.push((p("ffn.gate_proj"), &mut b.ff_gate));
+            dec.push((p("ffn.up_proj"), &mut b.ff_up));
+            dec.push((p("ffn.down_proj"), &mut b.ff_down));
+        }
+        (enc, dec)
+    }
+}
+
+/// LoRA training: encoder and decoder in the CPU autodiff graph, weights
+/// in their GGUF storage. One window per sample (clips must fit the
+/// single-pass length).
+pub(crate) struct CohereV2Trainer {
+    hp: HParams,
+    text: TextProcessor,
+    mel: MelFrontend,
+    weights: WeightsV2<crate::qlora::Ad, crate::qlora::Ad>,
+}
+
+impl CohereV2Trainer {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        let m = CohereV2::<Cpu>::load_parts(gguf)?;
+        let dev = Default::default();
+        let weights = load_weights(gguf, &m.0, &dev, &dev)?;
+        Ok(CohereV2Trainer { hp: m.0, text: m.1, mel: m.2, weights })
+    }
+
+    fn prompt(&self, language: Option<&str>) -> Result<Vec<i32>, SessionError> {
+        let params = RunParams { language: language.map(str::to_string), ..Default::default() };
+        Ok(build_prompt(&self.hp, &params)?.0)
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for CohereV2Trainer {
+    fn linears(&mut self) -> Vec<(String, &mut FastLinear<crate::qlora::Ad>)> {
+        let (mut enc, dec) = self.weights.linears_mut();
+        enc.extend(dec);
+        enc
+    }
+
+    /// Cross-entropy of `text` + EOS after the prompt (sample's language, or
+    /// auto-detect when none).
+    fn loss(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        let chunker = ChunkerParams {
+            sample_rate: self.hp.fe_sample_rate,
+            max_audio_clip_s: self.hp.chunk_max_audio_clip_s,
+            overlap_s: self.hp.chunk_overlap_s,
+            energy_window: self.hp.chunk_energy_window,
         };
-        Ok((prompt, lang))
+        if !fits_single_pass(audio.len(), &chunker) {
+            return Err(SessionError::Other(format!("cohere_v2: training clips must fit one window ({} s)", self.hp.chunk_max_audio_clip_s)));
+        }
+        let mut seq = self.prompt(language)?;
+        let n_prompt = seq.len();
+        let text_ids = self.text.encode(text.trim());
+        if text_ids.is_empty() {
+            return Err(SessionError::Other("cohere_v2: empty training transcript".into()));
+        }
+        seq.extend(text_ids);
+        seq.push(self.hp.eos_id);
+        if seq.len() > self.hp.gen_max_length {
+            return Err(SessionError::Other(format!("cohere_v2: transcript of {} tokens exceeds {}", seq.len(), self.hp.gen_max_length)));
+        }
+        let dev = Default::default();
+        let n_valid = audio.len() / self.hp.fe_hop_length;
+        let mel_res = self.mel.compute(audio, None);
+        let enc = run_encoder(&self.weights, &self.hp, &mel_res.mel, mel_res.n_frames, n_valid.min(mel_res.n_frames), false, &dev);
+        let cross_kv = precompute_cross_kv(&enc.enc_dec_valid, &self.weights, &self.hp);
+        let mut self_kv: Vec<SelfKvV2<crate::qlora::Ad>> = (0..self.hp.dec_n_layers).map(|_| SelfKvV2 { k: None, v: None }).collect();
+        let n_in = seq.len() - 1;
+        let logits = decoder_step(&seq[..n_in], 0, &self.weights, &self.hp, &mut self_kv, &cross_kv, &dev);
+        Ok(crate::lora_train::target_xent(logits, n_prompt - 1, &seq[n_prompt..], &dev))
     }
 }
 

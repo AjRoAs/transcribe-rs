@@ -871,6 +871,123 @@ impl<B: Backend> Cohere<B> {
     }
 }
 
+impl<B: Backend> Cohere<B> {
+    /// Decoder prompt ids for `lang`.
+    fn prompt_ids(&self, lang: &str) -> Result<Vec<i32>, SessionError> {
+        let lang_tok = format!("<|{lang}|>");
+        let prompt_pieces = [
+            "\u{2581}",
+            "<|startofcontext|>",
+            "<|startoftranscript|>",
+            "<|emo:undefined|>",
+            lang_tok.as_str(),
+            lang_tok.as_str(),
+            "<|pnc|>",
+            "<|noitn|>",
+            "<|notimestamp|>",
+            "<|nodiarize|>",
+        ];
+        let mut prompt_ids = Vec::with_capacity(prompt_pieces.len());
+        for piece in prompt_pieces {
+            let id = self.tok.find(piece).ok_or_else(|| {
+                SessionError::Other(format!("cohere: unknown prompt token '{piece}'"))
+            })?;
+            prompt_ids.push(id);
+        }
+        Ok(prompt_ids)
+    }
+
+    /// Encoder output projected to the decoder width, `[t_enc, dec_hidden]`.
+    fn encode(&self, mel_res: &transcribe_core::fbank::MelResult) -> Tensor<B, 2> {
+        let mut x = run_pre_encode(&self.weights.pre_encode, &mel_res.mel, mel_res.n_mels, mel_res.n_frames, &self.device);
+        let t_enc = x.dims()[0];
+        let pos_emb = sinusoidal_pos_emb(t_enc, self.hp.enc_d_model, &self.device);
+        for blk in &self.weights.enc_blocks {
+            x = run_conformer_block(x, &pos_emb, blk, &self.hp, &self.device);
+        }
+        linear_2d(x, &self.weights.enc_dec_proj_w_t, &self.weights.enc_dec_proj_b)
+    }
+}
+
+impl<B: Backend> CohereWeights<B> {
+    /// Every linear with its GGUF weight name (LoRA training).
+    fn linears_mut(&mut self) -> Vec<(String, &mut FastLinear<B>)> {
+        let mut out = Vec::new();
+        out.push(("enc.pre_encode.out.weight".to_string(), &mut self.pre_encode.out_w_t));
+        for (i, b) in self.enc_blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("enc.blocks.{i}.{s}.weight");
+            out.push((p("ff1.linear1"), &mut b.ff1_lin1_w_t));
+            out.push((p("ff1.linear2"), &mut b.ff1_lin2_w_t));
+            out.push((p("attn.linear_q"), &mut b.attn_q_w_t));
+            out.push((p("attn.linear_k"), &mut b.attn_k_w_t));
+            out.push((p("attn.linear_v"), &mut b.attn_v_w_t));
+            out.push((p("attn.linear_out"), &mut b.attn_out_w_t));
+            out.push((p("attn.linear_pos"), &mut b.attn_pos_w_t));
+            out.push((p("conv.pointwise1"), &mut b.conv_pw1_w_t));
+            out.push((p("conv.pointwise2"), &mut b.conv_pw2_w_t));
+            out.push((p("ff2.linear1"), &mut b.ff2_lin1_w_t));
+            out.push((p("ff2.linear2"), &mut b.ff2_lin2_w_t));
+        }
+        out.push(("enc_dec_proj.weight".to_string(), &mut self.enc_dec_proj_w_t));
+        for (i, b) in self.dec_blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("dec.blocks.{i}.{s}.weight");
+            out.push((p("self_attn.q"), &mut b.self_q_w_t));
+            out.push((p("self_attn.k"), &mut b.self_k_w_t));
+            out.push((p("self_attn.v"), &mut b.self_v_w_t));
+            out.push((p("self_attn.out"), &mut b.self_out_w_t));
+            out.push((p("cross_attn.q"), &mut b.cross_q_w_t));
+            out.push((p("cross_attn.k"), &mut b.cross_k_w_t));
+            out.push((p("cross_attn.v"), &mut b.cross_v_w_t));
+            out.push((p("cross_attn.out"), &mut b.cross_out_w_t));
+            out.push((p("ff.dense_in"), &mut b.ff_in_w_t));
+            out.push((p("ff.dense_out"), &mut b.ff_out_w_t));
+        }
+        out
+    }
+}
+
+/// LoRA training (encoder and decoder run in the autodiff graph; weights
+/// stay in their GGUF storage).
+pub(crate) struct CohereTrainer {
+    m: Cohere<crate::qlora::Ad>,
+}
+
+impl CohereTrainer {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        Ok(CohereTrainer { m: Cohere::load(gguf, &Default::default())? })
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for CohereTrainer {
+    fn linears(&mut self) -> Vec<(String, &mut FastLinear<crate::qlora::Ad>)> {
+        self.m.weights.linears_mut()
+    }
+
+    /// Cross-entropy of `text` + EOS after the prompt of the sample's
+    /// language (English when none).
+    fn loss(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        let m = &self.m;
+        let mut seq = m.prompt_ids(language.unwrap_or("en"))?;
+        let n_prompt = seq.len();
+        let text_ids = m.tok.encode_sentencepiece_bpe(text.trim(), 0, -1, true);
+        if text_ids.is_empty() {
+            return Err(SessionError::Other("cohere: empty training transcript".into()));
+        }
+        seq.extend(text_ids);
+        seq.push(m.hp.eos_token_id);
+        if seq.len() > m.hp.dec_max_seq {
+            return Err(SessionError::Other(format!("cohere: transcript of {} tokens exceeds the decoder's {}", seq.len(), m.hp.dec_max_seq)));
+        }
+        let mel_res = m.mel.compute(audio, None);
+        let enc_out = m.encode(&mel_res);
+        let cross_kv = precompute_cross_kv(&enc_out, &m.weights, &m.hp);
+        let mut self_kv: Vec<SelfKv<crate::qlora::Ad>> = (0..m.hp.dec_n_layers).map(|_| SelfKv { k: None, v: None }).collect();
+        let n_in = seq.len() - 1;
+        let logits = decoder_step(&seq[..n_in], 0, &m.weights, &m.hp, &mut self_kv, &cross_kv, &m.device);
+        Ok(crate::lora_train::target_xent(logits, n_prompt - 1, &seq[n_prompt..], &m.device))
+    }
+}
+
 impl<B: Backend> Session for Cohere<B> {
     fn arch(&self) -> &'static str {
         "cohere"
@@ -896,42 +1013,11 @@ impl<B: Backend> Session for Cohere<B> {
         }
 
         let lang = params.language.as_deref().unwrap_or("en");
-        let lang_tok = format!("<|{lang}|>");
-        let prompt_pieces = [
-            "\u{2581}",
-            "<|startofcontext|>",
-            "<|startoftranscript|>",
-            "<|emo:undefined|>",
-            lang_tok.as_str(),
-            lang_tok.as_str(),
-            "<|pnc|>",
-            "<|noitn|>",
-            "<|notimestamp|>",
-            "<|nodiarize|>",
-        ];
-        let mut prompt_ids = Vec::with_capacity(prompt_pieces.len());
-        for piece in prompt_pieces {
-            let id = self.tok.find(piece).ok_or_else(|| {
-                SessionError::Other(format!("cohere: unknown prompt token '{piece}'"))
-            })?;
-            prompt_ids.push(id);
-        }
+        let prompt_ids = self.prompt_ids(lang)?;
 
         let t0 = std::time::Instant::now();
         // 1. Encoder
-                let mut x = run_pre_encode(
-                    &self.weights.pre_encode,
-                    &mel_res.mel,
-                    mel_res.n_mels,
-                    mel_res.n_frames,
-                    &self.device,
-                );
-                let t_enc = x.dims()[0];
-                let pos_emb = sinusoidal_pos_emb(t_enc, self.hp.enc_d_model, &self.device);
-                for blk in &self.weights.enc_blocks {
-                    x = run_conformer_block(x, &pos_emb, blk, &self.hp, &self.device);
-                }
-                let enc_out = linear_2d(x, &self.weights.enc_dec_proj_w_t, &self.weights.enc_dec_proj_b);
+                let enc_out = self.encode(&mel_res);
 
                 // 2. Cross-attention KV cache
                 let cross_kv = precompute_cross_kv(&enc_out, &self.weights, &self.hp);
