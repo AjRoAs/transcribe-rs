@@ -15,7 +15,7 @@ use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
 use half::f16;
 use rayon::prelude::*;
 use transcribe_core::backend::{Cpu, Gpu};
-use transcribe_core::gguf::{GgmlType, GgufFile, Q4Blocks, Q6KBlocks, Q8Blocks, QuantBlocks};
+use transcribe_core::gguf::{F16Data, GgmlType, GgufFile, Q4Blocks, Q6KBlocks, Q8Blocks, QuantBlocks};
 use transcribe_core::session::SessionError;
 
 #[inline]
@@ -1231,8 +1231,9 @@ pub(crate) enum HostW {
     /// weight is exactly representable (F16 GGUFs: identical results) and for
     /// tensors stored quantized in the GGUF, whose 4-8 bit quantization error
     /// is orders of magnitude above f16 rounding (a 3B-parameter decoder
-    /// dequantized to f32 would not fit in RAM otherwise).
-    F16(Vec<f16>),
+    /// dequantized to f32 would not fit in RAM otherwise). F16 GGUF tensors
+    /// are read in place from the file mapping.
+    F16(F16Data),
     /// Full precision, for F32 sources that f16 cannot represent exactly.
     F32(Vec<f32>),
     /// 4/5-bit block codes as stored in a Q4_0/Q4_1/Q4_K/Q5_0/Q5_1/Q5_K
@@ -1337,7 +1338,7 @@ impl EmbeddingTable {
     pub(crate) fn load(gguf: &GgufFile, name: &str, dim: usize, rows: usize) -> Result<Self, SessionError> {
         let w = match HostW::load_native(gguf, name, dim, rows, false)? {
             Some(w) => w,
-            None => HostW::F16(gguf.load_f32(name)?.iter().map(|&v| f16::from_f32(v)).collect()),
+            None => HostW::F16(gguf.load_f32(name)?.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>().into()),
         };
         Ok(Self { w, dim })
     }
@@ -1557,7 +1558,7 @@ impl<B: Backend> FastLinear<B> {
         if is_host_backend::<B>() {
             let half = quantized_source || w.par_iter().all(|&v| f16::from_f32(v).to_f32() == v);
             let w = if half {
-                HostW::F16(w.par_iter().map(|&v| f16::from_f32(v)).collect())
+                HostW::F16(w.par_iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>().into())
             } else {
                 HostW::F32(w.to_vec())
             };

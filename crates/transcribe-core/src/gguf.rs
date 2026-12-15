@@ -231,6 +231,43 @@ impl<'a> Reader<'a> {
 }
 
 /// An open GGUF file: mmap'd data + parsed header/metadata/tensor table.
+/// Half-precision tensor data, read in place from the file mapping when
+/// possible (see [`GgufFile::load_f16_unmerged`]) or owned.
+pub struct F16Data(F16Repr);
+
+enum F16Repr {
+    Owned(Vec<f16>),
+    /// `len` values at byte `start` of the mapping, which this keeps alive.
+    Mapped { map: std::sync::Arc<Mmap>, start: usize, len: usize },
+}
+
+impl std::ops::Deref for F16Data {
+    type Target = [f16];
+    fn deref(&self) -> &[f16] {
+        match &self.0 {
+            F16Repr::Owned(v) => v,
+            // SAFETY: `start..start + 2 * len` lies inside the read-only
+            // mapping held by `map` (checked against the tensor table when
+            // the value was made), `start` is 2-byte aligned, and the bytes
+            // are little-endian f16 on a little-endian host.
+            F16Repr::Mapped { map, start, len } => unsafe { std::slice::from_raw_parts(map.as_ptr().add(*start).cast::<f16>(), *len) },
+        }
+    }
+}
+
+impl From<Vec<f16>> for F16Data {
+    fn from(v: Vec<f16>) -> Self {
+        F16Data(F16Repr::Owned(v))
+    }
+}
+
+impl std::fmt::Debug for F16Data {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = if matches!(self.0, F16Repr::Mapped { .. }) { "mapped" } else { "owned" };
+        write!(f, "F16Data({kind}, {} values)", self.len())
+    }
+}
+
 pub struct GgufFile {
     /// Shared so [`GgufFile::subset`] views read the same mapping.
     mmap: std::sync::Arc<Mmap>,
@@ -594,7 +631,7 @@ impl GgufFile {
 
     /// The tensor as `f16` when it is stored as F16 (no `f32` detour), else `None`.
     /// `None` too when LoRA pairs wait on it (see [`Self::load_quant`]).
-    pub fn load_f16(&self, name: &str) -> Result<Option<Vec<f16>>, GgufError> {
+    pub fn load_f16(&self, name: &str) -> Result<Option<F16Data>, GgufError> {
         if self.lora_pending.contains_key(name) {
             return Ok(None);
         }
@@ -602,20 +639,30 @@ impl GgufFile {
     }
 
     /// [`Self::load_f16`] ignoring pending LoRA pairs.
-    pub fn load_f16_unmerged(&self, name: &str) -> Result<Option<Vec<f16>>, GgufError> {
+    ///
+    /// The data stays in the file mapping when it can (little-endian host,
+    /// tensor not overridden, 2-byte aligned), as ggml uses F16 weights: a
+    /// copy costs a serial pass plus a page fault per 4 KiB of fresh memory,
+    /// most of a small model's start-up. `TRANSCRIBE_COPY_F16=1` copies
+    /// (A/B).
+    pub fn load_f16_unmerged(&self, name: &str) -> Result<Option<F16Data>, GgufError> {
         let t = self
             .tensor(name)
             .ok_or_else(|| GgufError::UnknownTensor(name.to_string()))?;
         if t.dtype != GgmlType::F16 {
             return Ok(None);
         }
-        let out: Vec<f16> = self
-            .tensor_bytes(name)?
-            .chunks_exact(2)
-            .map(|c| f16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        static COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let copy = *COPY.get_or_init(|| std::env::var_os("TRANSCRIBE_COPY_F16").is_some());
+        let bytes = self.tensor_bytes(name)?;
+        let len = bytes.len() / 2;
+        if !copy && cfg!(target_endian = "little") && !self.overrides.contains_key(name) && bytes.as_ptr() as usize % 2 == 0 {
+            let start = bytes.as_ptr() as usize - self.mmap.as_ptr() as usize;
+            return Ok(Some(F16Data(F16Repr::Mapped { map: self.mmap.clone(), start, len })));
+        }
+        let out: Vec<f16> = bytes.chunks_exact(2).map(|c| f16::from_le_bytes([c[0], c[1]])).collect();
         self.release(name);
-        Ok(Some(out))
+        Ok(Some(out.into()))
     }
 
     /// Drop a tensor's pages from this process's mapping once its data has

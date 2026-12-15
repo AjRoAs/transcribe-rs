@@ -130,7 +130,7 @@ mod tests {
             q8.extend(blk.iter().map(|v| (v / d).round() as i8 as u8));
         }
         let q8 = HostW::Q8(transcribe_core::gguf::q8_blocks_from_bytes(&q8));
-        let half = HostW::F16(w.iter().map(|&v| f16::from_f32(v)).collect());
+        let half = HostW::F16(w.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>().into());
         let x = rnd(m * k, 2);
         let r = rnd(m * n, 3);
         let dev = Default::default();
