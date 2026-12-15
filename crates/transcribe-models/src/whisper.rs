@@ -664,46 +664,48 @@ fn encode_mel<B: Backend, D: Backend>(
     hp: &WhisperHParams,
     mel: Tensor<B, 3>, // [1, n_mels, T]
 ) -> Tensor<B, 2> {
-    let x = conv1d(
-        mel,
-        w.conv0_w.clone(),
-        Some(w.conv0_b.clone()),
-        ConvOptions::new([1], [1], [1], 1),
-    );
-    let x = gelu(x);
-    let x = conv1d(
-        x,
-        w.conv1_w.clone(),
-        Some(w.conv1_b.clone()),
-        ConvOptions::new([2], [1], [1], 1),
-    );
-    let x = gelu(x);
-    // [1, d_model, T_enc] -> [T_enc, d_model]
-    let [_, d_model, t_enc] = x.dims();
-    let x = x.reshape([d_model, t_enc]).swap_dims(0, 1);
+    transcribe_core::timing::encode(|| {
+        let x = conv1d(
+            mel,
+            w.conv0_w.clone(),
+            Some(w.conv0_b.clone()),
+            ConvOptions::new([1], [1], [1], 1),
+        );
+        let x = gelu(x);
+        let x = conv1d(
+            x,
+            w.conv1_w.clone(),
+            Some(w.conv1_b.clone()),
+            ConvOptions::new([2], [1], [1], 1),
+        );
+        let x = gelu(x);
+        // [1, d_model, T_enc] -> [T_enc, d_model]
+        let [_, d_model, t_enc] = x.dims();
+        let x = x.reshape([d_model, t_enc]).swap_dims(0, 1);
 
-    let pos = if t_enc == hp.enc_max_source_positions {
-        w.enc_pos_emb.clone()
-    } else {
-        w.enc_pos_emb.clone().slice([0..t_enc, 0..d_model])
-    };
-    let mut x = x + pos;
+        let pos = if t_enc == hp.enc_max_source_positions {
+            w.enc_pos_emb.clone()
+        } else {
+            w.enc_pos_emb.clone().slice([0..t_enc, 0..d_model])
+        };
+        let mut x = x + pos;
 
-    let n_heads = hp.enc_n_heads;
-    let head_dim = d_model / n_heads;
-    for b in &w.enc_blocks {
-        let h = b.norm_attn.forward(x.clone());
-        let q = split_heads(b.attn_q.forward(h.clone()), n_heads, head_dim);
-        let k = split_heads(b.attn_k.forward(h.clone()), n_heads, head_dim);
-        let v = split_heads(b.attn_v.forward(h), n_heads, head_dim);
-        let attn = b.attn_out.forward(mha_attend(q, k, v, None, head_dim));
-        x = x + attn;
+        let n_heads = hp.enc_n_heads;
+        let head_dim = d_model / n_heads;
+        for b in &w.enc_blocks {
+            let h = b.norm_attn.forward(x.clone());
+            let q = split_heads(b.attn_q.forward(h.clone()), n_heads, head_dim);
+            let k = split_heads(b.attn_k.forward(h.clone()), n_heads, head_dim);
+            let v = split_heads(b.attn_v.forward(h), n_heads, head_dim);
+            let attn = b.attn_out.forward(mha_attend(q, k, v, None, head_dim));
+            x = x + attn;
 
-        let h = b.norm_ffn.forward(x.clone());
-        let ffn = b.ffn_fc2.forward(gelu(b.ffn_fc1.forward(h)));
-        x = x + ffn;
-    }
-    w.enc_final_norm.forward(x)
+            let h = b.norm_ffn.forward(x.clone());
+            let ffn = b.ffn_fc2.forward(gelu(b.ffn_fc1.forward(h)));
+            x = x + ffn;
+        }
+        w.enc_final_norm.forward(x)
+    })
 }
 
 struct CrossKv<B: Backend> {

@@ -245,78 +245,80 @@ impl<B: Backend> Wav2Vec2<B> {
     /// Encoder output `[T, hidden]` (after the final layer norm) for up to
     /// `CHUNK_SECS` of audio; 20 ms per frame.
     pub(crate) fn encode(&self, audio: &[f32]) -> Tensor<B, 2> {
-        let hp = &self.hp;
-        let mut pcm = audio.to_vec();
-        if hp.do_normalize && !pcm.is_empty() {
-            let n = pcm.len() as f64;
-            let mean = pcm.iter().map(|&v| v as f64).sum::<f64>() / n;
-            let var = pcm.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
-            let inv = 1.0 / (var as f32 + hp.normalize_eps).sqrt();
-            pcm.iter_mut().for_each(|v| *v = (*v - mean as f32) * inv);
-        }
-        let len = pcm.len();
-        let mut x = Tensor::<B, 3>::from_data(TensorData::new(pcm, [1, 1, len]), &self.device);
-        for (i, c) in self.conv.iter().enumerate() {
-            x = conv1d(x, c.w.clone(), c.bias.clone(), ConvOptions::new([c.stride], [0], [1], 1));
-            if let Some(n) = &c.norm {
-                if hp.group_norm {
-                    // GroupNorm with one group per channel: normalize each
-                    // channel over time.
-                    let mean = x.clone().mean_dim(2);
-                    let diff = x - mean;
-                    let var = diff.clone().powf_scalar(2.0).mean_dim(2);
-                    x = diff / (var + 1e-5).sqrt() * n.w.clone().reshape([1, n.w.dims()[0], 1]) + n.b.clone().reshape([1, n.b.dims()[0], 1]);
-                } else {
-                    let t = x.dims()[2];
-                    let y = n.layer(x.squeeze::<2>(0).transpose(), 1e-5);
-                    x = y.transpose().reshape([1, self.conv[i].w.dims()[0], t]);
+        transcribe_core::timing::encode(|| {
+            let hp = &self.hp;
+            let mut pcm = audio.to_vec();
+            if hp.do_normalize && !pcm.is_empty() {
+                let n = pcm.len() as f64;
+                let mean = pcm.iter().map(|&v| v as f64).sum::<f64>() / n;
+                let var = pcm.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
+                let inv = 1.0 / (var as f32 + hp.normalize_eps).sqrt();
+                pcm.iter_mut().for_each(|v| *v = (*v - mean as f32) * inv);
+            }
+            let len = pcm.len();
+            let mut x = Tensor::<B, 3>::from_data(TensorData::new(pcm, [1, 1, len]), &self.device);
+            for (i, c) in self.conv.iter().enumerate() {
+                x = conv1d(x, c.w.clone(), c.bias.clone(), ConvOptions::new([c.stride], [0], [1], 1));
+                if let Some(n) = &c.norm {
+                    if hp.group_norm {
+                        // GroupNorm with one group per channel: normalize each
+                        // channel over time.
+                        let mean = x.clone().mean_dim(2);
+                        let diff = x - mean;
+                        let var = diff.clone().powf_scalar(2.0).mean_dim(2);
+                        x = diff / (var + 1e-5).sqrt() * n.w.clone().reshape([1, n.w.dims()[0], 1]) + n.b.clone().reshape([1, n.b.dims()[0], 1]);
+                    } else {
+                        let t = x.dims()[2];
+                        let y = n.layer(x.squeeze::<2>(0).transpose(), 1e-5);
+                        x = y.transpose().reshape([1, self.conv[i].w.dims()[0], t]);
+                    }
+                }
+                x = gelu(x);
+            }
+            let t = x.dims()[2];
+            let mut h = crate::contiguous(x.squeeze::<2>(0).transpose()); // [T, C]
+            if let Some(n) = &self.proj_norm {
+                h = n.layer(h, hp.eps);
+            }
+            h = self.proj.forward(h);
+
+            // Positional convolution (grouped), SamePad drops the last frame.
+            let d = hp.hidden;
+            let gc = d / hp.pos_groups;
+            let hc = crate::contiguous(h.clone().transpose()).reshape([1, d, t]); // [1, D, T]
+            let pad = hp.pos_kernel / 2;
+            let parts: Vec<Tensor<B, 3>> = (0..hp.pos_groups)
+                .map(|gi| {
+                    let xs = hc.clone().slice([0..1, gi * gc..(gi + 1) * gc, 0..t]);
+                    let y = conv1d(xs, self.pos_w[gi].clone(), Some(self.pos_b[gi].clone()), ConvOptions::new([1], [pad], [1], 1));
+                    y.slice([0..1, 0..gc, 0..t])
+                })
+                .collect();
+            let pos = gelu(Tensor::cat(parts, 1)).squeeze::<2>(0).transpose();
+            h = h + pos;
+
+            let heads = hp.n_heads;
+            let scale = ((d / heads) as f32).sqrt().recip();
+            let eps = hp.eps;
+            if hp.stable {
+                for b in &self.blocks {
+                    let y = b.norm_attn.layer(h.clone(), eps);
+                    h = h + b.out.forward(attention(b.q.forward(y.clone()), b.k.forward(y.clone()), b.v.forward(y), heads, scale));
+                    let y = b.norm_ffn.layer(h.clone(), eps);
+                    h = h + b.fc2.forward(gelu(b.fc1.forward(y)));
+                }
+                h = self.enc_norm.layer(h, eps);
+            } else {
+                h = self.enc_norm.layer(h, eps);
+                for b in &self.blocks {
+                    let a = b.out.forward(attention(b.q.forward(h.clone()), b.k.forward(h.clone()), b.v.forward(h.clone()), heads, scale));
+                    h = b.norm_attn.layer(h + a, eps);
+                    let f = b.fc2.forward(gelu(b.fc1.forward(h.clone())));
+                    h = b.norm_ffn.layer(h + f, eps);
                 }
             }
-            x = gelu(x);
-        }
-        let t = x.dims()[2];
-        let mut h = crate::contiguous(x.squeeze::<2>(0).transpose()); // [T, C]
-        if let Some(n) = &self.proj_norm {
-            h = n.layer(h, hp.eps);
-        }
-        h = self.proj.forward(h);
-
-        // Positional convolution (grouped), SamePad drops the last frame.
-        let d = hp.hidden;
-        let gc = d / hp.pos_groups;
-        let hc = crate::contiguous(h.clone().transpose()).reshape([1, d, t]); // [1, D, T]
-        let pad = hp.pos_kernel / 2;
-        let parts: Vec<Tensor<B, 3>> = (0..hp.pos_groups)
-            .map(|gi| {
-                let xs = hc.clone().slice([0..1, gi * gc..(gi + 1) * gc, 0..t]);
-                let y = conv1d(xs, self.pos_w[gi].clone(), Some(self.pos_b[gi].clone()), ConvOptions::new([1], [pad], [1], 1));
-                y.slice([0..1, 0..gc, 0..t])
-            })
-            .collect();
-        let pos = gelu(Tensor::cat(parts, 1)).squeeze::<2>(0).transpose();
-        h = h + pos;
-
-        let heads = hp.n_heads;
-        let scale = ((d / heads) as f32).sqrt().recip();
-        let eps = hp.eps;
-        if hp.stable {
-            for b in &self.blocks {
-                let y = b.norm_attn.layer(h.clone(), eps);
-                h = h + b.out.forward(attention(b.q.forward(y.clone()), b.k.forward(y.clone()), b.v.forward(y), heads, scale));
-                let y = b.norm_ffn.layer(h.clone(), eps);
-                h = h + b.fc2.forward(gelu(b.fc1.forward(y)));
-            }
-            h = self.enc_norm.layer(h, eps);
-        } else {
-            h = self.enc_norm.layer(h, eps);
-            for b in &self.blocks {
-                let a = b.out.forward(attention(b.q.forward(h.clone()), b.k.forward(h.clone()), b.v.forward(h.clone()), heads, scale));
-                h = b.norm_attn.layer(h + a, eps);
-                let f = b.fc2.forward(gelu(b.fc1.forward(h.clone())));
-                h = b.norm_ffn.layer(h + f, eps);
-            }
-        }
-        h
+            h
+        })
     }
 
     /// Encoder hidden size.

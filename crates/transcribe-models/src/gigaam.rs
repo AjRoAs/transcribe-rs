@@ -408,6 +408,10 @@ struct GigaamMel {
 impl GigaamMel {
     /// Returns `(mel [n_mels * n_frames], n_frames)` in `[n_mels, n_frames]` row-major.
     fn compute(&self, pcm: &[f32]) -> (Vec<f32>, usize) {
+        transcribe_core::timing::mel(|| self.compute_untimed(pcm))
+    }
+
+    fn compute_untimed(&self, pcm: &[f32]) -> (Vec<f32>, usize) {
         if pcm.len() < self.win_length {
             return (Vec::new(), 0);
         }
@@ -1235,10 +1239,12 @@ impl<B: Backend> Gigaam<B> {
 
     /// One encoder pass over a mel slice, `[t_enc, d_model]`.
     fn encode_mel_tensor(&self, mel: Vec<f32>, n_frames: usize, language: Option<&str>) -> Tensor<B, 2> {
-        match &self.encoder {
-            Encoder::Conformer(c) => self.encode_conformer(c, mel, n_frames),
-            Encoder::Zapformer(z) => self.encode_zapformer(z, mel, n_frames, language),
-        }
+        transcribe_core::timing::encode(|| {
+            match &self.encoder {
+                Encoder::Conformer(c) => self.encode_conformer(c, mel, n_frames),
+                Encoder::Zapformer(z) => self.encode_zapformer(z, mel, n_frames, language),
+            }
+        })
     }
 
     /// One encoder pass over a mel slice, on the host.

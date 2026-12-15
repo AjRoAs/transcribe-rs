@@ -1975,67 +1975,69 @@ impl<B: Backend> Parakeet<B> {
     /// output is gathered to the speaker's kept frames (chunk gating, after
     /// xscaling) and the layer-0 kernels take its masks.
     fn encode_tensor_mt(&self, pcm: &[f32], language: Option<&str>, mt: Option<&MtPass>) -> Result<Option<Tensor<B, 2>>, SessionError> {
-        let mel_res = self.mel.compute(pcm, None);
-        if mel_res.n_frames == 0 {
-            return Ok(None);
-        }
-        let mut x = self.run_pre_encode(&mel_res.mel, mel_res.n_mels, mel_res.n_frames);
-        x = match mt {
-            None => self.apply_spk_kernels(x),
-            Some(mt) => {
-                let t_full = x.dims()[0];
-                let spk = align_supervision(&mt.spk, t_full, 1.0);
-                let bg = align_supervision(&mt.bg, t_full, 0.0);
-                let keep: Vec<usize> = mt.keep.iter().copied().filter(|&i| i < t_full).collect();
-                if keep.is_empty() {
-                    return Ok(None);
-                }
-                let idx = Tensor::<B, 1, burn::tensor::Int>::from_data(
-                    TensorData::new(keep.iter().map(|&i| i as i64).collect::<Vec<_>>(), [keep.len()]),
-                    &self.device,
-                );
-                let gs: Vec<f32> = keep.iter().map(|&i| spk[i]).collect();
-                let gb: Vec<f32> = keep.iter().map(|&i| bg[i]).collect();
-                self.apply_spk_kernels_masked(x.select(0, idx), &gs, &gb)
+        transcribe_core::timing::encode(|| {
+            let mel_res = self.mel.compute(pcm, None);
+            if mel_res.n_frames == 0 {
+                return Ok(None);
             }
-        };
-        let [t_enc, d_model] = x.dims();
-        if t_enc == 0 {
-            return Ok(None);
-        }
+            let mut x = self.run_pre_encode(&mel_res.mel, mel_res.n_mels, mel_res.n_frames);
+            x = match mt {
+                None => self.apply_spk_kernels(x),
+                Some(mt) => {
+                    let t_full = x.dims()[0];
+                    let spk = align_supervision(&mt.spk, t_full, 1.0);
+                    let bg = align_supervision(&mt.bg, t_full, 0.0);
+                    let keep: Vec<usize> = mt.keep.iter().copied().filter(|&i| i < t_full).collect();
+                    if keep.is_empty() {
+                        return Ok(None);
+                    }
+                    let idx = Tensor::<B, 1, burn::tensor::Int>::from_data(
+                        TensorData::new(keep.iter().map(|&i| i as i64).collect::<Vec<_>>(), [keep.len()]),
+                        &self.device,
+                    );
+                    let gs: Vec<f32> = keep.iter().map(|&i| spk[i]).collect();
+                    let gb: Vec<f32> = keep.iter().map(|&i| bg[i]).collect();
+                    self.apply_spk_kernels_masked(x.select(0, idx), &gs, &gb)
+                }
+            };
+            let [t_enc, d_model] = x.dims();
+            if t_enc == 0 {
+                return Ok(None);
+            }
 
-        let mut hp_run = self.hp.clone();
-        let dur_s = pcm.len() as f64 / self.hp.fe_sample_rate as f64;
-        if hp_run.enc_att_context_style == AttContextStyle::ChunkedLimitedWithRc
-            && dur_s > K_OFFLINE_FULL_ATTENTION_MAX_SECONDS
-        {
-            hp_run.enc_att_context_style = AttContextStyle::Regular;
-            hp_run.enc_att_context_left = K_LONGFORM_ATT_CONTEXT;
-            hp_run.enc_att_context_right = K_LONGFORM_ATT_CONTEXT;
-        }
+            let mut hp_run = self.hp.clone();
+            let dur_s = pcm.len() as f64 / self.hp.fe_sample_rate as f64;
+            if hp_run.enc_att_context_style == AttContextStyle::ChunkedLimitedWithRc
+                && dur_s > K_OFFLINE_FULL_ATTENTION_MAX_SECONDS
+            {
+                hp_run.enc_att_context_style = AttContextStyle::Regular;
+                hp_run.enc_att_context_left = K_LONGFORM_ATT_CONTEXT;
+                hp_run.enc_att_context_right = K_LONGFORM_ATT_CONTEXT;
+            }
 
-        let pos_len = 2 * t_enc - 1;
-        let zero_index = (t_enc - 1) as i32;
-        let pos_data = compute_sinusoidal_pos_emb(pos_len, d_model, zero_index);
-        let pos_emb = Tensor::<B, 2>::from_data(TensorData::new(pos_data, [pos_len, d_model]), &self.device);
+            let pos_len = 2 * t_enc - 1;
+            let zero_index = (t_enc - 1) as i32;
+            let pos_data = compute_sinusoidal_pos_emb(pos_len, d_model, zero_index);
+            let pos_emb = Tensor::<B, 2>::from_data(TensorData::new(pos_data, [pos_len, d_model]), &self.device);
 
-        let attn_mask = compute_dense_attn_mask(t_enc, t_enc, &hp_run, None)
-            .map(|m| Tensor::<B, 3>::from_data(TensorData::new(m, [1, t_enc, t_enc]), &self.device));
+            let attn_mask = compute_dense_attn_mask(t_enc, t_enc, &hp_run, None)
+                .map(|m| Tensor::<B, 3>::from_data(TensorData::new(m, [1, t_enc, t_enc]), &self.device));
 
-        for blk in &self.blocks {
-            x = self.run_conformer_block(
-                blk,
-                x,
-                &pos_emb,
-                zero_index,
-                0,
-                attn_mask.as_ref(),
-                None,
-                None,
-            );
-        }
+            for blk in &self.blocks {
+                x = self.run_conformer_block(
+                    blk,
+                    x,
+                    &pos_emb,
+                    zero_index,
+                    0,
+                    attn_mask.as_ref(),
+                    None,
+                    None,
+                );
+            }
 
-        Ok(Some(self.apply_prompt_mlp(x, language)))
+            Ok(Some(self.apply_prompt_mlp(x, language)))
+        })
     }
 
     fn encode_offline(&self, pcm: &[f32], language: Option<&str>) -> Result<(Vec<f32>, usize), SessionError> {

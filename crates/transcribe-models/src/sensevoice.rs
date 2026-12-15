@@ -498,44 +498,46 @@ impl<B: Backend> SenseVoice<B> {
     /// CTC logits `[4 + T_lfr, vocab]`: the language / event+emotion / ITN
     /// prefix rows, then the audio frames.
     fn logits(&self, audio: &[f32], language: Option<&str>, itn: bool) -> Result<Tensor<B, 2>, SessionError> {
-        let (feats, t_lfr) = self.frontend.compute(audio);
-        if t_lfr == 0 {
-            return Err(SessionError::Other("sensevoice: input too short for kaldi fbank".into()));
-        }
-        let d_in = self.hp.enc_d_input;
-        let d_model = self.hp.enc_d_model;
-        let t_full = t_lfr + 4;
-        let lid_idx = self.resolve_lid_idx(language);
-        // ITN defaults to on (transcribe.cpp `TRANSCRIBE_ITN_MODE_DEFAULT -> true`).
-        let textnorm_idx = if itn { self.hp.prefix_withitn } else { self.hp.prefix_woitn };
+        transcribe_core::timing::encode(|| {
+            let (feats, t_lfr) = self.frontend.compute(audio);
+            if t_lfr == 0 {
+                return Err(SessionError::Other("sensevoice: input too short for kaldi fbank".into()));
+            }
+            let d_in = self.hp.enc_d_input;
+            let d_model = self.hp.enc_d_model;
+            let t_full = t_lfr + 4;
+            let lid_idx = self.resolve_lid_idx(language);
+            // ITN defaults to on (transcribe.cpp `TRANSCRIBE_ITN_MODE_DEFAULT -> true`).
+            let textnorm_idx = if itn { self.hp.prefix_withitn } else { self.hp.prefix_woitn };
 
-        // Prepend [lid(1), event_emo(2: rows 1, 2), textnorm(1)] to features.
-        let mut input = Vec::with_capacity(t_full * d_in);
-        input.extend_from_slice(self.embed_row(lid_idx));
-        input.extend_from_slice(self.embed_row(1));
-        input.extend_from_slice(self.embed_row(2));
-        input.extend_from_slice(self.embed_row(textnorm_idx));
-        input.extend_from_slice(&feats);
+            // Prepend [lid(1), event_emo(2: rows 1, 2), textnorm(1)] to features.
+            let mut input = Vec::with_capacity(t_full * d_in);
+            input.extend_from_slice(self.embed_row(lid_idx));
+            input.extend_from_slice(self.embed_row(1));
+            input.extend_from_slice(self.embed_row(2));
+            input.extend_from_slice(self.embed_row(textnorm_idx));
+            input.extend_from_slice(&feats);
 
-        // Scale by sqrt(d_model) and add sinusoidal PE.
-        let scale = (d_model as f32).sqrt();
-        let pe = build_sinusoidal_pe(d_in, t_full);
-        for (v, &p) in input.iter_mut().zip(pe.iter()) {
-            *v = *v * scale + p;
-        }
+            // Scale by sqrt(d_model) and add sinusoidal PE.
+            let scale = (d_model as f32).sqrt();
+            let pe = build_sinusoidal_pe(d_in, t_full);
+            for (v, &p) in input.iter_mut().zip(pe.iter()) {
+                *v = *v * scale + p;
+            }
 
-        let (heads, kernel) = (self.hp.enc_n_heads, self.hp.enc_kernel);
-        let x = Tensor::<B, 2>::from_data(TensorData::new(input, [t_full, d_in]), &self.device);
-        let mut x = sanm_block_projection(x, &self.encoders0, heads, d_model, kernel);
-        for blk in &self.encoders {
-            x = sanm_block_residual(x, blk, heads, d_model, kernel);
-        }
-        x = sv_layer_norm(x, &self.after_norm_w, &self.after_norm_b);
-        for blk in &self.tp_encoders {
-            x = sanm_block_residual(x, blk, heads, d_model, kernel);
-        }
-        x = sv_layer_norm(x, &self.tp_norm_w, &self.tp_norm_b);
-        Ok(x.lin(&self.ctc_head_w_t) + self.ctc_head_b.clone().unsqueeze::<2>())
+            let (heads, kernel) = (self.hp.enc_n_heads, self.hp.enc_kernel);
+            let x = Tensor::<B, 2>::from_data(TensorData::new(input, [t_full, d_in]), &self.device);
+            let mut x = sanm_block_projection(x, &self.encoders0, heads, d_model, kernel);
+            for blk in &self.encoders {
+                x = sanm_block_residual(x, blk, heads, d_model, kernel);
+            }
+            x = sv_layer_norm(x, &self.after_norm_w, &self.after_norm_b);
+            for blk in &self.tp_encoders {
+                x = sanm_block_residual(x, blk, heads, d_model, kernel);
+            }
+            x = sv_layer_norm(x, &self.tp_norm_w, &self.tp_norm_b);
+            Ok(x.lin(&self.ctc_head_w_t) + self.ctc_head_b.clone().unsqueeze::<2>())
+        })
     }
 
     /// Every linear with its GGUF weight name (LoRA training).

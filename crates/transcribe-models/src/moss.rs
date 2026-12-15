@@ -726,46 +726,48 @@ impl<B: Backend> Moss<B> {
     }
 
     fn encode_audio(&self, audio: &[f32]) -> Vec<f32> {
-        let chunk_samples = self.hp.fe_chunk_length * self.hp.fe_sample_rate;
-        let chunk_mel_frames = chunk_samples / self.hp.fe_hop_length;
-        let ed = self.hp.enc_d_model;
-        let merge = self.hp.audio_merge_size;
+        transcribe_core::timing::encode(|| {
+            let chunk_samples = self.hp.fe_chunk_length * self.hp.fe_sample_rate;
+            let chunk_mel_frames = chunk_samples / self.hp.fe_hop_length;
+            let ed = self.hp.enc_d_model;
+            let merge = self.hp.audio_merge_size;
 
-        let mut all_enc: Vec<Tensor<B, 2>> = Vec::new();
-        let mut off = 0usize;
-        while off < audio.len() {
-            let end = (off + chunk_samples).min(audio.len());
-            let mut chunk = vec![0.0f32; chunk_samples];
-            let real_len = end - off;
-            chunk[..real_len].copy_from_slice(&audio[off..end]);
-            let mel_res = self.mel.compute(&chunk, None);
-            let n_frames = mel_res.n_frames.min(chunk_mel_frames);
-            let n_frames_even = n_frames - (n_frames % 2);
-            let mut mel_c = vec![0.0f32; self.hp.enc_num_mel_bins * n_frames_even];
-            for m in 0..self.hp.enc_num_mel_bins {
-                mel_c[m * n_frames_even..(m + 1) * n_frames_even]
-                    .copy_from_slice(&mel_res.mel[m * mel_res.n_frames..m * mel_res.n_frames + n_frames_even]);
+            let mut all_enc: Vec<Tensor<B, 2>> = Vec::new();
+            let mut off = 0usize;
+            while off < audio.len() {
+                let end = (off + chunk_samples).min(audio.len());
+                let mut chunk = vec![0.0f32; chunk_samples];
+                let real_len = end - off;
+                chunk[..real_len].copy_from_slice(&audio[off..end]);
+                let mel_res = self.mel.compute(&chunk, None);
+                let n_frames = mel_res.n_frames.min(chunk_mel_frames);
+                let n_frames_even = n_frames - (n_frames % 2);
+                let mut mel_c = vec![0.0f32; self.hp.enc_num_mel_bins * n_frames_even];
+                for m in 0..self.hp.enc_num_mel_bins {
+                    mel_c[m * n_frames_even..(m + 1) * n_frames_even]
+                        .copy_from_slice(&mel_res.mel[m * mel_res.n_frames..m * mel_res.n_frames + n_frames_even]);
+                }
+                let enc = self.encode_chunk(&mel_c, n_frames_even);
+                let real_enc = ((real_len + self.hp.fe_hop_length * 2 - 1) / (self.hp.fe_hop_length * 2))
+                    .min(enc.dims()[0]);
+                all_enc.push(enc.slice([0..real_enc, 0..ed]));
+                off = end;
             }
-            let enc = self.encode_chunk(&mel_c, n_frames_even);
-            let real_enc = ((real_len + self.hp.fe_hop_length * 2 - 1) / (self.hp.fe_hop_length * 2))
-                .min(enc.dims()[0]);
-            all_enc.push(enc.slice([0..real_enc, 0..ed]));
-            off = end;
-        }
-        let cat = Tensor::cat(all_enc, 0);
-        let t_total = cat.dims()[0];
-        let pad = (merge - (t_total % merge)) % merge;
-        let padded = if pad > 0 {
-            Tensor::cat(vec![cat, Tensor::zeros([pad, ed], &self.device)], 0)
-        } else {
-            cat
-        };
-        let t_enc = padded.dims()[0] / merge;
-        let merged = padded.reshape([t_enc, ed * merge]);
-        let y = silu(linear(merged, &self.weights.adaptor_fc1_w, &self.weights.adaptor_fc1_b));
-        let y = linear(y, &self.weights.adaptor_fc2_w, &self.weights.adaptor_fc2_b);
-        let y = layer_norm(y, &self.weights.adaptor_norm_w, &self.weights.adaptor_norm_b, self.hp.dec_rms_norm_eps);
-        y.to_data().to_vec().unwrap()
+            let cat = Tensor::cat(all_enc, 0);
+            let t_total = cat.dims()[0];
+            let pad = (merge - (t_total % merge)) % merge;
+            let padded = if pad > 0 {
+                Tensor::cat(vec![cat, Tensor::zeros([pad, ed], &self.device)], 0)
+            } else {
+                cat
+            };
+            let t_enc = padded.dims()[0] / merge;
+            let merged = padded.reshape([t_enc, ed * merge]);
+            let y = silu(linear(merged, &self.weights.adaptor_fc1_w, &self.weights.adaptor_fc1_b));
+            let y = linear(y, &self.weights.adaptor_fc2_w, &self.weights.adaptor_fc2_b);
+            let y = layer_norm(y, &self.weights.adaptor_norm_w, &self.weights.adaptor_norm_b, self.hp.dec_rms_norm_eps);
+            y.to_data().to_vec().unwrap()
+        })
     }
 }
 

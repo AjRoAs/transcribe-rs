@@ -1515,197 +1515,199 @@ fn run_encoder<B: Backend, D: Backend>(
     want_heads: bool,
     dev: &B::Device,
 ) -> EncoderOut<B> {
-    // mel is [n_mels, n_frames]; transpose to [1, 1, n_frames, n_mels]
-    let mut mel_t = vec![0.0f32; n_frames * hp.n_mels];
-    for m in 0..hp.n_mels {
-        for t in 0..n_frames {
-            mel_t[t * hp.n_mels + m] = mel[m * n_frames + t];
+    transcribe_core::timing::encode(|| {
+        // mel is [n_mels, n_frames]; transpose to [1, 1, n_frames, n_mels]
+        let mut mel_t = vec![0.0f32; n_frames * hp.n_mels];
+        for m in 0..hp.n_mels {
+            for t in 0..n_frames {
+                mel_t[t * hp.n_mels + m] = mel[m * n_frames + t];
+            }
         }
-    }
-    let mut x = Tensor::<B, 4>::from_data(TensorData::new(mel_t, [1, 1, n_frames, hp.n_mels]), dev);
-    let pad = (hp.sub_kernel - 1) / 2;
-    let s = hp.sub_stride;
-    let c = hp.sub_channels;
+        let mut x = Tensor::<B, 4>::from_data(TensorData::new(mel_t, [1, 1, n_frames, hp.n_mels]), dev);
+        let pad = (hp.sub_kernel - 1) / 2;
+        let s = hp.sub_stride;
+        let c = hp.sub_channels;
 
-    let mask_time = |t_tensor: Tensor<B, 4>, t_full: usize, t_valid: usize| -> Tensor<B, 4> {
-        if t_valid >= t_full {
-            return t_tensor;
-        }
-        let mut m = vec![0.0f32; t_full];
-        for v in &mut m[..t_valid] {
-            *v = 1.0;
-        }
-        let mt = Tensor::<B, 4>::from_data(TensorData::new(m, [1, 1, t_full, 1]), dev);
-        t_tensor * mt
-    };
+        let mask_time = |t_tensor: Tensor<B, 4>, t_full: usize, t_valid: usize| -> Tensor<B, 4> {
+            if t_valid >= t_full {
+                return t_tensor;
+            }
+            let mut m = vec![0.0f32; t_full];
+            for v in &mut m[..t_valid] {
+                *v = 1.0;
+            }
+            let mt = Tensor::<B, 4>::from_data(TensorData::new(m, [1, 1, t_full, 1]), dev);
+            t_tensor * mt
+        };
 
-    let mut t_full = n_frames;
-    let mut t_valid = n_valid;
-    x = conv2d(x, w.pre_encode.conv0_w.clone(), Some(w.pre_encode.conv0_b.clone()), ConvOptions::new([s, s], [pad, pad], [1, 1], 1));
-    t_full = subsample_stage(t_full, hp);
-    t_valid = subsample_stage(t_valid, hp);
-    x = silu(mask_time(x, t_full, t_valid));
-
-    for st in 0..(hp.sub_n_stages - 1) {
-        x = conv2d(x, w.pre_encode.dw_w[st].clone(), Some(w.pre_encode.dw_b[st].clone()), ConvOptions::new([s, s], [pad, pad], [1, 1], c));
+        let mut t_full = n_frames;
+        let mut t_valid = n_valid;
+        x = conv2d(x, w.pre_encode.conv0_w.clone(), Some(w.pre_encode.conv0_b.clone()), ConvOptions::new([s, s], [pad, pad], [1, 1], 1));
         t_full = subsample_stage(t_full, hp);
         t_valid = subsample_stage(t_valid, hp);
-        x = mask_time(x, t_full, t_valid);
-        x = conv2d(x, w.pre_encode.pw_w[st].clone(), Some(w.pre_encode.pw_b[st].clone()), ConvOptions::new([1, 1], [0, 0], [1, 1], 1));
         x = silu(mask_time(x, t_full, t_valid));
-    }
 
-    let [_, ch, t_out, f_out] = x.dims();
-    let mut x = x.squeeze::<3>(0).swap_dims(0, 1).reshape([t_out, ch * f_out]);
-    x = w.pre_encode.out.forward(x);
+        for st in 0..(hp.sub_n_stages - 1) {
+            x = conv2d(x, w.pre_encode.dw_w[st].clone(), Some(w.pre_encode.dw_b[st].clone()), ConvOptions::new([s, s], [pad, pad], [1, 1], c));
+            t_full = subsample_stage(t_full, hp);
+            t_valid = subsample_stage(t_valid, hp);
+            x = mask_time(x, t_full, t_valid);
+            x = conv2d(x, w.pre_encode.pw_w[st].clone(), Some(w.pre_encode.pw_b[st].clone()), ConvOptions::new([1, 1], [0, 0], [1, 1], 1));
+            x = silu(mask_time(x, t_full, t_valid));
+        }
 
-    let (cos_v, sin_v) = rope_tables(hp.enc_rope_theta, hp.enc_head_dim, 0, t_full);
-    let cos = Tensor::<B, 3>::from_data(TensorData::new(cos_v, [1, t_full, hp.enc_head_dim]), dev);
-    let sin = Tensor::<B, 3>::from_data(TensorData::new(sin_v, [1, t_full, hp.enc_head_dim]), dev);
+        let [_, ch, t_out, f_out] = x.dims();
+        let mut x = x.squeeze::<3>(0).swap_dims(0, 1).reshape([t_out, ch * f_out]);
+        x = w.pre_encode.out.forward(x);
 
-    let attn_mask = if t_valid < t_full {
-        let mut m = vec![0.0f32; t_full * t_full];
-        for q in 0..t_full {
-            for k in t_valid..t_full {
-                m[q * t_full + k] = -1e9;
+        let (cos_v, sin_v) = rope_tables(hp.enc_rope_theta, hp.enc_head_dim, 0, t_full);
+        let cos = Tensor::<B, 3>::from_data(TensorData::new(cos_v, [1, t_full, hp.enc_head_dim]), dev);
+        let sin = Tensor::<B, 3>::from_data(TensorData::new(sin_v, [1, t_full, hp.enc_head_dim]), dev);
+
+        let attn_mask = if t_valid < t_full {
+            let mut m = vec![0.0f32; t_full * t_full];
+            for q in 0..t_full {
+                for k in t_valid..t_full {
+                    m[q * t_full + k] = -1e9;
+                }
+            }
+            Some(Tensor::<B, 3>::from_data(TensorData::new(m, [1, t_full, t_full]), dev))
+        } else {
+            None
+        };
+        let conv_mask = if t_valid < t_full {
+            let mut m = vec![0.0f32; t_full];
+            for v in &mut m[..t_valid] {
+                *v = 1.0;
+            }
+            Some(Tensor::<B, 2>::from_data(TensorData::new(m, [t_full, 1]), dev))
+        } else {
+            None
+        };
+
+        let scale = (hp.enc_head_dim as f32).powf(-0.5);
+        let d = hp.enc_d_model;
+        let nh = hp.enc_n_heads;
+        let hd = hp.enc_head_dim;
+        let mut ctc_src: Option<Tensor<B, 2>> = None;
+        let mut wbh_src: Option<Tensor<B, 2>> = None;
+
+        for (il, b) in w.enc_blocks.iter().enumerate() {
+            // 1. FF1 (SwiGLU)
+            {
+                let h = rms_norm_2d(x.clone(), &b.norm_ff1_w, hp.enc_rms_eps);
+                let g = silu(b.ff1_gate.forward(h.clone()));
+                let u = b.ff1_up.forward(h);
+                let o = b.ff1_down.forward(g * u);
+                x = x + o.mul_scalar(hp.enc_ffn_scale);
+            }
+            // 2. Attention (QK-RMSNorm + NEOX RoPE)
+            {
+                let h = rms_norm_2d(x.clone(), &b.norm_attn_w, hp.enc_rms_eps);
+                let q = b.attn_q.forward(h.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
+                let k = b.attn_k.forward(h.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
+                let v = b.attn_v.forward(h).reshape([t_full, nh, hd]).swap_dims(0, 1);
+                let q = apply_rope(rms_norm_3d(q, &b.attn_q_norm, hp.enc_rms_eps), &cos, &sin);
+                let k = apply_rope(rms_norm_3d(k, &b.attn_k_norm, hp.enc_rms_eps), &cos, &sin);
+                let mut scores = q.mm_scaled(k.swap_dims(1, 2), scale);
+                if let Some(ref mask) = attn_mask {
+                    scores = scores + mask.clone();
+                }
+                let out = softmax(scores, 2).mm(v).swap_dims(0, 1).reshape([t_full, d]);
+                x = x + b.attn_out.forward(out);
+            }
+            // 3. Conv module
+            {
+                let h = rms_norm_2d(x.clone(), &b.norm_conv_w, hp.enc_rms_eps);
+                let h = b.conv_pw1.forward(h);
+                let ca = h.clone().slice([0..t_full, 0..d]);
+                let cb = h.slice([0..t_full, d..(2 * d)]);
+                let mut c_act = ca * sigmoid(cb);
+                if let Some(ref cm) = conv_mask {
+                    c_act = c_act * cm.clone();
+                }
+                let c_in = c_act.transpose().unsqueeze::<3>();
+                let kp = (hp.enc_conv_kernel - 1) / 2;
+                let y = conv1d(c_in, b.conv_dw_w.clone(), b.conv_dw_b.clone(), ConvOptions::new([1], [kp], [1], d));
+                let y = silu(y * b.conv_bn_alpha.clone() + b.conv_bn_beta.clone());
+                let y = y.squeeze::<2>(0).transpose();
+                x = x + b.conv_pw2.forward(y);
+            }
+            // 4. FF2 (SwiGLU)
+            {
+                let h = rms_norm_2d(x.clone(), &b.norm_ff2_w, hp.enc_rms_eps);
+                let g = silu(b.ff2_gate.forward(h.clone()));
+                let u = b.ff2_up.forward(h);
+                let o = b.ff2_down.forward(g * u);
+                x = x + o.mul_scalar(hp.enc_ffn_scale);
+            }
+
+            if want_heads && il == hp.ctc_layer {
+                ctc_src = Some(x.clone());
+            }
+            if want_heads && il == hp.wbh_layer {
+                wbh_src = Some(x.clone());
             }
         }
-        Some(Tensor::<B, 3>::from_data(TensorData::new(m, [1, t_full, t_full]), dev))
-    } else {
-        None
-    };
-    let conv_mask = if t_valid < t_full {
-        let mut m = vec![0.0f32; t_full];
-        for v in &mut m[..t_valid] {
-            *v = 1.0;
-        }
-        Some(Tensor::<B, 2>::from_data(TensorData::new(m, [t_full, 1]), dev))
-    } else {
-        None
-    };
 
-    let scale = (hp.enc_head_dim as f32).powf(-0.5);
-    let d = hp.enc_d_model;
-    let nh = hp.enc_n_heads;
-    let hd = hp.enc_head_dim;
-    let mut ctc_src: Option<Tensor<B, 2>> = None;
-    let mut wbh_src: Option<Tensor<B, 2>> = None;
+        let fin = rms_norm_2d(x, &w.enc_final_norm, hp.enc_rms_eps);
+        let enc_dec_full = w.enc_dec_proj.forward(fin);
+        let enc_dec_valid = enc_dec_full.slice([0..t_valid, 0..hp.dec_d_model]);
 
-    for (il, b) in w.enc_blocks.iter().enumerate() {
-        // 1. FF1 (SwiGLU)
-        {
-            let h = rms_norm_2d(x.clone(), &b.norm_ff1_w, hp.enc_rms_eps);
-            let g = silu(b.ff1_gate.forward(h.clone()));
-            let u = b.ff1_up.forward(h);
-            let o = b.ff1_down.forward(g * u);
-            x = x + o.mul_scalar(hp.enc_ffn_scale);
-        }
-        // 2. Attention (QK-RMSNorm + NEOX RoPE)
-        {
-            let h = rms_norm_2d(x.clone(), &b.norm_attn_w, hp.enc_rms_eps);
-            let q = b.attn_q.forward(h.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
-            let k = b.attn_k.forward(h.clone()).reshape([t_full, nh, hd]).swap_dims(0, 1);
-            let v = b.attn_v.forward(h).reshape([t_full, nh, hd]).swap_dims(0, 1);
-            let q = apply_rope(rms_norm_3d(q, &b.attn_q_norm, hp.enc_rms_eps), &cos, &sin);
-            let k = apply_rope(rms_norm_3d(k, &b.attn_k_norm, hp.enc_rms_eps), &cos, &sin);
-            let mut scores = q.mm_scaled(k.swap_dims(1, 2), scale);
-            if let Some(ref mask) = attn_mask {
-                scores = scores + mask.clone();
+        let (ctc_logits, wbh_logits) = if want_heads {
+            let ctc_t = linear_opt(ctc_src.unwrap(), &w.ctc_w_t, Some(&w.ctc_b));
+            let ctc_vec = ctc_t.to_data().as_slice::<f32>().unwrap().to_vec();
+
+            // Word boundary head
+            let h_dim = hp.wbh_hidden;
+            let sf = hp.sub_factor;
+            let e = wbh_src.unwrap().slice([0..t_valid, 0..d]);
+            let ep = linear_opt(e, &w.wbh_enc_proj_w_t, Some(&w.wbh_enc_proj_b)); // [T_valid, H]
+            // [T_valid, 1, H] + [1, sf, H] -> [T_valid * sf, H] -> [:n_valid]
+            let hs = (ep.unsqueeze_dim::<3>(1).repeat_dim(1, sf) + w.wbh_subframe.clone().unsqueeze::<3>())
+                .reshape([t_valid * sf, h_dim])
+                .slice([0..n_valid, 0..h_dim]);
+
+            // mel_proj: Conv1d over mel[:, :n_valid]
+            let mut mel_valid = vec![0.0f32; hp.n_mels * n_valid];
+            for m in 0..hp.n_mels {
+                mel_valid[m * n_valid..(m + 1) * n_valid].copy_from_slice(&mel[m * n_frames..m * n_frames + n_valid]);
             }
-            let out = softmax(scores, 2).mm(v).swap_dims(0, 1).reshape([t_full, d]);
-            x = x + b.attn_out.forward(out);
-        }
-        // 3. Conv module
-        {
-            let h = rms_norm_2d(x.clone(), &b.norm_conv_w, hp.enc_rms_eps);
-            let h = b.conv_pw1.forward(h);
-            let ca = h.clone().slice([0..t_full, 0..d]);
-            let cb = h.slice([0..t_full, d..(2 * d)]);
-            let mut c_act = ca * sigmoid(cb);
-            if let Some(ref cm) = conv_mask {
-                c_act = c_act * cm.clone();
-            }
-            let c_in = c_act.transpose().unsqueeze::<3>();
-            let kp = (hp.enc_conv_kernel - 1) / 2;
-            let y = conv1d(c_in, b.conv_dw_w.clone(), b.conv_dw_b.clone(), ConvOptions::new([1], [kp], [1], d));
-            let y = silu(y * b.conv_bn_alpha.clone() + b.conv_bn_beta.clone());
-            let y = y.squeeze::<2>(0).transpose();
-            x = x + b.conv_pw2.forward(y);
-        }
-        // 4. FF2 (SwiGLU)
-        {
-            let h = rms_norm_2d(x.clone(), &b.norm_ff2_w, hp.enc_rms_eps);
-            let g = silu(b.ff2_gate.forward(h.clone()));
-            let u = b.ff2_up.forward(h);
-            let o = b.ff2_down.forward(g * u);
-            x = x + o.mul_scalar(hp.enc_ffn_scale);
-        }
-
-        if want_heads && il == hp.ctc_layer {
-            ctc_src = Some(x.clone());
-        }
-        if want_heads && il == hp.wbh_layer {
-            wbh_src = Some(x.clone());
-        }
-    }
-
-    let fin = rms_norm_2d(x, &w.enc_final_norm, hp.enc_rms_eps);
-    let enc_dec_full = w.enc_dec_proj.forward(fin);
-    let enc_dec_valid = enc_dec_full.slice([0..t_valid, 0..hp.dec_d_model]);
-
-    let (ctc_logits, wbh_logits) = if want_heads {
-        let ctc_t = linear_opt(ctc_src.unwrap(), &w.ctc_w_t, Some(&w.ctc_b));
-        let ctc_vec = ctc_t.to_data().as_slice::<f32>().unwrap().to_vec();
-
-        // Word boundary head
-        let h_dim = hp.wbh_hidden;
-        let sf = hp.sub_factor;
-        let e = wbh_src.unwrap().slice([0..t_valid, 0..d]);
-        let ep = linear_opt(e, &w.wbh_enc_proj_w_t, Some(&w.wbh_enc_proj_b)); // [T_valid, H]
-        // [T_valid, 1, H] + [1, sf, H] -> [T_valid * sf, H] -> [:n_valid]
-        let hs = (ep.unsqueeze_dim::<3>(1).repeat_dim(1, sf) + w.wbh_subframe.clone().unsqueeze::<3>())
-            .reshape([t_valid * sf, h_dim])
-            .slice([0..n_valid, 0..h_dim]);
-
-        // mel_proj: Conv1d over mel[:, :n_valid]
-        let mut mel_valid = vec![0.0f32; hp.n_mels * n_valid];
-        for m in 0..hp.n_mels {
-            mel_valid[m * n_valid..(m + 1) * n_valid].copy_from_slice(&mel[m * n_frames..m * n_frames + n_valid]);
-        }
-        let mel_t = Tensor::<B, 3>::from_data(TensorData::new(mel_valid, [1, hp.n_mels, n_valid]), dev);
-        let mp = conv1d(
-            mel_t,
-            w.wbh_mel_proj_w.clone(),
-            Some(w.wbh_mel_proj_b.clone()),
-            ConvOptions::new([1], [(hp.wbh_mel_kernel - 1) / 2], [1], 1),
-        )
-        .squeeze::<2>(0)
-        .transpose(); // [n_valid, H]
-
-        let mut hx = hs + mp;
-        for (j, bb) in w.wbh_blocks.iter().enumerate() {
-            let dil = hp.wbh_dilations[j];
-            let n = group_norm_1(hx.clone(), &bb.norm_w, &bb.norm_b, hp.wbh_gn_eps);
-            let c_in = n.transpose().unsqueeze::<3>();
-            let c_out = conv1d(
-                c_in,
-                bb.conv_w.clone(),
-                Some(bb.conv_b.clone()),
-                ConvOptions::new([1], [dil * (hp.wbh_kernel / 2)], [dil], 1),
+            let mel_t = Tensor::<B, 3>::from_data(TensorData::new(mel_valid, [1, hp.n_mels, n_valid]), dev);
+            let mp = conv1d(
+                mel_t,
+                w.wbh_mel_proj_w.clone(),
+                Some(w.wbh_mel_proj_b.clone()),
+                ConvOptions::new([1], [(hp.wbh_mel_kernel - 1) / 2], [1], 1),
             )
             .squeeze::<2>(0)
-            .transpose();
-            let c_out = linear_opt(gelu(c_out), &bb.pw_w_t, Some(&bb.pw_b));
-            hx = hx + c_out;
-        }
-        let wbh_t = linear_opt(hx, &w.wbh_cls_w_t, Some(&w.wbh_cls_b)); // [n_valid, 2]
-        let wbh_vec = wbh_t.to_data().as_slice::<f32>().unwrap().to_vec();
-        (Some(ctc_vec), Some(wbh_vec))
-    } else {
-        (None, None)
-    };
+            .transpose(); // [n_valid, H]
 
-    EncoderOut { enc_dec_valid, ctc_logits, wbh_logits, t_full }
+            let mut hx = hs + mp;
+            for (j, bb) in w.wbh_blocks.iter().enumerate() {
+                let dil = hp.wbh_dilations[j];
+                let n = group_norm_1(hx.clone(), &bb.norm_w, &bb.norm_b, hp.wbh_gn_eps);
+                let c_in = n.transpose().unsqueeze::<3>();
+                let c_out = conv1d(
+                    c_in,
+                    bb.conv_w.clone(),
+                    Some(bb.conv_b.clone()),
+                    ConvOptions::new([1], [dil * (hp.wbh_kernel / 2)], [dil], 1),
+                )
+                .squeeze::<2>(0)
+                .transpose();
+                let c_out = linear_opt(gelu(c_out), &bb.pw_w_t, Some(&bb.pw_b));
+                hx = hx + c_out;
+            }
+            let wbh_t = linear_opt(hx, &w.wbh_cls_w_t, Some(&w.wbh_cls_b)); // [n_valid, 2]
+            let wbh_vec = wbh_t.to_data().as_slice::<f32>().unwrap().to_vec();
+            (Some(ctc_vec), Some(wbh_vec))
+        } else {
+            (None, None)
+        };
+
+        EncoderOut { enc_dec_valid, ctc_logits, wbh_logits, t_full }
+    })
 }
 
 // ===========================================================================

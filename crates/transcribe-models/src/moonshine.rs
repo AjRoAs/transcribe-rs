@@ -809,7 +809,9 @@ impl<B: Backend> Moonshine<B> {
     }
 
     fn encode(&self, audio: &[f32]) -> Result<Tensor<B, 2>, SessionError> {
-        encode_audio(&self.hp, &self.weights, audio, &self.device)
+        transcribe_core::timing::encode(|| {
+            encode_audio(&self.hp, &self.weights, audio, &self.device)
+        })
     }
 
     fn decode_greedy(

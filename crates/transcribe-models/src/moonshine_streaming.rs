@@ -683,93 +683,95 @@ impl<B: Backend> MoonshineStreaming<B> {
     /// Run the encoder on right-padded PCM (`audio.len() % enc_frame_len == 0`).
     /// Returns `[T_enc, enc_d_model]`.
     fn encode_padded(&self, audio: &[f32]) -> Result<Tensor<B, 2>, SessionError> {
-        let n_samples = audio.len();
-        let t_enc = encoder_t_enc(&self.hp, n_samples);
-        if t_enc == 0 {
-            return Err(SessionError::Other(format!(
-                "moonshine_streaming encoder: input too short (n_samples={n_samples} -> T_enc=0)"
-            )));
-        }
-        let frame_len = self.hp.enc_frame_len;
-        let t_frames = n_samples / frame_len;
-        let enc_h = self.hp.enc_d_model;
+        transcribe_core::timing::encode(|| {
+            let n_samples = audio.len();
+            let t_enc = encoder_t_enc(&self.hp, n_samples);
+            if t_enc == 0 {
+                return Err(SessionError::Other(format!(
+                    "moonshine_streaming encoder: input too short (n_samples={n_samples} -> T_enc=0)"
+                )));
+            }
+            let frame_len = self.hp.enc_frame_len;
+            let t_frames = n_samples / frame_len;
+            let enc_h = self.hp.enc_d_model;
 
-        // [T_frames, frame_len] -> CMVN -> asinh(exp(log_k) * x) -> linear + SiLU
-        let x = Tensor::<B, 2>::from_data(
-            TensorData::new(audio.to_vec(), [t_frames, frame_len]),
-            &self.device,
-        );
-        let x = layer_norm_no_affine(x, self.hp.cmvn_eps);
-        let x = asinh_tensor(x * self.weights.embedder.exp_log_k);
-        let x = silu(x.lin(&self.weights.embedder.linear_t)); // [T_frames, enc_h]
+            // [T_frames, frame_len] -> CMVN -> asinh(exp(log_k) * x) -> linear + SiLU
+            let x = Tensor::<B, 2>::from_data(
+                TensorData::new(audio.to_vec(), [t_frames, frame_len]),
+                &self.device,
+            );
+            let x = layer_norm_no_affine(x, self.hp.cmvn_eps);
+            let x = asinh_tensor(x * self.weights.embedder.exp_log_k);
+            let x = silu(x.lin(&self.weights.embedder.linear_t)); // [T_frames, enc_h]
 
-        // Causal Conv1d #1 (k=5, s=2, left-pad 4) + bias + SiLU
-        let x = x.transpose().reshape([1, enc_h, t_frames]);
-        let x = causal_left_pad(x, 4, &self.device);
-        let x = conv1d(
-            x,
-            self.weights.embedder.conv1_w.clone(),
-            Some(self.weights.embedder.conv1_b.clone()),
-            ConvOptions::new([2], [0], [1], 1),
-        );
-        let x = silu(x);
+            // Causal Conv1d #1 (k=5, s=2, left-pad 4) + bias + SiLU
+            let x = x.transpose().reshape([1, enc_h, t_frames]);
+            let x = causal_left_pad(x, 4, &self.device);
+            let x = conv1d(
+                x,
+                self.weights.embedder.conv1_w.clone(),
+                Some(self.weights.embedder.conv1_b.clone()),
+                ConvOptions::new([2], [0], [1], 1),
+            );
+            let x = silu(x);
 
-        // Causal Conv1d #2 (k=5, s=2, left-pad 4) + bias (NO SiLU)
-        let x = causal_left_pad(x, 4, &self.device);
-        let x = conv1d(
-            x,
-            self.weights.embedder.conv2_w.clone(),
-            Some(self.weights.embedder.conv2_b.clone()),
-            ConvOptions::new([2], [0], [1], 1),
-        );
+            // Causal Conv1d #2 (k=5, s=2, left-pad 4) + bias (NO SiLU)
+            let x = causal_left_pad(x, 4, &self.device);
+            let x = conv1d(
+                x,
+                self.weights.embedder.conv2_w.clone(),
+                Some(self.weights.embedder.conv2_b.clone()),
+                ConvOptions::new([2], [0], [1], 1),
+            );
 
-        let [_, _, t] = x.dims();
-        let mut h = x.reshape([enc_h, t]).transpose(); // [t, enc_h]
+            let [_, _, t] = x.dims();
+            let mut h = x.reshape([enc_h, t]).transpose(); // [t, enc_h]
 
-        let n_heads = self.hp.enc_n_heads;
-        let head_dim = self.hp.enc_head_dim;
-        let attn_dim = self.hp.enc_attn_dim();
-        let scale = 1.0 / (head_dim as f32).sqrt();
+            let n_heads = self.hp.enc_n_heads;
+            let head_dim = self.hp.enc_head_dim;
+            let attn_dim = self.hp.enc_attn_dim();
+            let scale = 1.0 / (head_dim as f32).sqrt();
 
-        for (i, blk) in self.weights.enc_blocks.iter().enumerate() {
-            let left_w = self.hp.enc_sliding_windows[2 * i];
-            let right_w = self.hp.enc_sliding_windows[2 * i + 1];
-            let mask_vec = build_sliding_window_mask(t, left_w, right_w);
-            let mask = Tensor::<B, 3>::from_data(TensorData::new(mask_vec, [1, t, t]), &self.device);
+            for (i, blk) in self.weights.enc_blocks.iter().enumerate() {
+                let left_w = self.hp.enc_sliding_windows[2 * i];
+                let right_w = self.hp.enc_sliding_windows[2 * i + 1];
+                let mask_vec = build_sliding_window_mask(t, left_w, right_w);
+                let mask = Tensor::<B, 3>::from_data(TensorData::new(mask_vec, [1, t, t]), &self.device);
 
-            let y = layer_norm_no_bias(h.clone(), &blk.norm_attn_w, 1e-5);
-            let q = y
-                .clone()
-                .lin(&blk.attn_q_t)
-                .reshape([t, n_heads, head_dim])
-                .swap_dims(0, 1);
-            let k = y
-                .clone()
-                .lin(&blk.attn_k_t)
-                .reshape([t, n_heads, head_dim])
-                .swap_dims(0, 1);
-            let v = y
-                .lin(&blk.attn_v_t)
-                .reshape([t, n_heads, head_dim])
-                .swap_dims(0, 1);
+                let y = layer_norm_no_bias(h.clone(), &blk.norm_attn_w, 1e-5);
+                let q = y
+                    .clone()
+                    .lin(&blk.attn_q_t)
+                    .reshape([t, n_heads, head_dim])
+                    .swap_dims(0, 1);
+                let k = y
+                    .clone()
+                    .lin(&blk.attn_k_t)
+                    .reshape([t, n_heads, head_dim])
+                    .swap_dims(0, 1);
+                let v = y
+                    .lin(&blk.attn_v_t)
+                    .reshape([t, n_heads, head_dim])
+                    .swap_dims(0, 1);
 
-            let scores = q.mm_scaled(k.swap_dims(1, 2), scale) + mask;
-            let attn = softmax(scores, 2);
-            let ctx = attn
-                .mm(v)
-                .swap_dims(0, 1)
-                .reshape([t, attn_dim])
-                .lin(&blk.attn_out_t);
-            h = h + ctx;
+                let scores = q.mm_scaled(k.swap_dims(1, 2), scale) + mask;
+                let attn = softmax(scores, 2);
+                let ctx = attn
+                    .mm(v)
+                    .swap_dims(0, 1)
+                    .reshape([t, attn_dim])
+                    .lin(&blk.attn_out_t);
+                h = h + ctx;
 
-            let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
-            let ff = gelu(y.lin(&blk.ffn_fc1_t) + blk.ffn_fc1_b.clone().unsqueeze_dim(0))
-                .lin(&blk.ffn_fc2_t)
-                + blk.ffn_fc2_b.clone().unsqueeze_dim(0);
-            h = h + ff;
-        }
+                let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
+                let ff = gelu(y.lin(&blk.ffn_fc1_t) + blk.ffn_fc1_b.clone().unsqueeze_dim(0))
+                    .lin(&blk.ffn_fc2_t)
+                    + blk.ffn_fc2_b.clone().unsqueeze_dim(0);
+                h = h + ff;
+            }
 
-        Ok(layer_norm_no_bias(h, &self.weights.enc_final_norm_w, 1e-5))
+            Ok(layer_norm_no_bias(h, &self.weights.enc_final_norm_w, 1e-5))
+        })
     }
 
     /// Apply adapter (`pos_emb[start_pos..start_pos+T]` + optional `proj`) to `[T, enc_d_model]`.

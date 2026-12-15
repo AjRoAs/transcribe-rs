@@ -565,21 +565,23 @@ impl<B: Backend> FastConformerEncoder<B> {
         n_frames: usize,
         device: &B::Device,
     ) -> Tensor<B, 2> {
-        // Transpose [n_mels, n_frames] -> [1, 1, n_frames, n_mels].
-        let mel_2d = Tensor::<B, 2>::from_data(TensorData::new(mel.to_vec(), [n_mels, n_frames]), device);
-        let mel_tf = mel_2d.transpose().reshape([1, 1, n_frames, n_mels]);
-        let mut x = self.pre_encode.forward(mel_tf);
-        if !self.blocks.is_empty() {
-            let [t_enc, _] = x.dims();
-            let pos_emb = build_rel_pos_emb(t_enc, self.cfg.d_model, device);
-            for blk in &self.blocks {
-                x = blk.forward(x, &pos_emb, device);
+        transcribe_core::timing::encode(|| {
+            // Transpose [n_mels, n_frames] -> [1, 1, n_frames, n_mels].
+            let mel_2d = Tensor::<B, 2>::from_data(TensorData::new(mel.to_vec(), [n_mels, n_frames]), device);
+            let mel_tf = mel_2d.transpose().reshape([1, 1, n_frames, n_mels]);
+            let mut x = self.pre_encode.forward(mel_tf);
+            if !self.blocks.is_empty() {
+                let [t_enc, _] = x.dims();
+                let pos_emb = build_rel_pos_emb(t_enc, self.cfg.d_model, device);
+                for blk in &self.blocks {
+                    x = blk.forward(x, &pos_emb, device);
+                }
             }
-        }
-        if let Some((w_t, b)) = &self.proj {
-            x = linear_2d(x, w_t, Some(b));
-        }
-        x
+            if let Some((w_t, b)) = &self.proj {
+                x = linear_2d(x, w_t, Some(b));
+            }
+            x
+        })
     }
 }
 

@@ -428,30 +428,32 @@ impl<B: Backend> MedAsr<B> {
 
     /// CTC logits `[T_enc, vocab]` of one clip (`None` when too short).
     fn logits(&self, audio: &[f32]) -> Option<Tensor<B, 2>> {
-        let mel_res = self.mel.compute(audio, None);
-        if mel_res.n_frames < self.hp.enc_sub_kernel {
-            return None;
-        }
-        // Transpose [n_mels, T_mel] -> [T_mel, n_mels]
-        let mut t_major = vec![0.0f32; mel_res.n_frames * mel_res.n_mels];
-        for mi in 0..mel_res.n_mels {
-            for t in 0..mel_res.n_frames {
-                t_major[t * mel_res.n_mels + mi] = mel_res.mel[mi * mel_res.n_frames + t];
+        transcribe_core::timing::encode(|| {
+            let mel_res = self.mel.compute(audio, None);
+            if mel_res.n_frames < self.hp.enc_sub_kernel {
+                return None;
             }
-        }
-        let mel_in = Tensor::<B, 2>::from_data(TensorData::new(t_major, [mel_res.n_frames, mel_res.n_mels]), &self.device);
-        let mut x = self.run_subsampling(mel_in);
-        let t_enc = x.dims()[0];
-        if t_enc == 0 {
-            return None;
-        }
-        let hd = self.hp.enc_hidden / self.hp.enc_n_heads;
-        let (cos, sin) = build_rope_tables(t_enc, hd, self.hp.enc_rope_theta, &self.device);
-        for b in &self.blocks {
-            x = self.run_block(b, x, &cos, &sin);
-        }
-        x = lasr_layer_norm(x, &self.enc_out_norm_w, self.hp.enc_layer_norm_eps);
-        Some(x.lin(&self.ctc_proj_w_t) + self.ctc_proj_b.clone().unsqueeze_dim::<2>(0))
+            // Transpose [n_mels, T_mel] -> [T_mel, n_mels]
+            let mut t_major = vec![0.0f32; mel_res.n_frames * mel_res.n_mels];
+            for mi in 0..mel_res.n_mels {
+                for t in 0..mel_res.n_frames {
+                    t_major[t * mel_res.n_mels + mi] = mel_res.mel[mi * mel_res.n_frames + t];
+                }
+            }
+            let mel_in = Tensor::<B, 2>::from_data(TensorData::new(t_major, [mel_res.n_frames, mel_res.n_mels]), &self.device);
+            let mut x = self.run_subsampling(mel_in);
+            let t_enc = x.dims()[0];
+            if t_enc == 0 {
+                return None;
+            }
+            let hd = self.hp.enc_hidden / self.hp.enc_n_heads;
+            let (cos, sin) = build_rope_tables(t_enc, hd, self.hp.enc_rope_theta, &self.device);
+            for b in &self.blocks {
+                x = self.run_block(b, x, &cos, &sin);
+            }
+            x = lasr_layer_norm(x, &self.enc_out_norm_w, self.hp.enc_layer_norm_eps);
+            Some(x.lin(&self.ctc_proj_w_t) + self.ctc_proj_b.clone().unsqueeze_dim::<2>(0))
+        })
     }
 
     /// Every linear with its GGUF weight name (LoRA training).

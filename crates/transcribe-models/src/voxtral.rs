@@ -607,46 +607,48 @@ impl<B: Backend> Voxtral<B> {
     /// Projected audio embeddings `[n_audio, dec_hidden]` (row-major) of a
     /// clip, padded to whole encoder chunks.
     fn audio_rows(&self, audio: &[f32]) -> Result<Vec<f32>, SessionError> {
-        let samples_per_chunk = if self.hp.fe_n_samples > 0 {
-            self.hp.fe_n_samples
-        } else {
-            let chunk_s = if self.hp.fe_chunk_length > 0 { self.hp.fe_chunk_length } else { 30 };
-            chunk_s * self.hp.fe_sample_rate
-        };
-        let frames_per_chunk = if self.hp.fe_nb_max_frames > 0 {
-            self.hp.fe_nb_max_frames
-        } else {
-            samples_per_chunk / self.hp.fe_hop_length
-        };
-        let n_chunks = ((audio.len() + samples_per_chunk - 1) / samples_per_chunk).max(1);
-        let mut pcm_padded = vec![0.0f32; n_chunks * samples_per_chunk];
-        pcm_padded[..audio.len()].copy_from_slice(audio);
+        transcribe_core::timing::encode(|| {
+            let samples_per_chunk = if self.hp.fe_n_samples > 0 {
+                self.hp.fe_n_samples
+            } else {
+                let chunk_s = if self.hp.fe_chunk_length > 0 { self.hp.fe_chunk_length } else { 30 };
+                chunk_s * self.hp.fe_sample_rate
+            };
+            let frames_per_chunk = if self.hp.fe_nb_max_frames > 0 {
+                self.hp.fe_nb_max_frames
+            } else {
+                samples_per_chunk / self.hp.fe_hop_length
+            };
+            let n_chunks = ((audio.len() + samples_per_chunk - 1) / samples_per_chunk).max(1);
+            let mut pcm_padded = vec![0.0f32; n_chunks * samples_per_chunk];
+            pcm_padded[..audio.len()].copy_from_slice(audio);
 
-        let mel_res = self.mel.compute(&pcm_padded, None);
-        let n_mels = mel_res.n_mels;
-        let n_frames = mel_res.n_frames;
-        if n_mels != self.hp.enc_num_mel_bins || n_frames < n_chunks * frames_per_chunk {
-            return Err(SessionError::Other(format!(
-                "voxtral: mel shape [{n_mels}, {n_frames}] incompatible with {n_chunks}x{frames_per_chunk}"
-            )));
-        }
-
-        let mut audio_embeds_chunks = Vec::with_capacity(n_chunks);
-        for c in 0..n_chunks {
-            let mut chunk_data = vec![0.0f32; n_mels * frames_per_chunk];
-            for m in 0..n_mels {
-                let src = m * n_frames + c * frames_per_chunk;
-                let dst = m * frames_per_chunk;
-                chunk_data[dst..dst + frames_per_chunk]
-                    .copy_from_slice(&mel_res.mel[src..src + frames_per_chunk]);
+            let mel_res = self.mel.compute(&pcm_padded, None);
+            let n_mels = mel_res.n_mels;
+            let n_frames = mel_res.n_frames;
+            if n_mels != self.hp.enc_num_mel_bins || n_frames < n_chunks * frames_per_chunk {
+                return Err(SessionError::Other(format!(
+                    "voxtral: mel shape [{n_mels}, {n_frames}] incompatible with {n_chunks}x{frames_per_chunk}"
+                )));
             }
-            let mel_t: Tensor<B, 3> = Tensor::from_data(
-                TensorData::new(chunk_data, [1, n_mels, frames_per_chunk]),
-                &self.device,
-            );
-            audio_embeds_chunks.push(self.encode_chunk(mel_t));
-        }
-        Ok(crate::host_vec(&Tensor::cat(audio_embeds_chunks, 0)))
+
+            let mut audio_embeds_chunks = Vec::with_capacity(n_chunks);
+            for c in 0..n_chunks {
+                let mut chunk_data = vec![0.0f32; n_mels * frames_per_chunk];
+                for m in 0..n_mels {
+                    let src = m * n_frames + c * frames_per_chunk;
+                    let dst = m * frames_per_chunk;
+                    chunk_data[dst..dst + frames_per_chunk]
+                        .copy_from_slice(&mel_res.mel[src..src + frames_per_chunk]);
+                }
+                let mel_t: Tensor<B, 3> = Tensor::from_data(
+                    TensorData::new(chunk_data, [1, n_mels, frames_per_chunk]),
+                    &self.device,
+                );
+                audio_embeds_chunks.push(self.encode_chunk(mel_t));
+            }
+            Ok(crate::host_vec(&Tensor::cat(audio_embeds_chunks, 0)))
+        })
     }
 
     fn build_prompt(&self, n_audio: usize, params: &RunParams) -> Result<(Vec<i32>, usize, usize), SessionError> {

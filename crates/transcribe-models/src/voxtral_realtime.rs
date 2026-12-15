@@ -922,31 +922,33 @@ impl<B: Backend> VoxtralRealtime<B> {
     }
 
     fn encode_audio_offline(&self, audio: &[f32], num_delay: usize) -> Result<Tensor<B, 2>, SessionError> {
-        let raw_per_tok = self.hp.audio_length_per_tok * self.hp.fe_hop_length;
-        let left = K_N_LEFT_PAD_TOKENS * raw_per_tok;
-        let right = (num_delay + 1 + K_OFFLINE_RIGHT_BUFFER_TOKENS) * raw_per_tok;
-        let raw_pad = ((audio.len() + raw_per_tok - 1) / raw_per_tok) * raw_per_tok;
-        let mut padded = vec![0.0f32; left + raw_pad + right];
-        padded[left..left + audio.len()].copy_from_slice(audio);
+        transcribe_core::timing::encode(|| {
+            let raw_per_tok = self.hp.audio_length_per_tok * self.hp.fe_hop_length;
+            let left = K_N_LEFT_PAD_TOKENS * raw_per_tok;
+            let right = (num_delay + 1 + K_OFFLINE_RIGHT_BUFFER_TOKENS) * raw_per_tok;
+            let raw_pad = ((audio.len() + raw_per_tok - 1) / raw_per_tok) * raw_per_tok;
+            let mut padded = vec![0.0f32; left + raw_pad + right];
+            padded[left..left + audio.len()].copy_from_slice(audio);
 
-        let mel_res = self.mel.compute(&padded, None);
-        let n_mels = mel_res.n_mels;
-        let n_frames = mel_res.n_frames;
-        let step_mel = 2 * self.hp.proj_downsample;
-        let usable_frames = (n_frames / step_mel) * step_mel;
-        if n_mels != self.hp.enc_num_mel_bins || usable_frames == 0 {
-            return Err(SessionError::Other("voxtral_realtime: invalid mel output".into()));
-        }
-        let mut mel_slice = vec![0.0f32; n_mels * usable_frames];
-        for m in 0..n_mels {
-            mel_slice[m * usable_frames..(m + 1) * usable_frames]
-                .copy_from_slice(&mel_res.mel[m * n_frames..m * n_frames + usable_frames]);
-        }
-        let mel_t: Tensor<B, 3> =
-            Tensor::from_data(TensorData::new(mel_slice, [1, n_mels, usable_frames]), &self.device);
-        let emb = self.run_conv_stem(mel_t);
-        let mut enc_kv: Vec<KvLayer<B>> = (0..self.hp.enc_n_layers).map(|_| KvLayer::new()).collect();
-        Ok(self.encode_blocks_and_project(emb, 0, &mut enc_kv))
+            let mel_res = self.mel.compute(&padded, None);
+            let n_mels = mel_res.n_mels;
+            let n_frames = mel_res.n_frames;
+            let step_mel = 2 * self.hp.proj_downsample;
+            let usable_frames = (n_frames / step_mel) * step_mel;
+            if n_mels != self.hp.enc_num_mel_bins || usable_frames == 0 {
+                return Err(SessionError::Other("voxtral_realtime: invalid mel output".into()));
+            }
+            let mut mel_slice = vec![0.0f32; n_mels * usable_frames];
+            for m in 0..n_mels {
+                mel_slice[m * usable_frames..(m + 1) * usable_frames]
+                    .copy_from_slice(&mel_res.mel[m * n_frames..m * n_frames + usable_frames]);
+            }
+            let mel_t: Tensor<B, 3> =
+                Tensor::from_data(TensorData::new(mel_slice, [1, n_mels, usable_frames]), &self.device);
+            let emb = self.run_conv_stem(mel_t);
+            let mut enc_kv: Vec<KvLayer<B>> = (0..self.hp.enc_n_layers).map(|_| KvLayer::new()).collect();
+            Ok(self.encode_blocks_and_project(emb, 0, &mut enc_kv))
+        })
     }
 
     fn embed_tokens(&self, ids: &[i32]) -> Tensor<B, 2> {

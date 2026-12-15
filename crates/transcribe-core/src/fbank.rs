@@ -403,6 +403,10 @@ impl MelFrontend {
 
     /// Compute log-mel features. Returns row-major [num_mels * n_frames].
     pub fn compute(&self, pcm: &[f32], out_frames: Option<usize>) -> MelResult {
+        crate::timing::mel(|| self.compute_untimed(pcm, out_frames))
+    }
+
+    fn compute_untimed(&self, pcm: &[f32], out_frames: Option<usize>) -> MelResult {
         let cfg = &self.cfg;
         let n_fft = cfg.n_fft;
         let hop = cfg.hop_length;
@@ -810,6 +814,10 @@ impl KaldiFbankFrontend {
 
     /// Compute LFR (+ optional CMVN) features. Returns (features, n_lfr_frames).
     pub fn compute(&self, pcm: &[f32]) -> (Vec<f32>, usize) {
+        crate::timing::mel(|| self.compute_untimed(pcm))
+    }
+
+    fn compute_untimed(&self, pcm: &[f32]) -> (Vec<f32>, usize) {
         let params = &self.params;
         let win_length = params.win_length;
         let hop_length = params.hop_length;

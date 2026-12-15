@@ -240,11 +240,26 @@ pub(crate) struct Sess {
     stream_last_status: transcribe_status,
     abort: Option<(unsafe extern "C" fn(*mut c_void) -> bool, *mut c_void)>,
     aborted: bool,
+    /// Stage times of the last run (`transcribe_timings`), ms.
+    mel_ms: f32,
+    encode_ms: f32,
     decode_ms: f32,
     /// `transcribe_session_params::n_ctx` (0 = model maximum).
     n_ctx: i32,
     /// An explicit F32 KV cache (AUTO and F16 store f16).
     kv_f32: bool,
+}
+
+impl Sess {
+    /// Split the run that started at `t0` into front end, encoder (as the
+    /// families recorded them) and the rest, decoding.
+    fn set_stage_times(&mut self, t0: Instant) {
+        let total = t0.elapsed().as_secs_f64();
+        let (mel, enc) = transcribe_core::timing::stages();
+        self.mel_ms = (mel * 1e3) as f32;
+        self.encode_ms = (enc * 1e3) as f32;
+        self.decode_ms = ((total - mel - enc).max(0.0) * 1e3) as f32;
+    }
 }
 
 /// The caller's callback and pointer, polled from the run thread only.
@@ -662,6 +677,8 @@ pub unsafe extern "C" fn transcribe_session_init(
             stream_last_status: TRANSCRIBE_OK,
             abort: None,
             aborted: false,
+            mel_ms: 0.0,
+            encode_ms: 0.0,
             decode_ms: 0.0,
             n_ctx: p.n_ctx.max(0),
             kv_f32: kv == KvType::F32,
@@ -927,8 +944,9 @@ pub unsafe extern "C" fn transcribe_run(
             return TRANSCRIBE_ERR_ABORTED;
         }
         let t0 = Instant::now();
+        transcribe_core::timing::reset();
         let out = s.inner.run(audio, &rp);
-        s.decode_ms = t0.elapsed().as_secs_f32() * 1e3;
+        s.set_stage_times(t0);
         match out {
             Ok(tr) => {
                 s.result = result_of(&tr);
@@ -985,8 +1003,9 @@ pub unsafe extern "C" fn transcribe_run_batch(
         }
         let valid: Vec<&[f32]> = clips.iter().flatten().copied().collect();
         let t0 = Instant::now();
+        transcribe_core::timing::reset();
         let mut outs = s.inner.run_batch(&valid, &rp).into_iter();
-        s.decode_ms = t0.elapsed().as_secs_f32() * 1e3;
+        s.set_stage_times(t0);
         for c in &clips {
             s.batch.push(match c {
                 None => (TRANSCRIBE_ERR_INVALID_ARG, Res::default()),
@@ -1031,6 +1050,8 @@ pub unsafe extern "C" fn transcribe_get_timings(session: *const transcribe_sessi
     let mut t: transcribe_timings = zeroed();
     t.struct_size = std::mem::size_of::<transcribe_timings>() as u64;
     t.load_ms = model_ref(s.model as *const transcribe_model).map_or(0.0, |m| m.load_ms);
+    t.mel_ms = s.mel_ms;
+    t.encode_ms = s.encode_ms;
     t.decode_ms = s.decode_ms;
     write_sized(out, t)
 }
@@ -1593,15 +1614,18 @@ pub unsafe extern "C" fn transcribe_batch_get_timings(
     out: *mut transcribe_timings,
 ) -> transcribe_status {
     let Some(s) = sess_ref(session) else { return TRANSCRIBE_ERR_INVALID_ARG };
-    let Some((_, r)) = usize::try_from(i).ok().and_then(|i| s.batch.get(i)) else {
+    if usize::try_from(i).ok().and_then(|i| s.batch.get(i)).is_none() {
         return TRANSCRIBE_ERR_INVALID_ARG;
-    };
+    }
     let mut t: transcribe_timings = zeroed();
     t.struct_size = std::mem::size_of::<transcribe_timings>() as u64;
     t.load_ms = model_ref(s.model as *const transcribe_model).map_or(0.0, |m| m.load_ms);
-    // The utterance's own stage time when the family stamps it, else the
-    // batch wall time amortized over the utterances.
-    t.decode_ms = if r.decode_ms > 0.0 { r.decode_ms } else { s.decode_ms / s.batch.len().max(1) as f32 };
+    // The batch's stage times amortized over the utterances (the encoders
+    // and the lockstep decode serve them all at once).
+    let n = s.batch.len().max(1) as f32;
+    t.mel_ms = s.mel_ms / n;
+    t.encode_ms = s.encode_ms / n;
+    t.decode_ms = s.decode_ms / n;
     write_sized(out, t)
 }
 
@@ -1611,13 +1635,15 @@ pub extern "C" fn transcribe_print_timings(session: *const transcribe_session) {
     let load = model_ref(s.model as *const transcribe_model).map_or(0.0, |m| m.load_ms);
     log_msg(
         TRANSCRIBE_LOG_LEVEL_INFO,
-        &format!("transcribe timings: load {load:.2} ms, mel 0.00 ms, encode 0.00 ms, decode {:.2} ms (mel/encode are included in decode)\n", s.decode_ms),
+        &format!("transcribe timings: load {load:.2} ms, mel {:.2} ms, encode {:.2} ms, decode {:.2} ms\n", s.mel_ms, s.encode_ms, s.decode_ms),
     );
 }
 
 #[no_mangle]
 pub extern "C" fn transcribe_reset_timings(session: *mut transcribe_session) {
     if let Some(s) = sess_mut(session) {
+        s.mel_ms = 0.0;
+        s.encode_ms = 0.0;
         s.decode_ms = 0.0;
     }
 }

@@ -1002,13 +1002,15 @@ impl<B: Backend> Cohere<B> {
 
     /// Encoder output projected to the decoder width, `[t_enc, dec_hidden]`.
     fn encode(&self, mel_res: &transcribe_core::fbank::MelResult) -> Tensor<B, 2> {
-        let mut x = run_pre_encode(&self.weights.pre_encode, &mel_res.mel, mel_res.n_mels, mel_res.n_frames, &self.device);
-        let t_enc = x.dims()[0];
-        let pos_emb = sinusoidal_pos_emb(t_enc, self.hp.enc_d_model, &self.device);
-        for blk in &self.weights.enc_blocks {
-            x = run_conformer_block(x, &pos_emb, blk, &self.hp, &self.device);
-        }
-        linear_2d(x, &self.weights.enc_dec_proj_w_t, &self.weights.enc_dec_proj_b)
+        transcribe_core::timing::encode(|| {
+            let mut x = run_pre_encode(&self.weights.pre_encode, &mel_res.mel, mel_res.n_mels, mel_res.n_frames, &self.device);
+            let t_enc = x.dims()[0];
+            let pos_emb = sinusoidal_pos_emb(t_enc, self.hp.enc_d_model, &self.device);
+            for blk in &self.weights.enc_blocks {
+                x = run_conformer_block(x, &pos_emb, blk, &self.hp, &self.device);
+            }
+            linear_2d(x, &self.weights.enc_dec_proj_w_t, &self.weights.enc_dec_proj_b)
+        })
     }
 }
 

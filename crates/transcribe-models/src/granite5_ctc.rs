@@ -567,53 +567,55 @@ impl<B: Backend> Granite5Ctc<B> {
 
     /// CTC logits `[T_out, vocab]` of one clip (final layer).
     fn logits(&self, audio: &[f32]) -> Result<Tensor<B, 2>, SessionError> {
-        let (feats, t_enc) = self.compute_encoder_input(audio)?;
+        transcribe_core::timing::encode(|| {
+            let (feats, t_enc) = self.compute_encoder_input(audio)?;
 
-        let pos_rows_vec = precompute_pos_rows(self.hparams.enc_context_size, self.hparams.enc_max_pos_emb);
-        let pos_rows = Tensor::<B, 1, Int>::from_data(
-            TensorData::new(pos_rows_vec, [2 * self.hparams.enc_context_size - 1]),
-            &self.device,
-        );
+            let pos_rows_vec = precompute_pos_rows(self.hparams.enc_context_size, self.hparams.enc_max_pos_emb);
+            let pos_rows = Tensor::<B, 1, Int>::from_data(
+                TensorData::new(pos_rows_vec, [2 * self.hparams.enc_context_size - 1]),
+                &self.device,
+            );
 
-        let mut x = Tensor::<B, 2>::from_data(
-            TensorData::new(feats, [t_enc, self.hparams.enc_input_dim]),
-            &self.device,
-        );
-        x = self.input_linear.forward(x);
+            let mut x = Tensor::<B, 2>::from_data(
+                TensorData::new(feats, [t_enc, self.hparams.enc_input_dim]),
+                &self.device,
+            );
+            x = self.input_linear.forward(x);
 
-        let mut cached_mask: Option<(usize, Tensor<B, 4>)> = None;
-        for (i, block) in self.blocks.iter().enumerate() {
-            let [t_cur, _] = x.dims();
-            let pad_mask = match &cached_mask {
-                Some((len, m)) if *len == t_cur => m.clone(),
-                _ => {
-                    let ctx = self.hparams.enc_context_size;
-                    let n_blocks = (t_cur + ctx - 1) / ctx;
-                    let m_vec = precompute_pad_mask(ctx, t_cur);
-                    let m = Tensor::<B, 4>::from_data(
-                        TensorData::new(m_vec, [n_blocks, 1, ctx, ctx]),
-                        &self.device,
-                    );
-                    cached_mask = Some((t_cur, m.clone()));
-                    m
+            let mut cached_mask: Option<(usize, Tensor<B, 4>)> = None;
+            for (i, block) in self.blocks.iter().enumerate() {
+                let [t_cur, _] = x.dims();
+                let pad_mask = match &cached_mask {
+                    Some((len, m)) if *len == t_cur => m.clone(),
+                    _ => {
+                        let ctx = self.hparams.enc_context_size;
+                        let n_blocks = (t_cur + ctx - 1) / ctx;
+                        let m_vec = precompute_pad_mask(ctx, t_cur);
+                        let m = Tensor::<B, 4>::from_data(
+                            TensorData::new(m_vec, [n_blocks, 1, ctx, ctx]),
+                            &self.device,
+                        );
+                        cached_mask = Some((t_cur, m.clone()));
+                        m
+                    }
+                };
+                let sub = self.hparams.enc_subsample_layers.binary_search(&i).is_ok();
+                if sub && t_cur < 2 {
+                    return Err(SessionError::Other(
+                        "granite5_ctc: audio too short for subsampling".into(),
+                    ));
                 }
-            };
-            let sub = self.hparams.enc_subsample_layers.binary_search(&i).is_ok();
-            if sub && t_cur < 2 {
-                return Err(SessionError::Other(
-                    "granite5_ctc: audio too short for subsampling".into(),
-                ));
-            }
-            x = block.forward(x, &self.hparams, sub, &pos_rows, &pad_mask, &self.device);
+                x = block.forward(x, &self.hparams, sub, &pos_rows, &pad_mask, &self.device);
 
-            if i + 1 == self.hparams.enc_self_cond_layer {
-                let mid_logits = self.ctc_proj.forward(x.clone());
-                let mid_soft = softmax(mid_logits, 1);
-                let injection = self.ctc_bypass.forward(mid_soft);
-                x = x + injection;
+                if i + 1 == self.hparams.enc_self_cond_layer {
+                    let mid_logits = self.ctc_proj.forward(x.clone());
+                    let mid_soft = softmax(mid_logits, 1);
+                    let injection = self.ctc_bypass.forward(mid_soft);
+                    x = x + injection;
+                }
             }
-        }
-        Ok(self.ctc_proj.forward(x))
+            Ok(self.ctc_proj.forward(x))
+        })
     }
 
     /// Every linear with its GGUF weight name (LoRA training).

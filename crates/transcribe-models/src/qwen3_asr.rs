@@ -1398,105 +1398,107 @@ impl<B: Backend> Qwen3Asr<B> {
     }
 
     fn encode_audio(&self, mel: &[f32], n_mels: usize, n_frames: usize) -> Tensor<B, 2> {
-        let mel_per_chunk = self.hp.enc_n_window * 2;
-        let n_chunks = n_frames.div_ceil(mel_per_chunk);
-        let last_real = {
-            let rem = n_frames % mel_per_chunk;
-            if rem == 0 { mel_per_chunk } else { rem }
-        };
-        let t_per_chunk = aftercnn_len(mel_per_chunk);
-        let t_last = aftercnn_len(last_real);
-        let t_enc = (n_chunks - 1) * t_per_chunk + t_last;
+        transcribe_core::timing::encode(|| {
+            let mel_per_chunk = self.hp.enc_n_window * 2;
+            let n_chunks = n_frames.div_ceil(mel_per_chunk);
+            let last_real = {
+                let rem = n_frames % mel_per_chunk;
+                if rem == 0 { mel_per_chunk } else { rem }
+            };
+            let t_per_chunk = aftercnn_len(mel_per_chunk);
+            let t_last = aftercnn_len(last_real);
+            let t_enc = (n_chunks - 1) * t_per_chunk + t_last;
 
-        let per_chunk_elems = n_mels * mel_per_chunk;
-        let mut packed = vec![0.0f32; n_chunks * per_chunk_elems];
-        for c in 0..n_chunks {
-            let tail = if c + 1 == n_chunks { last_real } else { mel_per_chunk };
-            for m in 0..n_mels {
-                let src_off = m * n_frames + c * mel_per_chunk;
-                let dst_off = c * per_chunk_elems + m * mel_per_chunk;
-                packed[dst_off..dst_off + tail].copy_from_slice(&mel[src_off..src_off + tail]);
+            let per_chunk_elems = n_mels * mel_per_chunk;
+            let mut packed = vec![0.0f32; n_chunks * per_chunk_elems];
+            for c in 0..n_chunks {
+                let tail = if c + 1 == n_chunks { last_real } else { mel_per_chunk };
+                for m in 0..n_mels {
+                    let src_off = m * n_frames + c * mel_per_chunk;
+                    let dst_off = c * per_chunk_elems + m * mel_per_chunk;
+                    packed[dst_off..dst_off + tail].copy_from_slice(&mel[src_off..src_off + tail]);
+                }
             }
-        }
 
-        // The conv stem is independent per chunk and its activations are large (conv0 alone is
-        // 480 x 64 x 50 f32 per chunk): run it a group of chunks at a time so memory stays flat
-        // on long clips (233 s used to be killed by the OOM killer), as the reference does.
-        const CONV_GROUP: usize = 16;
-        let conv_opts = ConvOptions::new([2, 2], [1, 1], [1, 1], 1);
-        let mut groups = Vec::with_capacity(n_chunks.div_ceil(CONV_GROUP));
-        let mut w_ds = 0;
-        for g0 in (0..n_chunks).step_by(CONV_GROUP) {
-            let g = CONV_GROUP.min(n_chunks - g0);
-            let x = Tensor::<B, 4>::from_data(
-                TensorData::new(
-                    packed[g0 * per_chunk_elems..(g0 + g) * per_chunk_elems].to_vec(),
-                    [g, 1, n_mels, mel_per_chunk],
-                ),
+            // The conv stem is independent per chunk and its activations are large (conv0 alone is
+            // 480 x 64 x 50 f32 per chunk): run it a group of chunks at a time so memory stays flat
+            // on long clips (233 s used to be killed by the OOM killer), as the reference does.
+            const CONV_GROUP: usize = 16;
+            let conv_opts = ConvOptions::new([2, 2], [1, 1], [1, 1], 1);
+            let mut groups = Vec::with_capacity(n_chunks.div_ceil(CONV_GROUP));
+            let mut w_ds = 0;
+            for g0 in (0..n_chunks).step_by(CONV_GROUP) {
+                let g = CONV_GROUP.min(n_chunks - g0);
+                let x = Tensor::<B, 4>::from_data(
+                    TensorData::new(
+                        packed[g0 * per_chunk_elems..(g0 + g) * per_chunk_elems].to_vec(),
+                        [g, 1, n_mels, mel_per_chunk],
+                    ),
+                    &self.device,
+                );
+                let x = gelu(conv2d(x, self.enc_subsample.conv0_w.clone(), Some(self.enc_subsample.conv0_b.clone()), conv_opts.clone()));
+                let x = gelu(conv2d(x, self.enc_subsample.conv1_w.clone(), Some(self.enc_subsample.conv1_b.clone()), conv_opts.clone()));
+                let x = gelu(conv2d(x, self.enc_subsample.conv2_w.clone(), Some(self.enc_subsample.conv2_b.clone()), conv_opts.clone()));
+                let [_, ds_h, mel_ds3, w] = x.dims();
+                w_ds = w;
+                // [B, C, F, T] -> [B, T, C, F] -> [B*T, C*F]
+                groups.push(
+                    self.enc_subsample.conv_out.forward(
+                        x.permute([0, 3, 1, 2])
+                            .reshape([g * w, ds_h * mel_ds3]),
+                    ),
+                );
+            }
+            let x = if groups.len() == 1 { groups.pop().unwrap() } else { Tensor::cat(groups, 0) }
+                .reshape([n_chunks, w_ds, self.hp.enc_d_model]);
+
+            let pe = build_sinusoid_pe(self.hp.enc_d_model, w_ds);
+            let pe_t = Tensor::<B, 3>::from_data(
+                TensorData::new(pe, [1, w_ds, self.hp.enc_d_model]),
                 &self.device,
             );
-            let x = gelu(conv2d(x, self.enc_subsample.conv0_w.clone(), Some(self.enc_subsample.conv0_b.clone()), conv_opts.clone()));
-            let x = gelu(conv2d(x, self.enc_subsample.conv1_w.clone(), Some(self.enc_subsample.conv1_b.clone()), conv_opts.clone()));
-            let x = gelu(conv2d(x, self.enc_subsample.conv2_w.clone(), Some(self.enc_subsample.conv2_b.clone()), conv_opts.clone()));
-            let [_, ds_h, mel_ds3, w] = x.dims();
-            w_ds = w;
-            // [B, C, F, T] -> [B, T, C, F] -> [B*T, C*F]
-            groups.push(
-                self.enc_subsample.conv_out.forward(
-                    x.permute([0, 3, 1, 2])
-                        .reshape([g * w, ds_h * mel_ds3]),
-                ),
-            );
-        }
-        let x = if groups.len() == 1 { groups.pop().unwrap() } else { Tensor::cat(groups, 0) }
-            .reshape([n_chunks, w_ds, self.hp.enc_d_model]);
+            let mut x = (x + pe_t)
+                .reshape([n_chunks * w_ds, self.hp.enc_d_model])
+                .slice([0..t_enc, 0..self.hp.enc_d_model]);
 
-        let pe = build_sinusoid_pe(self.hp.enc_d_model, w_ds);
-        let pe_t = Tensor::<B, 3>::from_data(
-            TensorData::new(pe, [1, w_ds, self.hp.enc_d_model]),
-            &self.device,
-        );
-        let mut x = (x + pe_t)
-            .reshape([n_chunks * w_ds, self.hp.enc_d_model])
-            .slice([0..t_enc, 0..self.hp.enc_d_model]);
+            let dm = self.hp.enc_d_model;
+            let nh = self.hp.enc_n_heads;
+            let hd = dm / nh;
+            let scale = 1.0f32 / (hd as f32).sqrt();
+            let win = self.hp.enc_attn_window;
 
-        let dm = self.hp.enc_d_model;
-        let nh = self.hp.enc_n_heads;
-        let hd = dm / nh;
-        let scale = 1.0f32 / (hd as f32).sqrt();
-        let win = self.hp.enc_attn_window;
+            for blk in &self.enc_blocks {
+                let xn = layer_norm_eps(x.clone(), &blk.norm_attn_w, &blk.norm_attn_b, ENC_LAYER_NORM_EPS);
+                let q = blk.attn_q.forward(xn.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
+                let k = blk.attn_k.forward(xn.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
+                let v = blk.attn_v.forward(xn).reshape([t_enc, nh, hd]).swap_dims(0, 1);
+                let ctx = if win == 0 || t_enc <= win {
+                    crate::fast_ops::attention_heads(q, k, v, scale)
+                } else {
+                    let mut parts = Vec::with_capacity(t_enc.div_ceil(win));
+                    for a in (0..t_enc).step_by(win) {
+                        let b = (a + win).min(t_enc);
+                        parts.push(crate::fast_ops::attention_heads(
+                            q.clone().slice([0..nh, a..b, 0..hd]),
+                            k.clone().slice([0..nh, a..b, 0..hd]),
+                            v.clone().slice([0..nh, a..b, 0..hd]),
+                            scale,
+                        ));
+                    }
+                    Tensor::cat(parts, 0)
+                };
+                let o = blk.attn_out.forward(ctx);
+                x = x + o;
 
-        for blk in &self.enc_blocks {
-            let xn = layer_norm_eps(x.clone(), &blk.norm_attn_w, &blk.norm_attn_b, ENC_LAYER_NORM_EPS);
-            let q = blk.attn_q.forward(xn.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
-            let k = blk.attn_k.forward(xn.clone()).reshape([t_enc, nh, hd]).swap_dims(0, 1);
-            let v = blk.attn_v.forward(xn).reshape([t_enc, nh, hd]).swap_dims(0, 1);
-            let ctx = if win == 0 || t_enc <= win {
-                crate::fast_ops::attention_heads(q, k, v, scale)
-            } else {
-                let mut parts = Vec::with_capacity(t_enc.div_ceil(win));
-                for a in (0..t_enc).step_by(win) {
-                    let b = (a + win).min(t_enc);
-                    parts.push(crate::fast_ops::attention_heads(
-                        q.clone().slice([0..nh, a..b, 0..hd]),
-                        k.clone().slice([0..nh, a..b, 0..hd]),
-                        v.clone().slice([0..nh, a..b, 0..hd]),
-                        scale,
-                    ));
-                }
-                Tensor::cat(parts, 0)
-            };
-            let o = blk.attn_out.forward(ctx);
-            x = x + o;
+                let yn = layer_norm_eps(x.clone(), &blk.norm_ffn_w, &blk.norm_ffn_b, ENC_LAYER_NORM_EPS);
+                let y = blk.fc2.forward(gelu(blk.fc1.forward(yn)));
+                x = x + y;
+            }
 
-            let yn = layer_norm_eps(x.clone(), &blk.norm_ffn_w, &blk.norm_ffn_b, ENC_LAYER_NORM_EPS);
-            let y = blk.fc2.forward(gelu(blk.fc1.forward(yn)));
-            x = x + y;
-        }
-
-        x = layer_norm_eps(x, &self.enc_head.ln_post_w, &self.enc_head.ln_post_b, ENC_LAYER_NORM_EPS);
-        x = gelu(self.enc_head.proj1.forward(x));
-        self.enc_head.proj2.forward(x)
+            x = layer_norm_eps(x, &self.enc_head.ln_post_w, &self.enc_head.ln_post_b, ENC_LAYER_NORM_EPS);
+            x = gelu(self.enc_head.proj1.forward(x));
+            self.enc_head.proj2.forward(x)
+        })
     }
 }
 

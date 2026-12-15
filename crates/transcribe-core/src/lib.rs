@@ -23,6 +23,7 @@ pub mod phrase_boost;
 pub mod prompting;
 pub mod session;
 pub mod stream;
+pub mod timing;
 pub mod tokenizer;
 
 pub use session::{AbortHook, Feature, RunParams, Segment, Session, SessionError, StreamSession, Task, TimestampKind, Transcript, Word};
