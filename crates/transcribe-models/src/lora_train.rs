@@ -636,7 +636,7 @@ fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 /// families' naming schemes.
 pub const DEFAULT_TARGETS: &str = r"attn[._](linear_)?(q|v|qkv|kv|qk_in|vg_in)\.weight$";
 
-pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite", "canary", "cohere_asr", "cohere_v2", "moonshine", "moonshine_streaming", "wav2vec2", "medasr", "sensevoice", "granite_speech5_ctc", "parakeet", "gigaam"];
+pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite", "canary", "cohere_asr", "cohere_v2", "moonshine", "moonshine_streaming", "wav2vec2", "medasr", "sensevoice", "granite_speech5_ctc", "parakeet", "gigaam", "voxtral"];
 
 /// Fine-tune the model at `model` on `samples`. `resume` continues from an
 /// adapter (same rank and layers); `on_step` is called after every sample.
@@ -655,13 +655,14 @@ pub fn train_lora(
             let mut m = crate::whisper::WhisperTrainer::<Ad>::load(&gguf, &device)?;
             train(&mut m, samples, cfg, resume, on_step)?
         }
-        "qwen3_asr" | "funasr_nano" | "canary_qwen" | "moss" | "granite" | "granite_speech" => {
+        "qwen3_asr" | "funasr_nano" | "canary_qwen" | "moss" | "granite" | "granite_speech" | "voxtral" => {
             let dev = Default::default();
             let family: Box<dyn PromptFamily> = match arch.as_str() {
                 "qwen3_asr" => Box::new(crate::qwen3_asr::Qwen3Asr::<Cpu>::load(&gguf, &dev)?),
                 "funasr_nano" => Box::new(crate::funasr_nano::FunasrNano::<Cpu>::load(&gguf, &dev)?),
                 "canary_qwen" => Box::new(crate::canary_qwen::CanaryQwen::<Cpu>::load(&gguf, &dev)?),
                 "moss" => Box::new(crate::moss::Moss::<Cpu>::load(&gguf, &dev)?),
+                "voxtral" => Box::new(crate::voxtral::VoxtralFamily::load(&gguf)?),
                 _ => Box::new(crate::granite::Granite::<Cpu>::load(&gguf, &dev)?),
             };
             train(&mut PromptTrainer::new(family), samples, cfg, resume, on_step)?

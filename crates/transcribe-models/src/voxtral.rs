@@ -799,53 +799,9 @@ impl<B: Backend> Voxtral<B> {
         self.w.output.forward_host(&normed, 1)
     }
 
-    fn build_prompt(&self, n_audio: usize, params: &RunParams) -> Result<(Vec<i32>, usize, usize), SessionError> {
-        let s = self.specials;
-        let mut ids = vec![s.bos, s.inst, s.begin_audio];
-        let prefix_len = ids.len();
-        ids.extend(std::iter::repeat_n(self.hp.audio_token_id, n_audio));
-
-        let instruction = match params.task {
-            Task::Translate => Some(format!(
-                "Translate this to {}.",
-                lang_name_for(params.language.as_deref())
-            )),
-            Task::Instruct => params.prompt.clone(),
-            Task::Transcribe => None,
-        };
-
-        if let Some(instr) = instruction {
-            let instr_ids = self.tok.encode(&instr)?;
-            ids.extend(instr_ids);
-            ids.push(s.end_inst);
-        } else {
-            ids.push(s.end_inst);
-            if let Some(lang) = params.language.as_deref().filter(|l| !l.is_empty()) {
-                let lang_ids = self.tok.encode(&format!("lang:{lang}"))?;
-                ids.extend(lang_ids);
-            }
-            ids.push(s.transcribe);
-        }
-        let suffix_len = ids.len() - prefix_len - n_audio;
-        Ok((ids, prefix_len, suffix_len))
-    }
-}
-
-impl<B: Backend> Session for Voxtral<B> {
-    fn arch(&self) -> &'static str {
-        "voxtral"
-    }
-
-    fn supports(&self, feature: Feature) -> bool {
-        matches!(feature, Feature::Instruct)
-    }
-
-    fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
-        let run_start = Instant::now();
-        if audio.is_empty() {
-            return Ok(Transcript::new(String::new()));
-        }
-
+    /// Projected audio embeddings `[n_audio, dec_hidden]` (row-major) of a
+    /// clip, padded to whole encoder chunks.
+    fn audio_rows(&self, audio: &[f32]) -> Result<Vec<f32>, SessionError> {
         let samples_per_chunk = if self.hp.fe_n_samples > 0 {
             self.hp.fe_n_samples
         } else {
@@ -885,7 +841,119 @@ impl<B: Backend> Session for Voxtral<B> {
             );
             audio_embeds_chunks.push(self.encode_chunk(mel_t));
         }
-        let audio_embeds = crate::host_vec(&Tensor::cat(audio_embeds_chunks, 0));
+        Ok(crate::host_vec(&Tensor::cat(audio_embeds_chunks, 0)))
+    }
+
+    fn build_prompt(&self, n_audio: usize, params: &RunParams) -> Result<(Vec<i32>, usize, usize), SessionError> {
+        let s = self.specials;
+        let mut ids = vec![s.bos, s.inst, s.begin_audio];
+        let prefix_len = ids.len();
+        ids.extend(std::iter::repeat_n(self.hp.audio_token_id, n_audio));
+
+        let instruction = match params.task {
+            Task::Translate => Some(format!(
+                "Translate this to {}.",
+                lang_name_for(params.language.as_deref())
+            )),
+            Task::Instruct => params.prompt.clone(),
+            Task::Transcribe => None,
+        };
+
+        if let Some(instr) = instruction {
+            let instr_ids = self.tok.encode(&instr)?;
+            ids.extend(instr_ids);
+            ids.push(s.end_inst);
+        } else {
+            ids.push(s.end_inst);
+            if let Some(lang) = params.language.as_deref().filter(|l| !l.is_empty()) {
+                let lang_ids = self.tok.encode(&format!("lang:{lang}"))?;
+                ids.extend(lang_ids);
+            }
+            ids.push(s.transcribe);
+        }
+        let suffix_len = ids.len() - prefix_len - n_audio;
+        Ok((ids, prefix_len, suffix_len))
+    }
+}
+
+/// LoRA training of the decoder: the inference model builds the prompt
+/// (encoder on its path), a [`crate::qwen3_asr::Qwen3Decoder`] loaded from
+/// the same GGUF (Mistral layout: no qk-norm, untied head) scores the
+/// answer.
+pub(crate) struct VoxtralFamily {
+    m: Voxtral<Cpu>,
+    dec: crate::qwen3_asr::Qwen3Decoder<Cpu>,
+}
+
+impl VoxtralFamily {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        let mut m = Voxtral::<Cpu>::load(gguf, &Default::default())?;
+        // Training scores answers with `dec` below and never runs the host
+        // decoder: drop its blocks instead of holding the weights twice.
+        m.w.dec_blocks = Vec::new();
+        let hp = &m.hp;
+        let dec = crate::qwen3_asr::Qwen3Decoder::load(
+            gguf,
+            crate::qwen3_asr::Qwen3DecConfig {
+                n_layers: hp.dec_n_layers,
+                hidden: hp.dec_hidden,
+                intermediate: hp.dec_intermediate,
+                n_heads: hp.dec_n_heads,
+                n_kv_heads: hp.dec_n_kv_heads,
+                head_dim: hp.dec_head_dim,
+                vocab_size: hp.dec_vocab_size,
+                rms_norm_eps: hp.dec_rms_norm_eps,
+                rope_theta: hp.dec_rope_theta,
+                variant: crate::qwen3_asr::DecVariant { qk_norm: false, head: Some("dec.output.weight"), ..Default::default() },
+            },
+            "dec.blocks",
+            &Default::default(),
+        )?;
+        Ok(VoxtralFamily { m, dec })
+    }
+}
+
+impl crate::lora_train::PromptFamily for VoxtralFamily {
+    fn decoder(&self) -> &crate::qwen3_asr::Qwen3Decoder<Cpu> {
+        &self.dec
+    }
+
+    /// The transcription prompt (`lang:` when the sample names one) and
+    /// the transcript + EOS.
+    fn train_example(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<(Vec<crate::qwen3_asr::PromptPiece>, Vec<i32>), SessionError> {
+        use crate::qwen3_asr::PromptPiece;
+        let m = &self.m;
+        let rows = m.audio_rows(audio)?;
+        let n_audio = rows.len() / m.hp.dec_hidden;
+        let params = RunParams { language: language.map(str::to_string), ..Default::default() };
+        let (ids, prefix_len, _) = m.build_prompt(n_audio, &params)?;
+        let pieces = vec![
+            PromptPiece::Ids(ids[..prefix_len].to_vec()),
+            PromptPiece::Rows(rows),
+            PromptPiece::Ids(ids[prefix_len + n_audio..].to_vec()),
+        ];
+        let mut targets = m.tok.encode(text.trim())?;
+        targets.push(m.specials.eos);
+        Ok((pieces, targets))
+    }
+}
+
+impl<B: Backend> Session for Voxtral<B> {
+    fn arch(&self) -> &'static str {
+        "voxtral"
+    }
+
+    fn supports(&self, feature: Feature) -> bool {
+        matches!(feature, Feature::Instruct)
+    }
+
+    fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
+        let run_start = Instant::now();
+        if audio.is_empty() {
+            return Ok(Transcript::new(String::new()));
+        }
+
+        let audio_embeds = self.audio_rows(audio)?;
         let encode_secs = run_start.elapsed().as_secs_f64();
         let n_audio_total = audio_embeds.len() / self.hp.dec_hidden;
 
