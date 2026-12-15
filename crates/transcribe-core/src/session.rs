@@ -501,6 +501,9 @@ pub enum Feature {
 /// Streaming session trait (moonshine_streaming, voxtral_realtime,
 /// parakeet chunked). Feed audio incrementally; get partial transcripts.
 pub trait StreamSession: Send {
+    /// Called before the first `feed` of a stream with the run's parameters
+    /// (language, ...).
+    fn begin(&mut self, _params: &RunParams) {}
     /// Feed a chunk of 16 kHz mono audio. Returns the hypothesis for the
     /// whole stream so far when it changed.
     fn feed(&mut self, audio: &[f32]) -> Result<Option<String>, SessionError>;
