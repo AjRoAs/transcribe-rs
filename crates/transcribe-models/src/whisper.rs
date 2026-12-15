@@ -25,7 +25,6 @@ use transcribe_core::tokenizer::Tokenizer;
 const K_LN_EPS: f32 = 1e-5;
 const K_MAX_NEW_TOKENS: usize = 256;
 const K_DEFAULT_MAX_PREV_CONTEXT: usize = 223;
-const K_DEFAULT_TEMP_INC: f32 = 0.2;
 const K_DEFAULT_COMPRESSION_THOLD: f32 = 2.4;
 const K_DEFAULT_LOGPROB_THOLD: f32 = -1.0;
 const K_DEFAULT_NO_SPEECH_THOLD: f32 = 0.6;
@@ -832,6 +831,79 @@ fn decode_step<B: Backend, D: Backend>(
     w.dec_token_embd_t.forward(x)
 }
 
+/// Lockstep single-token decoder step across `live.len()` sequences.
+#[allow(clippy::too_many_arguments)]
+fn decode_step_batch<B: Backend, D: Backend>(
+    w: &WhisperWeights<B, D>,
+    hp: &WhisperHParams,
+    cross_kvs: &[CrossKv<D>],
+    self_kvs: &mut [SelfKv<D>],
+    live: &[usize],
+    token_ids: &[i32],
+    device: &D::Device,
+) -> Tensor<D, 2> {
+    let b_act = live.len();
+    let d_model = hp.dec_d_model;
+    let n_heads = hp.dec_n_heads;
+    let head_dim = d_model / n_heads;
+
+    let idx = Tensor::<D, 1, Int>::from_data(TensorData::new(token_ids.to_vec(), [b_act]), device);
+    let pos_ids: Vec<i32> = live.iter().map(|&s| self_kvs[s].n_past as i32).collect();
+    let pos_idx = Tensor::<D, 1, Int>::from_data(TensorData::new(pos_ids, [b_act]), device);
+    let tok_emb = w.dec_token_embd.clone().select(0, idx);
+    let pos_emb = w.dec_pos_emb.clone().select(0, pos_idx);
+    let mut x = tok_emb + pos_emb;
+
+    for (li, b) in w.dec_blocks.iter().enumerate() {
+        // Self-attention (batched QKV/O, per-seq KV)
+        let h = b.norm_self.forward(x.clone());
+        let q_all = b.self_q.forward(h.clone());
+        let k_all = b.self_k.forward(h.clone());
+        let v_all = b.self_v.forward(h);
+        let mut outs = Vec::with_capacity(b_act);
+        for (bi, &s) in live.iter().enumerate() {
+            let q = split_heads(q_all.clone().slice([bi..bi + 1, 0..d_model]), n_heads, head_dim);
+            let k_new = split_heads(k_all.clone().slice([bi..bi + 1, 0..d_model]), n_heads, head_dim);
+            let v_new = split_heads(v_all.clone().slice([bi..bi + 1, 0..d_model]), n_heads, head_dim);
+            let (k_cat, v_cat) = match self_kvs[s].layers[li].take() {
+                Some((k_prev, v_prev)) => (
+                    Tensor::cat(vec![k_prev, k_new], 1),
+                    Tensor::cat(vec![v_prev, v_new], 1),
+                ),
+                None => (k_new, v_new),
+            };
+            let o = mha_attend(q, k_cat.clone(), v_cat.clone(), None, head_dim);
+            self_kvs[s].layers[li] = Some((k_cat, v_cat));
+            outs.push(o);
+        }
+        let self_out = b.self_out.forward(Tensor::cat(outs, 0));
+        x = x + self_out;
+
+        // Cross-attention (batched Q/O, per-seq cross KV)
+        let h = b.norm_cross.forward(x.clone());
+        let q_all = b.cross_q.forward(h);
+        let mut outs = Vec::with_capacity(b_act);
+        for (bi, &s) in live.iter().enumerate() {
+            let q = split_heads(q_all.clone().slice([bi..bi + 1, 0..d_model]), n_heads, head_dim);
+            let (ref ck, ref cv) = cross_kvs[s].layers[li];
+            outs.push(mha_attend(q, ck.clone(), cv.clone(), None, head_dim));
+        }
+        let cross_out = b.cross_out.forward(Tensor::cat(outs, 0));
+        x = x + cross_out;
+
+        // FFN (fully batched)
+        let h = b.norm_ffn.forward(x.clone());
+        let ffn = b.ffn_fc2.forward(gelu(b.ffn_fc1.forward(h)));
+        x = x + ffn;
+    }
+
+    for &s in live {
+        self_kvs[s].n_past += 1;
+    }
+    let x = w.dec_final_norm.forward(x);
+    w.dec_token_embd_t.forward(x)
+}
+
 // ---- Word-level timestamps (OpenAI Whisper cross-attention DTW) ------------
 
 /// Official OpenAI Whisper alignment `(layer, head)` presets; falls back to
@@ -1580,6 +1652,7 @@ pub struct Whisper<B: Backend> {
     lang_codes: Vec<String>,
     lang_token_ids: Vec<i32>,
     device: B::Device,
+    last_chunk_traces: Vec<transcribe_core::session::WhisperChunkTrace>,
 }
 
 impl<B: Backend> Whisper<B> {
@@ -1645,6 +1718,7 @@ impl<B: Backend> Whisper<B> {
             lang_codes,
             lang_token_ids,
             device: device.clone(),
+            last_chunk_traces: Vec::new(),
         })
     }
 
@@ -1690,6 +1764,10 @@ impl<B: Backend> Session for Whisper<B> {
         "whisper"
     }
 
+    fn whisper_chunk_traces(&self) -> &[transcribe_core::session::WhisperChunkTrace] {
+        &self.last_chunk_traces
+    }
+
     fn supports(&self, feature: Feature) -> bool {
         match feature {
             Feature::Timestamps => self.hp.cap_timestamps,
@@ -1701,11 +1779,6 @@ impl<B: Backend> Session for Whisper<B> {
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
         if audio.is_empty() {
             return Ok(Transcript::new(String::new()));
-        }
-        if params.timestamps == TimestampKind::Token {
-            return Err(SessionError::Unsupported(
-                "whisper: token timestamps are not supported".into(),
-            ));
         }
 
         let t0 = Instant::now();
@@ -1748,7 +1821,8 @@ impl<B: Backend> Session for Whisper<B> {
         if has_prefix && matches!(params.timestamps, TimestampKind::Segment | TimestampKind::Word) {
             return Err(SessionError::Unsupported("whisper: a transcript prefix cannot be combined with timestamps".into()));
         }
-        let want_word_timestamps = params.timestamps == TimestampKind::Word;
+        let want_word_timestamps = matches!(params.timestamps, TimestampKind::Word | TimestampKind::Token);
+        let want_token_rows = params.timestamps == TimestampKind::Token;
         let want_segment_timestamps = (params.timestamps == TimestampKind::Auto && !has_prefix)
             || params.timestamps == TimestampKind::Segment
             || want_word_timestamps;
@@ -1803,6 +1877,10 @@ impl<B: Backend> Session for Whisper<B> {
             }
         }
 
+        let w_ext = params.whisper.clone().unwrap_or_default();
+        let max_prev_ctx = w_ext.max_prev_context_tokens.unwrap_or(K_DEFAULT_MAX_PREV_CONTEXT);
+        self.last_chunk_traces.clear();
+
         // Prompt / phrases via <|startofprev|>.
         let prev_sot_id = if self.hp.prev_sot_token_id >= 0 {
             self.hp.prev_sot_token_id
@@ -1820,9 +1898,24 @@ impl<B: Backend> Session for Whisper<B> {
         // ", "-joined, then the context. Whisper would natively keep the LAST
         // tokens of an overlong prompt, dropping the highest-priority terms,
         // so the fit trims the context first and then terms from the end.
+        // Pre-tokenized `w_ext.prompt_tokens` takes precedence over text prompt.
         let terms = transcribe_core::prompting::terms(&params.phrases);
         let ctx = params.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(|p| format!(" {p}")).unwrap_or_default();
-        let prompt_text_ids = if terms.is_empty() && ctx.is_empty() {
+        let prompt_text_ids = if let Some(ref pre_toks) = w_ext.prompt_tokens {
+            if pre_toks.is_empty() {
+                Vec::new()
+            } else {
+                if prev_sot_id < 0 {
+                    return Err(SessionError::Unsupported("whisper: model has no <|startofprev|> token; prompting unavailable".into()));
+                }
+                if let Some(&id) = pre_toks.iter().find(|&&id| id < 0 || id >= eos_id) {
+                    return Err(SessionError::InvalidArg(format!("whisper: invalid prompt_tokens id {id}")));
+                }
+                let cap = max_prev_ctx.saturating_sub(prefix_ids.len());
+                let take = pre_toks.len().min(cap);
+                pre_toks[pre_toks.len() - take..].to_vec()
+            }
+        } else if terms.is_empty() && ctx.is_empty() {
             Vec::new()
         } else {
             if prev_sot_id < 0 {
@@ -1833,7 +1926,7 @@ impl<B: Backend> Session for Whisper<B> {
                 &terms,
                 &transcribe_core::prompting::TermsFormat { lead: " ", sep: ", ", trail: "" },
                 &ctx,
-                K_DEFAULT_MAX_PREV_CONTEXT.saturating_sub(prefix_ids.len()),
+                max_prev_ctx.saturating_sub(prefix_ids.len()),
                 &|t| Ok(self.tok.encode(t)?),
             )?;
             if let Some(w) = &fit.warning {
@@ -1847,16 +1940,23 @@ impl<B: Backend> Session for Whisper<B> {
             ids
         };
 
-        let mut rng = SimpleRng::new(0x5748_4953_5045_5201);
+        let rng_seed = if w_ext.seed != 0 {
+            w_ext.seed as u64
+        } else {
+            0x5748_4953_5045_5201
+        };
+        let mut rng = SimpleRng::new(rng_seed);
         let mut all_text_ids: Vec<i32> = Vec::new();
+        let mut all_raw_ids: Vec<i32> = Vec::new();
         let mut all_segments: Vec<Segment> = Vec::new();
+        let mut all_tokens: Vec<transcribe_core::session::Token> = Vec::new();
         let mut prev_history_segments: Vec<Vec<i32>> = Vec::new();
-        if !prompt_text_ids.is_empty() {
+        if !prompt_text_ids.is_empty() && w_ext.prompt_condition == transcribe_core::session::WhisperPromptCondition::FirstSegment {
             prev_history_segments.push(prompt_text_ids.clone());
         }
         let mut do_condition_on_prev = false;
 
-        let max_initial_ts_index = (K_DEFAULT_MAX_INITIAL_TS as f64 / 0.02).floor() as i32;
+        let max_initial_ts_index = (w_ext.max_initial_timestamp.max(0.0) as f64 / 0.02).floor() as i32;
         let no_speech_token_id = self.hp.no_timestamps_token_id - 1;
 
         let mut seek = 0usize;
@@ -1924,7 +2024,9 @@ impl<B: Backend> Session for Whisper<B> {
 
             // Assemble per-chunk prompt_ids.
             let mut prev_tokens: Vec<i32> = Vec::new();
-            if do_condition_on_prev && !prev_history_segments.is_empty() && prev_sot_id >= 0 {
+            let all_seg_prompt = w_ext.prompt_condition
+                == transcribe_core::session::WhisperPromptCondition::AllSegments;
+            if do_condition_on_prev && (!prev_history_segments.is_empty() || (all_seg_prompt && !prompt_text_ids.is_empty())) && prev_sot_id >= 0 {
                 prev_tokens.push(prev_sot_id);
                 let mut hist = Vec::new();
                 for seg in &prev_history_segments {
@@ -1934,9 +2036,17 @@ impl<B: Backend> Session for Whisper<B> {
                     }
                     hist.extend_from_slice(&seg[..n]);
                 }
-                let cap = hist.len().min(K_DEFAULT_MAX_PREV_CONTEXT);
-                prev_tokens.extend_from_slice(&hist[hist.len() - cap..]);
-            } else if is_first_chunk && !prompt_text_ids.is_empty() && prev_sot_id >= 0 {
+                if all_seg_prompt && !prompt_text_ids.is_empty() {
+                    let p_take = prompt_text_ids.len().min(max_prev_ctx);
+                    prev_tokens.extend_from_slice(&prompt_text_ids[..p_take]);
+                    let rem = max_prev_ctx.saturating_sub(p_take);
+                    let cap = hist.len().min(rem);
+                    prev_tokens.extend_from_slice(&hist[hist.len() - cap..]);
+                } else {
+                    let cap = hist.len().min(max_prev_ctx);
+                    prev_tokens.extend_from_slice(&hist[hist.len() - cap..]);
+                }
+            } else if (is_first_chunk || all_seg_prompt) && !prompt_text_ids.is_empty() && prev_sot_id >= 0 {
                 prev_tokens.push(prev_sot_id);
                 prev_tokens.extend_from_slice(&prompt_text_ids);
             }
@@ -1962,17 +2072,20 @@ impl<B: Backend> Session for Whisper<B> {
 
             // Temperature fallback ladder.
             let mut temperatures = vec![params.temperature];
-            if params.temperature == 0.0 {
-                let mut t = K_DEFAULT_TEMP_INC;
+            if params.temperature == 0.0 && w_ext.temperature_inc > 0.0 {
+                let mut t = w_ext.temperature_inc;
                 while t <= 1.0 + 1e-4 {
                     temperatures.push(t);
-                    t += K_DEFAULT_TEMP_INC;
+                    t += w_ext.temperature_inc;
                 }
             }
 
             let mut accepted_generated_ids: Vec<i32> = Vec::new();
             let mut accepted_generated_text_ids: Vec<i32> = Vec::new();
             let mut accepted_t = params.temperature;
+            let mut accepted_comp_ratio = 0.0f32;
+            let mut accepted_avg_logprob = 0.0f32;
+            let mut accepted_tier = 0usize;
             let mut no_speech_prob = 0.0f32;
             let mut no_speech_captured = false;
             let mut no_speech_fired = false;
@@ -2097,14 +2210,17 @@ impl<B: Backend> Session for Whisper<B> {
                     f32::NEG_INFINITY
                 };
 
-                let comp_ok = comp_ratio <= K_DEFAULT_COMPRESSION_THOLD;
-                let lp_ok = avg_logprob >= K_DEFAULT_LOGPROB_THOLD;
+                let comp_ok = comp_ratio <= w_ext.compression_ratio_thold;
+                let lp_ok = avg_logprob >= w_ext.logprob_thold;
                 let no_speech_skip =
-                    no_speech_prob > K_DEFAULT_NO_SPEECH_THOLD && avg_logprob < K_DEFAULT_LOGPROB_THOLD;
+                    no_speech_prob > w_ext.no_speech_thold && avg_logprob < w_ext.logprob_thold;
 
                 accepted_generated_ids = generated_ids;
                 accepted_generated_text_ids = generated_text_ids;
                 accepted_t = tier_t;
+                accepted_comp_ratio = comp_ratio;
+                accepted_avg_logprob = avg_logprob;
+                accepted_tier = ti;
 
                 if no_speech_skip {
                     no_speech_fired = true;
@@ -2114,6 +2230,17 @@ impl<B: Backend> Session for Whisper<B> {
                     break;
                 }
             }
+
+            self.last_chunk_traces.push(transcribe_core::session::WhisperChunkTrace {
+                t0_ms: time_offset_ms,
+                t1_ms: time_offset_ms + (seek_num_frames as i64) * 10,
+                temperature_used: accepted_t,
+                compression_ratio: accepted_comp_ratio,
+                avg_logprob: accepted_avg_logprob,
+                no_speech_prob,
+                no_speech_triggered: no_speech_fired,
+                n_fallbacks: accepted_tier as i32,
+            });
 
             if no_speech_fired {
                 accepted_generated_ids.clear();
@@ -2181,11 +2308,42 @@ impl<B: Backend> Session for Whisper<B> {
                     }
                 }
             }
+            let seg_base = all_segments.len();
+            if want_token_rows && !no_speech_fired {
+                for (si, (seg, &(begin, end))) in seg_res
+                    .segments
+                    .iter()
+                    .zip(&seg_res.segment_token_ranges)
+                    .enumerate()
+                {
+                    let token_is_ts = |id: i32| id >= timestamp_begin && (id as usize) < vocab_size;
+                    let text_ids: Vec<i32> = (begin..end.min(accepted_generated_ids.len()))
+                        .map(|idx| accepted_generated_ids[idx])
+                        .filter(|&id| id >= 0 && id < 50257 && !token_is_ts(id))
+                        .collect();
+                    let n = text_ids.len().max(1);
+                    let span = (seg.end - seg.start).max(0.0);
+                    for (ti, &id) in text_ids.iter().enumerate() {
+                        let t0 = seg.start + span * (ti as f64 / n as f64);
+                        let t1 = seg.start + span * ((ti + 1) as f64 / n as f64);
+                        all_tokens.push(transcribe_core::session::Token {
+                            id,
+                            text: self.tok.decode(&[id]),
+                            start: t0,
+                            end: t1,
+                            p: 1.0,
+                            seg_index: Some(seg_base + si),
+                            word_index: None,
+                        });
+                    }
+                }
+            }
             all_segments.extend(seg_res.segments);
             if !no_speech_fired && !seg_res.prev_chunk_segments.is_empty() {
                 prev_history_segments.extend(seg_res.prev_chunk_segments);
             }
             all_text_ids.extend_from_slice(&accepted_generated_text_ids);
+            all_raw_ids.extend_from_slice(&accepted_generated_ids);
 
             if no_speech_fired {
                 seek += seek_num_frames;
@@ -2220,16 +2378,556 @@ impl<B: Backend> Session for Whisper<B> {
         } else {
             0.0
         };
+        let raw_text = if all_raw_ids.is_empty() {
+            None
+        } else {
+            Some(self.tok.decode(&all_raw_ids))
+        };
         transcribe_core::session::partial(
             Ok(Transcript {
                 text,
+                raw_text,
                 segments: all_segments,
+                tokens: all_tokens,
                 language: detected_language.or_else(|| params.language.clone()),
                 tokens_per_second,
                 decode_secs,
             }),
             aborted,
         )
+    }
+
+    fn run_batch(
+        &mut self,
+        audios: &[&[f32]],
+        params: &RunParams,
+    ) -> Vec<Result<Transcript, SessionError>> {
+        if audios.is_empty() {
+            return Vec::new();
+        }
+        if audios.len() == 1 {
+            return vec![self.run(audios[0], params)];
+        }
+
+        let t0 = Instant::now();
+        let n_mels = self.hp.enc_num_mel_bins;
+        let n_mel_frames_per_chunk = self.hp.fe_nb_max_frames.max(3000);
+        let n_samples_per_chunk = params
+            .pad_to_seconds
+            .map(|s| (s * self.hp.fe_sample_rate as f32).round() as usize)
+            .unwrap_or(self.hp.fe_n_samples)
+            .max(1);
+        let n_ctx_decoder = self.hp.dec_max_target_positions;
+        let vocab_size = self.hp.dec_vocab_size;
+        let eos_id = if self.tok.eos_id >= 0 { self.tok.eos_id } else { 50257 };
+        let timestamp_begin = self.hp.no_timestamps_token_id + 1;
+        let max_new_tokens = params.max_tokens.unwrap_or(K_MAX_NEW_TOKENS);
+        let has_prefix = params.prefix.as_deref().is_some_and(|p| !p.trim().is_empty());
+        if has_prefix && matches!(params.timestamps, TimestampKind::Segment | TimestampKind::Word) {
+            return audios
+                .iter()
+                .map(|_| Err(SessionError::Unsupported("whisper: a transcript prefix cannot be combined with timestamps".into())))
+                .collect();
+        }
+        let want_word_timestamps = matches!(params.timestamps, TimestampKind::Word | TimestampKind::Token);
+        let want_token_rows = params.timestamps == TimestampKind::Token;
+        let want_segment_timestamps = (params.timestamps == TimestampKind::Auto && !has_prefix)
+            || params.timestamps == TimestampKind::Segment
+            || want_word_timestamps;
+        let is_multilingual = self.hp.cap_lang_detect;
+
+        let task_token = if is_multilingual {
+            match params.task {
+                Task::Translate => {
+                    if !self.hp.cap_translate || self.hp.translate_token_id < 0 {
+                        return audios
+                            .iter()
+                            .map(|_| Err(SessionError::Unsupported("whisper: translate not supported by this model".into())))
+                            .collect();
+                    }
+                    self.hp.translate_token_id
+                }
+                Task::Transcribe | Task::Instruct => {
+                    if self.hp.transcribe_token_id < 0 {
+                        return audios
+                            .iter()
+                            .map(|_| Err(SessionError::Other("whisper: missing transcribe_token_id".into())))
+                            .collect();
+                    }
+                    self.hp.transcribe_token_id
+                }
+            }
+        } else {
+            if params.task == Task::Translate {
+                return audios
+                    .iter()
+                    .map(|_| Err(SessionError::Unsupported("whisper: non-multilingual model does not support translate".into())))
+                    .collect();
+            }
+            -1
+        };
+
+        let mut fixed_lang_token: i32 = -1;
+        if let Some(ref lang) = params.language {
+            if !lang.is_empty() {
+                if !is_multilingual {
+                    if lang != "en" {
+                        return audios
+                            .iter()
+                            .map(|_| Err(SessionError::Unsupported(format!("whisper: non-multilingual model only supports 'en', got '{lang}'"))))
+                            .collect();
+                    }
+                } else {
+                    match self.lang_codes.iter().position(|c| c == lang) {
+                        Some(pos) => fixed_lang_token = self.lang_token_ids[pos],
+                        None => {
+                            return audios
+                                .iter()
+                                .map(|_| Err(SessionError::Unsupported(format!("whisper: language '{lang}' not supported by model"))))
+                                .collect();
+                        }
+                    }
+                }
+            }
+        }
+
+        let prev_sot_id = self.hp.prev_sot_token_id;
+        let prefix_ids = match params.prefix.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => match self.encode_prompt_text(p, eos_id) {
+                Ok(v) => v,
+                Err(e) => return audios.iter().map(|_| Err(SessionError::Other(e.to_string()))).collect(),
+            },
+            None => Vec::new(),
+        };
+        let terms = transcribe_core::prompting::terms(&params.phrases);
+        let ctx = params.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(|p| format!(" {p}")).unwrap_or_default();
+        let prompt_text_ids = if terms.is_empty() && ctx.is_empty() {
+            Vec::new()
+        } else {
+            if prev_sot_id < 0 {
+                return audios
+                    .iter()
+                    .map(|_| Err(SessionError::Unsupported("whisper: model has no <|startofprev|> token; prompting unavailable".into())))
+                    .collect();
+            }
+            let fit = match transcribe_core::prompting::fit_terms_and_context(
+                &self.tok,
+                &terms,
+                &transcribe_core::prompting::TermsFormat { lead: " ", sep: ", ", trail: "" },
+                &ctx,
+                K_DEFAULT_MAX_PREV_CONTEXT.saturating_sub(prefix_ids.len()),
+                &|t| Ok(self.tok.encode(t)?),
+            ) {
+                Ok(f) => f,
+                Err(e) => return audios.iter().map(|_| Err(SessionError::Other(e.to_string()))).collect(),
+            };
+            let mut ids = fit.term_ids;
+            ids.extend(fit.ctx_ids);
+            if let Some(&id) = ids.iter().find(|&&id| id >= eos_id) {
+                return audios
+                    .iter()
+                    .map(|_| Err(SessionError::Other(format!("whisper: prompting text encodes to special token id {id}"))))
+                    .collect();
+            }
+            ids
+        };
+
+        let max_initial_ts_index = (K_DEFAULT_MAX_INITIAL_TS as f64 / 0.02).floor() as i32;
+        let no_speech_token_id = self.hp.no_timestamps_token_id - 1;
+        let tier_t = params.temperature;
+
+        struct ShortSeq {
+            audio_idx: usize,
+            audio_len: usize,
+            seek_num_frames: usize,
+            prompt_ids: Vec<i32>,
+            detected_language: Option<String>,
+            no_speech_prob: f32,
+            next_id: i32,
+            generated_ids: Vec<i32>,
+            generated_text_ids: Vec<i32>,
+            sum_logprob: f64,
+            n_logprob: usize,
+            hit_eos: bool,
+            done: bool,
+            rng: SimpleRng,
+        }
+
+        let mut results: Vec<Option<Result<Transcript, SessionError>>> =
+            (0..audios.len()).map(|_| None).collect();
+        let mut fallback_indices: Vec<usize> = Vec::new();
+        let mut seqs: Vec<ShortSeq> = Vec::new();
+        let mut cross_kvs: Vec<CrossKv<Cpu>> = Vec::new();
+        let mut self_kvs: Vec<SelfKv<Cpu>> = Vec::new();
+
+        for (audio_idx, audio) in audios.iter().enumerate() {
+            if audio.is_empty() {
+                results[audio_idx] = Some(Ok(Transcript::new(String::new())));
+                continue;
+            }
+            if audio.len() > n_samples_per_chunk {
+                fallback_indices.push(audio_idx);
+                continue;
+            }
+            let mut pcm = vec![0.0f32; n_samples_per_chunk];
+            pcm[..audio.len()].copy_from_slice(audio);
+            let mel_res = self.mel.compute(&pcm, None);
+            let total_mel_frames = mel_res.n_frames;
+            if total_mel_frames == 0 || mel_res.n_mels != n_mels {
+                results[audio_idx] = Some(Err(SessionError::Other("whisper: empty or invalid mel spectrogram".into())));
+                continue;
+            }
+            let seek_num_frames = total_mel_frames.min(n_mel_frames_per_chunk);
+            let mut chunk_mel = vec![0.0f32; n_mels * n_mel_frames_per_chunk];
+            for m in 0..n_mels {
+                chunk_mel[m * n_mel_frames_per_chunk..m * n_mel_frames_per_chunk + seek_num_frames]
+                    .copy_from_slice(&mel_res.mel[m * total_mel_frames..m * total_mel_frames + seek_num_frames]);
+            }
+            let mel_t = Tensor::<B, 3>::from_data(
+                TensorData::new(chunk_mel, [1, n_mels, n_mel_frames_per_chunk]),
+                &self.device,
+            );
+            let enc_out = crate::to_backend::<2, B, Cpu>(
+                encode_mel(&self.weights, &self.hp, mel_t),
+                &self.dec_device,
+            );
+            let cross_kv = compute_cross_kv(&self.weights, &self.hp, &enc_out);
+
+            let mut lang_token = fixed_lang_token;
+            let mut detected_language = None;
+            if is_multilingual && lang_token < 0 && !self.lang_token_ids.is_empty() {
+                let mut det_kv = SelfKv::new(self.hp.dec_n_layers);
+                let sot_logits_t = decode_step(
+                    &self.weights,
+                    &self.hp,
+                    &cross_kv,
+                    &mut det_kv,
+                    &[self.hp.decoder_start_token_id],
+                    &self.dec_device,
+                );
+                let sot_logits: Vec<f32> = crate::host_vec(&sot_logits_t);
+                let mut best = f32::NEG_INFINITY;
+                let mut best_idx = None;
+                for (i, &id) in self.lang_token_ids.iter().enumerate() {
+                    if id >= 0 && (id as usize) < vocab_size && sot_logits[id as usize] > best {
+                        best = sot_logits[id as usize];
+                        lang_token = id;
+                        best_idx = Some(i);
+                    }
+                }
+                if let Some(idx) = best_idx {
+                    detected_language = Some(self.lang_codes[idx].clone());
+                }
+            }
+            if is_multilingual && lang_token < 0 {
+                results[audio_idx] = Some(Err(SessionError::Other("whisper: could not resolve decoder language token".into())));
+                continue;
+            }
+
+            let mut prompt_ids = Vec::new();
+            if !prompt_text_ids.is_empty() && prev_sot_id >= 0 {
+                prompt_ids.push(prev_sot_id);
+                prompt_ids.extend_from_slice(&prompt_text_ids);
+            }
+            let sot_index = prompt_ids.len();
+            prompt_ids.push(self.hp.decoder_start_token_id);
+            if is_multilingual {
+                prompt_ids.push(lang_token);
+                prompt_ids.push(task_token);
+            }
+            if !want_segment_timestamps {
+                prompt_ids.push(self.hp.no_timestamps_token_id);
+            }
+            prompt_ids.extend_from_slice(&prefix_ids);
+            if prompt_ids.len() + 1 > n_ctx_decoder {
+                results[audio_idx] = Some(Err(SessionError::Other("whisper: prompt length exceeds decoder context".into())));
+                continue;
+            }
+
+            let mut self_kv = SelfKv::new(self.hp.dec_n_layers);
+            let logits_t = decode_step(
+                &self.weights,
+                &self.hp,
+                &cross_kv,
+                &mut self_kv,
+                &prompt_ids,
+                &self.dec_device,
+            );
+            let logits_all: Vec<f32> = crate::host_vec(&logits_t);
+            let no_speech_prob = if no_speech_token_id >= 0 && (no_speech_token_id as usize) < vocab_size {
+                let sot_row = &logits_all[sot_index * vocab_size..(sot_index + 1) * vocab_size];
+                softmax_prob_at(sot_row, no_speech_token_id as usize)
+            } else {
+                0.0
+            };
+            let last_row_off = (prompt_ids.len() - 1) * vocab_size;
+            let mut last_logits = logits_all[last_row_off..last_row_off + vocab_size].to_vec();
+            for &id in &self.hp.suppress_tokens {
+                if id >= 0 && (id as usize) < vocab_size {
+                    last_logits[id as usize] = f32::NEG_INFINITY;
+                }
+            }
+            for &id in &self.hp.begin_suppress_tokens {
+                if id >= 0 && (id as usize) < vocab_size {
+                    last_logits[id as usize] = f32::NEG_INFINITY;
+                }
+            }
+            apply_whisper_timestamp_rules(
+                &mut last_logits,
+                &[],
+                want_segment_timestamps,
+                self.hp.no_timestamps_token_id,
+                timestamp_begin,
+                vocab_size,
+                eos_id,
+                max_initial_ts_index,
+            );
+            let mut rng = SimpleRng::new(0x5748_4953_5045_5201);
+            let (next_id, lp) = sample_with_temperature(&last_logits, tier_t, &mut rng);
+            let done = next_id == eos_id;
+            seqs.push(ShortSeq {
+                audio_idx,
+                audio_len: audio.len(),
+                seek_num_frames,
+                prompt_ids,
+                detected_language,
+                no_speech_prob,
+                next_id,
+                generated_ids: Vec::new(),
+                generated_text_ids: Vec::new(),
+                sum_logprob: lp as f64,
+                n_logprob: 1,
+                hit_eos: done,
+                done,
+                rng,
+            });
+            cross_kvs.push(cross_kv);
+            self_kvs.push(self_kv);
+        }
+
+        let mut aborted = false;
+        for _step in 0..max_new_tokens {
+            let mut live = Vec::new();
+            let mut step_toks = Vec::new();
+            for (s, seq) in seqs.iter_mut().enumerate() {
+                if seq.done {
+                    continue;
+                }
+                if seq.next_id == eos_id {
+                    seq.hit_eos = true;
+                    seq.done = true;
+                    continue;
+                }
+                seq.generated_ids.push(seq.next_id);
+                if seq.next_id >= 0 && seq.next_id < 50257 && seq.next_id < timestamp_begin {
+                    seq.generated_text_ids.push(seq.next_id);
+                }
+                if self_kvs[s].n_past + 1 > n_ctx_decoder {
+                    seq.done = true;
+                    continue;
+                }
+                live.push(s);
+                step_toks.push(seq.next_id);
+            }
+            if live.is_empty() {
+                break;
+            }
+            if params.aborted() {
+                aborted = true;
+                break;
+            }
+            let logits_t = decode_step_batch(
+                &self.weights,
+                &self.hp,
+                &cross_kvs,
+                &mut self_kvs,
+                &live,
+                &step_toks,
+                &self.dec_device,
+            );
+            let logits_all: Vec<f32> = crate::host_vec(&logits_t);
+            for (bi, &s) in live.iter().enumerate() {
+                let mut step_logits = logits_all[bi * vocab_size..(bi + 1) * vocab_size].to_vec();
+                for &id in &self.hp.suppress_tokens {
+                    if id >= 0 && (id as usize) < vocab_size {
+                        step_logits[id as usize] = f32::NEG_INFINITY;
+                    }
+                }
+                apply_whisper_timestamp_rules(
+                    &mut step_logits,
+                    &seqs[s].generated_ids,
+                    want_segment_timestamps,
+                    self.hp.no_timestamps_token_id,
+                    timestamp_begin,
+                    vocab_size,
+                    eos_id,
+                    max_initial_ts_index,
+                );
+                let (nid, lp) = sample_with_temperature(&step_logits, tier_t, &mut seqs[s].rng);
+                seqs[s].next_id = nid;
+                seqs[s].sum_logprob += lp as f64;
+                seqs[s].n_logprob += 1;
+                if nid == eos_id {
+                    seqs[s].hit_eos = true;
+                    seqs[s].done = true;
+                }
+            }
+        }
+
+        let elapsed = t0.elapsed().as_secs_f64();
+        for (s, seq) in seqs.into_iter().enumerate() {
+            let mut comp_tail = seq.generated_ids.clone();
+            if seq.hit_eos {
+                comp_tail.push(eos_id);
+            }
+            let comp_ratio = compute_compression_ratio(&comp_tail, vocab_size);
+            let avg_logprob = if seq.n_logprob > 0 {
+                (seq.sum_logprob / seq.n_logprob as f64) as f32
+            } else {
+                f32::NEG_INFINITY
+            };
+            let comp_ok = comp_ratio <= K_DEFAULT_COMPRESSION_THOLD;
+            let lp_ok = avg_logprob >= K_DEFAULT_LOGPROB_THOLD;
+            let no_speech_skip =
+                seq.no_speech_prob > K_DEFAULT_NO_SPEECH_THOLD && avg_logprob < K_DEFAULT_LOGPROB_THOLD;
+
+            // If tier 0 needs temperature fallback (only when temperature == 0.0 and not aborted),
+            // fall back to full single-clip `run` for this clip.
+            if !aborted && !no_speech_skip && !(comp_ok && lp_ok) && tier_t == 0.0 {
+                fallback_indices.push(seq.audio_idx);
+                continue;
+            }
+
+            let (accepted_ids, accepted_text_ids) = if no_speech_skip {
+                (Vec::new(), Vec::new())
+            } else {
+                (seq.generated_ids, seq.generated_text_ids)
+            };
+
+            let mut seg_res = whisper_retrieve_segment(
+                &accepted_ids,
+                &self.tok,
+                0,
+                seq.seek_num_frames,
+                want_segment_timestamps,
+                timestamp_begin,
+                vocab_size,
+            );
+            if want_word_timestamps && !no_speech_skip && !accepted_ids.is_empty() && !seg_res.segments.is_empty() {
+                let clip_secs = seq.audio_len as f64 / self.hp.fe_sample_rate as f64;
+                let n_audio_frames = ((clip_secs.max(0.02) / 0.02).ceil() as usize)
+                    .min((seq.seek_num_frames / 2).max(1))
+                    .max(1);
+                let head_mats = collect_cross_attn_weights(
+                    &self.weights,
+                    &self.hp,
+                    &cross_kvs[s],
+                    &seq.prompt_ids,
+                    &accepted_ids,
+                    n_audio_frames,
+                    &self.dec_device,
+                );
+                if !head_mats.is_empty() {
+                    let token_is_ts = |id: i32| id >= timestamp_begin && (id as usize) < vocab_size;
+                    for (seg, &(begin, end)) in
+                        seg_res.segments.iter_mut().zip(&seg_res.segment_token_ranges)
+                    {
+                        let text_indices: Vec<(usize, i32)> = (begin..end.min(accepted_ids.len()))
+                            .filter_map(|idx| {
+                                let id = accepted_ids[idx];
+                                (id >= 0 && id < 50257 && !token_is_ts(id)).then_some((idx, id))
+                            })
+                            .collect();
+                        let seg_end = seg.end.min(clip_secs).max(seg.start);
+                        seg.end = seg_end;
+                        let f_lo = ((seg.start.max(0.0)) / 0.02).floor() as usize;
+                        let f_hi = ((seg_end.max(0.02)) / 0.02).ceil() as usize;
+                        seg.words = align_whisper_segment_words(
+                            &head_mats,
+                            n_audio_frames,
+                            &text_indices,
+                            f_lo,
+                            f_hi,
+                            0.0,
+                            seg.start,
+                            seg_end,
+                            &self.tok,
+                        );
+                    }
+                }
+            }
+            let mut all_tokens = Vec::new();
+            if want_token_rows && !no_speech_skip {
+                let token_is_ts = |id: i32| id >= timestamp_begin && (id as usize) < vocab_size;
+                for (si, (seg, &(begin, end))) in
+                    seg_res.segments.iter().zip(&seg_res.segment_token_ranges).enumerate()
+                {
+                    let text_ids: Vec<i32> = (begin..end.min(accepted_ids.len()))
+                        .map(|idx| accepted_ids[idx])
+                        .filter(|&id| id >= 0 && id < 50257 && !token_is_ts(id))
+                        .collect();
+                    let n = text_ids.len().max(1);
+                    let span = (seg.end - seg.start).max(0.0);
+                    for (ti, &id) in text_ids.iter().enumerate() {
+                        all_tokens.push(transcribe_core::session::Token {
+                            id,
+                            text: self.tok.decode(&[id]),
+                            start: seg.start + span * (ti as f64 / n as f64),
+                            end: seg.start + span * ((ti + 1) as f64 / n as f64),
+                            p: 1.0,
+                            seg_index: Some(si),
+                            word_index: None,
+                        });
+                    }
+                }
+            }
+            let text = if accepted_text_ids.is_empty() {
+                String::new()
+            } else {
+                self.tok.decode(&accepted_text_ids).trim().to_string()
+            };
+            let mut segments = seg_res.segments;
+            if !want_segment_timestamps && !text.is_empty() {
+                segments.push(Segment {
+                    start: 0.0,
+                    end: seq.audio_len as f64 / self.hp.fe_sample_rate as f64,
+                    text: text.clone(),
+                    words: Vec::new(),
+                    speaker: None,
+                });
+            }
+            let raw_text = if accepted_ids.is_empty() {
+                None
+            } else {
+                Some(self.tok.decode(&accepted_ids))
+            };
+            let tps = if elapsed > 0.0 {
+                accepted_ids.len() as f64 / elapsed
+            } else {
+                0.0
+            };
+            results[seq.audio_idx] = Some(transcribe_core::session::partial(
+                Ok(Transcript {
+                    text,
+                    raw_text,
+                    segments,
+                    tokens: all_tokens,
+                    language: seq.detected_language.or_else(|| params.language.clone()),
+                    tokens_per_second: tps,
+                    decode_secs: elapsed,
+                }),
+                aborted,
+            ));
+        }
+
+        for idx in fallback_indices {
+            results[idx] = Some(self.run(audios[idx], params));
+        }
+
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Ok(Transcript::new(String::new()))))
+            .collect()
     }
 }
 

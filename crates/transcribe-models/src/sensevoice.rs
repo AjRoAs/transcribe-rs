@@ -751,6 +751,8 @@ impl<B: Backend> Session for SenseVoice<B> {
                     .collect();
                 // keep_special_tags: the text keeps the <|lang|><|emo|>... tags.
                 let text_ids: Vec<i32> = if params.keep_special_tags { token_frames.iter() } else { text_frames.iter() }.map(|&(id, _)| id).collect();
+                let all_ids: Vec<i32> = token_frames.iter().map(|&(id, _)| id).collect();
+                let full_raw = if all_ids.is_empty() { String::new() } else { self.tok.decode(&all_ids) };
                 let raw = if text_ids.is_empty() {
                     String::new()
                 } else {
@@ -779,6 +781,24 @@ impl<B: Backend> Session for SenseVoice<B> {
                 };
                 let emit_words = !matches!(params.timestamps, TimestampKind::None | TimestampKind::Segment);
                 let mut tr = Transcript::new(text.clone());
+                tr.raw_text = Some(full_raw);
+                if matches!(params.timestamps, TimestampKind::Token | TimestampKind::Auto) {
+                    tr.tokens = text_frames
+                        .iter()
+                        .map(|&(id, f)| {
+                            let af = f.saturating_sub(4);
+                            transcribe_core::session::Token {
+                                id,
+                                text: self.tok.decode(&[id]),
+                                start: (af as f64 * frame_s).min(dur),
+                                end: ((af + 1) as f64 * frame_s).min(dur),
+                                p: 1.0,
+                                seg_index: Some(0),
+                                word_index: None,
+                            }
+                        })
+                        .collect();
+                }
                 tr.language = detected_language;
                 if !token_frames.is_empty() {
                     tr.segments.push(Segment {

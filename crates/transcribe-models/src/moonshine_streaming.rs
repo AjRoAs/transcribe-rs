@@ -648,6 +648,7 @@ pub struct MoonshineStreaming<B: Backend> {
     tok: Tokenizer,
     device: B::Device,
     stream: StreamState<B>,
+    stream_min_decode_interval_frames: usize,
 }
 
 impl<B: Backend> MoonshineStreaming<B> {
@@ -662,6 +663,7 @@ impl<B: Backend> MoonshineStreaming<B> {
             tok,
             device: device.clone(),
             stream,
+            stream_min_decode_interval_frames: 0,
         })
     }
 
@@ -814,6 +816,7 @@ impl<B: Backend> MoonshineStreaming<B> {
         cross_k_cache: &[Tensor<B, 3>],
         cross_v_cache: &[Tensor<B, 3>],
         max_tokens_override: Option<usize>,
+        temperature: f32,
         abort: Option<&transcribe_core::session::AbortHook>,
     ) -> Result<(Vec<i32>, bool), SessionError> {
         let n_layers = self.hp.dec_n_layers;
@@ -844,6 +847,7 @@ impl<B: Backend> MoonshineStreaming<B> {
         let mut generated_ids: Vec<i32> = Vec::new();
         let mut repeating = false;
         let mut aborted = false;
+        let mut rng = crate::SampleRng::new(0x4d53_5452_4501);
 
         for pos in 0..max_pos {
             if abort.is_some_and(|a| a.fired()) {
@@ -911,8 +915,8 @@ impl<B: Backend> MoonshineStreaming<B> {
 
             let h = layer_norm_no_bias(h, &self.weights.dec_final_norm_w, 1e-5);
             let logits = self.weights.lm_head.forward(h);
-            let next_id = logits.argmax(1).into_scalar();
-            let next_token = format!("{next_id:?}").parse::<i32>().unwrap_or(eos);
+            let logits_host = crate::host_vec(&logits);
+            let next_token = crate::sample_f32(&logits_host, temperature, &mut rng);
 
             if next_token == eos {
                 cur_token = eos;
@@ -1130,7 +1134,33 @@ impl<B: Backend> Session for MoonshineStreaming<B> {
     }
 
     fn native_stream(&mut self) -> Option<&mut dyn StreamSession> {
-        Some(self)
+        Some(self as &mut dyn StreamSession)
+    }
+
+    fn configure_stream(&mut self, ext: &transcribe_core::session::StreamExt) -> Result<(), SessionError> {
+        match ext {
+            transcribe_core::session::StreamExt::MoonshineStreaming(ms) => {
+                let frames = match ms.min_decode_interval_ms {
+                    None | Some(-1) | Some(0) => 0,
+                    Some(v) if v < -1 => {
+                        return Err(SessionError::InvalidArg(format!(
+                            "moonshine_streaming: invalid min_decode_interval_ms {v}"
+                        )));
+                    }
+                    Some(v) => {
+                        let spf = (4 * self.hp.enc_frame_len) as f64;
+                        let frame_ms = spf / 16.0;
+                        ((v as f64) / frame_ms).ceil().max(1.0) as usize
+                    }
+                };
+                self.stream_min_decode_interval_frames = frames;
+                Ok(())
+            }
+            _ => Err(SessionError::Unsupported(format!(
+                "moonshine_streaming: unsupported stream extension {:?}",
+                ext
+            ))),
+        }
     }
 
     fn supports(&self, feature: Feature) -> bool {
@@ -1153,7 +1183,7 @@ impl<B: Backend> Session for MoonshineStreaming<B> {
         };
         let adapted = self.apply_adapter(enc_slice, 0);
         let (cross_k, cross_v) = self.project_cross_kv(&adapted);
-        let (ids, aborted) = self.decode_from_cross_kv(&cross_k, &cross_v, params.max_tokens, params.abort.as_ref())?;
+        let (ids, aborted) = self.decode_from_cross_kv(&cross_k, &cross_v, params.max_tokens, params.temperature, params.abort.as_ref())?;
         let decode_secs = t0.elapsed().as_secs_f64();
         let full = self.decode_tokens_to_text(&ids);
         let mut tr = if full.is_empty() {
@@ -1204,7 +1234,8 @@ impl<B: Backend> StreamSession for MoonshineStreaming<B> {
             self.flush_stable_frames(win_start, win_end, emit_start, emit_end)?;
             self.trim_pcm_buffer();
 
-            if self.stream.t_emitted > self.stream.last_decoded_t {
+            let min_step = self.stream_min_decode_interval_frames.max(1);
+            if self.stream.t_emitted >= self.stream.last_decoded_t + min_step {
                 let cross_k: Vec<Tensor<B, 3>> = self
                     .stream
                     .cross_k_accum
@@ -1217,7 +1248,7 @@ impl<B: Backend> StreamSession for MoonshineStreaming<B> {
                     .iter()
                     .map(|opt| opt.clone().unwrap())
                     .collect();
-                let (ids, _) = self.decode_from_cross_kv(&cross_k, &cross_v, None, None)?;
+                let (ids, _) = self.decode_from_cross_kv(&cross_k, &cross_v, None, 0.0, None)?;
                 self.stream.last_decoded_t = self.stream.t_emitted;
                 let text = self.decode_tokens_to_text(&ids);
                 if text != self.stream.last_text {
@@ -1277,7 +1308,7 @@ impl<B: Backend> StreamSession for MoonshineStreaming<B> {
                     .iter()
                     .map(|opt| opt.clone().unwrap())
                     .collect();
-                let (ids, _) = self.decode_from_cross_kv(&cross_k, &cross_v, None, None)?;
+                let (ids, _) = self.decode_from_cross_kv(&cross_k, &cross_v, None, 0.0, None)?;
                 n_tokens = ids.len();
                 self.decode_tokens_to_text(&ids)
             } else {

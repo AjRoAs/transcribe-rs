@@ -982,6 +982,21 @@ impl<B: Backend> Session for Granite5Ctc<B> {
         };
         let emit_words = !matches!(params.timestamps, TimestampKind::None | TimestampKind::Segment);
         let mut tr = Transcript::new(text.clone());
+        tr.raw_text = Some(raw);
+        if matches!(params.timestamps, TimestampKind::Token | TimestampKind::Auto) {
+            tr.tokens = tokens
+                .iter()
+                .map(|t| transcribe_core::session::Token {
+                    id: t.id,
+                    text: self.tok.decode(&[t.id]),
+                    start: (t.frame as f64 * frame_s).min(clip_secs),
+                    end: ((t.frame + 1) as f64 * frame_s).min(clip_secs),
+                    p: 1.0,
+                    seg_index: Some(0),
+                    word_index: None,
+                })
+                .collect();
+        }
         if !tokens.is_empty() {
             tr.segments.push(Segment {
                 start: seg_start,

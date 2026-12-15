@@ -15,7 +15,7 @@
 //!   window is cut after a long silence, or at its quietest point once it
 //!   reaches `max_window_secs`.
 
-use crate::session::{RunParams, Session, SessionError};
+use crate::session::{RunParams, Session, SessionError, StreamExt};
 
 const SAMPLE_RATE: usize = 16_000;
 /// Energy frame: 20 ms.
@@ -31,11 +31,13 @@ pub struct StreamConfig {
     pub silence_secs: f32,
     /// Use the model's own streaming mode when it has one.
     pub native: bool,
+    /// Optional family-specific streaming extension knobs.
+    pub ext: Option<StreamExt>,
 }
 
 impl Default for StreamConfig {
     fn default() -> Self {
-        StreamConfig { step_secs: 1.0, max_window_secs: 20.0, silence_secs: 0.6, native: true }
+        StreamConfig { step_secs: 1.0, max_window_secs: 20.0, silence_secs: 0.6, native: true, ext: None }
     }
 }
 
@@ -179,6 +181,11 @@ impl Streamer {
     pub fn feed(&mut self, session: &mut dyn Session, pcm: &[f32]) -> Result<Option<StreamUpdate>, SessionError> {
         self.total_samples += pcm.len();
         if self.cfg.native {
+            if !self.native_started {
+                if let Some(ext) = &self.cfg.ext {
+                    session.configure_stream(ext)?;
+                }
+            }
             if let Some(ns) = session.native_stream() {
                 self.native_started = true;
                 let append_only = ns.append_only();

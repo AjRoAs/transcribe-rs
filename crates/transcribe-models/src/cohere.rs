@@ -809,20 +809,122 @@ fn decoder_step<B: Backend>(
     weights.dec_lm.logits(x) + weights.head_bias.clone().unsqueeze::<2>()
 }
 
-fn argmax_last_row<B: Backend>(logits: Tensor<B, 2>) -> i32 {
+/// Lockstep single-token decoder step across `live.len()` sequences.
+#[allow(clippy::too_many_arguments)]
+fn decoder_step_batch<B: Backend>(
+    token_ids: &[i32],
+    n_pasts: &[usize],
+    weights: &CohereWeights<B>,
+    hp: &CohereHParams,
+    self_kvs: &mut [Vec<SelfKv<B>>],
+    cross_kvs: &[Vec<CrossKv<B>>],
+    live: &[usize],
+    dev: &B::Device,
+) -> Tensor<B, 2> {
+    let b = live.len();
+    let dh = hp.dec_hidden;
+    let n_heads = hp.dec_n_heads;
+    let hd = hp.dec_head_dim();
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    let pos_ids: Vec<i32> = n_pasts.iter().map(|&p| p as i32).collect();
+    let pos_idx = Tensor::<B, 1, Int>::from_data(TensorData::new(pos_ids, [b]), dev);
+
+    let tok_emb = weights.dec_lm.embed(token_ids, dev);
+    let pos_emb = weights.dec_pos_enc.clone().select(0, pos_idx);
+    let mut x = layer_norm_2d(
+        tok_emb + pos_emb,
+        &weights.dec_embed_norm_w,
+        &weights.dec_embed_norm_b,
+    );
+
+    for (il, blk) in weights.dec_blocks.iter().enumerate() {
+        // 1. Pre-LN self-attention (batched projections, per-seq KV)
+        {
+            let h = layer_norm_2d(x.clone(), &blk.norm_self_w, &blk.norm_self_b);
+            let q_all = linear_2d(h.clone(), &blk.self_q_w_t, &blk.self_q_b);
+            let k_all = linear_2d(h.clone(), &blk.self_k_w_t, &blk.self_k_b);
+            let v_all = linear_2d(h, &blk.self_v_w_t, &blk.self_v_b);
+            let mut outs = Vec::with_capacity(b);
+            for (bi, &s) in live.iter().enumerate() {
+                let q = q_all
+                    .clone()
+                    .slice([bi..bi + 1, 0..dh])
+                    .reshape([1, n_heads, hd])
+                    .swap_dims(0, 1);
+                let k_new = k_all
+                    .clone()
+                    .slice([bi..bi + 1, 0..dh])
+                    .reshape([1, n_heads, hd])
+                    .swap_dims(0, 1);
+                let v_new = v_all
+                    .clone()
+                    .slice([bi..bi + 1, 0..dh])
+                    .reshape([1, n_heads, hd])
+                    .swap_dims(0, 1);
+                let k_cat = match self_kvs[s][il].k.take() {
+                    Some(prev) => Tensor::cat(vec![prev, k_new], 1),
+                    None => k_new,
+                };
+                let v_cat = match self_kvs[s][il].v.take() {
+                    Some(prev) => Tensor::cat(vec![prev, v_new], 1),
+                    None => v_new,
+                };
+                let scores = q.mm_scaled(k_cat.clone().swap_dims(1, 2), scale);
+                let o = softmax(scores, 2)
+                    .mm(v_cat.clone())
+                    .swap_dims(0, 1)
+                    .reshape([1, dh]);
+                self_kvs[s][il].k = Some(k_cat);
+                self_kvs[s][il].v = Some(v_cat);
+                outs.push(o);
+            }
+            let out = Tensor::cat(outs, 0);
+            x = x + linear_2d(out, &blk.self_out_w_t, &blk.self_out_b);
+        }
+
+        // 2. Pre-LN cross-attention (batched Q/O projections, per-seq cross KV)
+        {
+            let h = layer_norm_2d(x.clone(), &blk.norm_cross_w, &blk.norm_cross_b);
+            let q_all = linear_2d(h, &blk.cross_q_w_t, &blk.cross_q_b);
+            let mut outs = Vec::with_capacity(b);
+            for (bi, &s) in live.iter().enumerate() {
+                let q = q_all
+                    .clone()
+                    .slice([bi..bi + 1, 0..dh])
+                    .reshape([1, n_heads, hd])
+                    .swap_dims(0, 1);
+                let scores = q.mm_scaled(cross_kvs[s][il].k_t.clone(), scale);
+                let o = softmax(scores, 2)
+                    .mm(cross_kvs[s][il].v.clone())
+                    .swap_dims(0, 1)
+                    .reshape([1, dh]);
+                outs.push(o);
+            }
+            let out = Tensor::cat(outs, 0);
+            x = x + linear_2d(out, &blk.cross_out_w_t, &blk.cross_out_b);
+        }
+
+        // 3. Pre-LN FFN (fully batched)
+        {
+            let h = layer_norm_2d(x.clone(), &blk.norm_ff_w, &blk.norm_ff_b);
+            let h = linear_2d(h, &blk.ff_in_w_t, &blk.ff_in_b);
+            let h = if hp.dec_activation == "relu" { relu(h) } else { silu(h) };
+            let h = linear_2d(h, &blk.ff_out_w_t, &blk.ff_out_b);
+            x = x + h;
+        }
+    }
+
+    let x = layer_norm_2d(x, &weights.dec_final_norm_w, &weights.dec_final_norm_b);
+    weights.dec_lm.logits(x) + weights.head_bias.clone().unsqueeze::<2>()
+}
+
+fn sample_last_row<B: Backend>(logits: Tensor<B, 2>, temperature: f32, rng: &mut crate::SampleRng) -> i32 {
     let [n_tok, vocab] = logits.dims();
     let last = logits.slice([(n_tok - 1)..n_tok, 0..vocab]);
     let data = last.to_data();
     let slice = data.as_slice::<f32>().expect("f32 logits");
-    let mut best_i = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &v) in slice.iter().enumerate() {
-        if v > best_v {
-            best_v = v;
-            best_i = i;
-        }
-    }
-    best_i as i32
+    crate::sample_f32(slice, temperature, rng)
 }
 
 pub struct Cohere<B: Backend> {
@@ -1036,7 +1138,8 @@ impl<B: Backend> Session for Cohere<B> {
                     &cross_kv,
                     &self.device,
                 );
-                let mut next_tok = argmax_last_row(logits);
+                let mut rng = crate::SampleRng::new(0x434f_4845_5201);
+                let mut next_tok = sample_last_row(logits, params.temperature, &mut rng);
                 let eos_id = self.hp.eos_token_id;
                 let max_new = params
                     .max_tokens
@@ -1070,7 +1173,7 @@ impl<B: Backend> Session for Cohere<B> {
                         &self.device,
                     );
                     n_past += 1;
-                    next_tok = argmax_last_row(logits);
+                    next_tok = sample_last_row(logits, params.temperature, &mut rng);
                     if next_tok == eos_id {
                         break;
                     }
@@ -1101,6 +1204,165 @@ impl<B: Backend> Session for Cohere<B> {
                     });
                 }
                 transcribe_core::session::partial(Ok(tr), aborted)
+    }
+
+    fn run_batch(
+        &mut self,
+        audios: &[&[f32]],
+        params: &RunParams,
+    ) -> Vec<Result<Transcript, SessionError>> {
+        if audios.is_empty() {
+            return Vec::new();
+        }
+        if audios.len() == 1 {
+            return vec![self.run(audios[0], params)];
+        }
+
+        let lang = params.language.as_deref().unwrap_or("en");
+        let prompt_ids = match self.prompt_ids(lang) {
+            Ok(ids) => ids,
+            Err(e) => return audios.iter().map(|_| Err(SessionError::Other(e.to_string()))).collect(),
+        };
+        let prompt_len = prompt_ids.len();
+        let eos_id = self.hp.eos_token_id;
+        let max_new = params
+            .max_tokens
+            .unwrap_or(GEN_RESERVE)
+            .min(self.hp.dec_max_seq.saturating_sub(prompt_len));
+
+        let n = audios.len();
+        let mut results: Vec<Option<Result<Transcript, SessionError>>> =
+            (0..n).map(|_| None).collect();
+        let mut seq_indices: Vec<usize> = Vec::new();
+        let mut self_kvs: Vec<Vec<SelfKv<B>>> = Vec::new();
+        let mut cross_kvs: Vec<Vec<CrossKv<B>>> = Vec::new();
+        let mut next_toks: Vec<i32> = Vec::new();
+        let mut n_pasts: Vec<usize> = Vec::new();
+        let mut generated: Vec<Vec<i32>> = Vec::new();
+        let mut done: Vec<bool> = Vec::new();
+        let mut rngs: Vec<crate::SampleRng> = Vec::new();
+        let mut t0s: Vec<std::time::Instant> = Vec::new();
+
+        for (idx, audio) in audios.iter().enumerate() {
+            if audio.is_empty() {
+                results[idx] = Some(Ok(Transcript::new(String::new())));
+                continue;
+            }
+            let mel_res = self.mel.compute(audio, None);
+            if self.hp.enc_pos_emb_max_len > 0 {
+                let t_enc_pred = predict_t_enc(mel_res.n_frames, self.hp.enc_subsampling_factor);
+                if t_enc_pred > self.hp.enc_pos_emb_max_len {
+                    results[idx] = Some(Err(SessionError::Other(format!(
+                        "cohere: input too long ({t_enc_pred} encoder frames > max {})",
+                        self.hp.enc_pos_emb_max_len
+                    ))));
+                    continue;
+                }
+            }
+            let t0 = std::time::Instant::now();
+            let enc_out = self.encode(&mel_res);
+            let cross_kv = precompute_cross_kv(&enc_out, &self.weights, &self.hp);
+            let mut self_kv: Vec<SelfKv<B>> = (0..self.hp.dec_n_layers)
+                .map(|_| SelfKv { k: None, v: None })
+                .collect();
+            let logits = decoder_step(
+                &prompt_ids,
+                0,
+                &self.weights,
+                &self.hp,
+                &mut self_kv,
+                &cross_kv,
+                &self.device,
+            );
+            let mut rng = crate::SampleRng::new(0x434f_4845_5202 ^ (idx as u64 + 1));
+            let next = sample_last_row(logits, params.temperature, &mut rng);
+            let mut gen = Vec::new();
+            let is_done = next == eos_id || max_new <= 1;
+            if next != eos_id {
+                gen.push(next);
+            }
+            seq_indices.push(idx);
+            self_kvs.push(self_kv);
+            cross_kvs.push(cross_kv);
+            next_toks.push(next);
+            n_pasts.push(prompt_len);
+            generated.push(gen);
+            done.push(is_done);
+            rngs.push(rng);
+            t0s.push(t0);
+        }
+
+        let mut aborted = false;
+        for _ in 1..max_new {
+            let live: Vec<usize> = (0..seq_indices.len())
+                .filter(|&s| !done[s] && n_pasts[s] + 1 <= self.hp.dec_max_seq)
+                .collect();
+            if live.is_empty() {
+                break;
+            }
+            if params.aborted() {
+                aborted = true;
+                break;
+            }
+            let step_toks: Vec<i32> = live.iter().map(|&s| next_toks[s]).collect();
+            let step_pasts: Vec<usize> = live.iter().map(|&s| n_pasts[s]).collect();
+            let logits = decoder_step_batch(
+                &step_toks,
+                &step_pasts,
+                &self.weights,
+                &self.hp,
+                &mut self_kvs,
+                &cross_kvs,
+                &live,
+                &self.device,
+            );
+            let [b_act, vocab] = logits.dims();
+            let data = crate::host_vec(&logits);
+            debug_assert_eq!(b_act, live.len());
+            for (bi, &s) in live.iter().enumerate() {
+                n_pasts[s] += 1;
+                let row = &data[bi * vocab..(bi + 1) * vocab];
+                let next = crate::sample_f32(row, params.temperature, &mut rngs[s]);
+                next_toks[s] = next;
+                if next == eos_id {
+                    done[s] = true;
+                    continue;
+                }
+                generated[s].push(next);
+                if stop_on_repetition(&generated[s]) {
+                    done[s] = true;
+                }
+            }
+        }
+
+        for (s, &idx) in seq_indices.iter().enumerate() {
+            let n_gen = generated[s].len();
+            let mut full = self.tok.decode(&generated[s]);
+            if full.starts_with(' ') {
+                full.remove(0);
+            }
+            let mut tr = Transcript::new(full.clone());
+            tr.language = Some(lang.to_string());
+            tr.decode_secs = t0s[s].elapsed().as_secs_f64();
+            if tr.decode_secs > 0.0 {
+                tr.tokens_per_second = n_gen as f64 / tr.decode_secs;
+            }
+            if !full.is_empty() {
+                tr.segments.push(Segment {
+                    start: 0.0,
+                    end: 0.0,
+                    text: full,
+                    words: Vec::new(),
+                    speaker: None,
+                });
+            }
+            results[idx] = Some(transcribe_core::session::partial(Ok(tr), aborted));
+        }
+
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Ok(Transcript::new(String::new()))))
+            .collect()
     }
 }
 

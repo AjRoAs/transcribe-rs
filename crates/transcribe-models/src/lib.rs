@@ -330,3 +330,113 @@ fn load_arch<B: Backend>(gguf: &GgufFile, arch: &str) -> Result<Box<dyn Session>
         other => Err(SessionError::UnknownArch(other.to_string())),
     }
 }
+
+/// Deterministic xorshift64 PRNG for temperature sampling across AR decoders.
+pub(crate) struct SampleRng(u64);
+
+impl SampleRng {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+    }
+
+    pub(crate) fn next_f64(&mut self) -> f64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        (x >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+/// Argmax when `temperature <= 0.0`, otherwise categorical sampling from
+/// `softmax(logits / temperature)`.
+pub(crate) fn sample_f32(logits: &[f32], temperature: f32, rng: &mut SampleRng) -> i32 {
+    if temperature <= 0.0 {
+        return qwen3_asr::argmax_f32(logits);
+    }
+    let mut max_l = f32::NEG_INFINITY;
+    for &l in logits {
+        if l.is_finite() && l > max_l {
+            max_l = l;
+        }
+    }
+    if !max_l.is_finite() {
+        return 0;
+    }
+    let inv_t = 1.0 / (temperature as f64);
+    let mut sum = 0.0f64;
+    for &l in logits {
+        if l.is_finite() {
+            sum += ((l - max_l) as f64 * inv_t).exp();
+        }
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        return qwen3_asr::argmax_f32(logits);
+    }
+    let r = rng.next_f64() * sum;
+    let mut acc = 0.0f64;
+    for (i, &l) in logits.iter().enumerate() {
+        if l.is_finite() {
+            acc += ((l - max_l) as f64 * inv_t).exp();
+            if acc >= r {
+                return i as i32;
+            }
+        }
+    }
+    logits.len().saturating_sub(1) as i32
+}
+
+/// Prompt-lookup / n-gram speculative drafter (greedy-equivalent).
+/// Matches the longest suffix of `history` (3-, 2-, or 1-gram) against an
+/// earlier occurrence in `history` and copies up to `max_drafts` following
+/// tokens. Returns empty when no match exists so unmatched steps pay zero
+/// verification overhead.
+pub(crate) fn draft_ngram(history: &[i32], max_drafts: usize) -> Vec<i32> {
+    if max_drafts == 0 || history.len() < 2 {
+        return Vec::new();
+    }
+    let max_n = 3.min(history.len() - 1);
+    for n in (1..=max_n).rev() {
+        let needle = &history[history.len() - n..];
+        let search_end = history.len() - n;
+        for start in (0..search_end).rev() {
+            if &history[start..start + n] == needle {
+                let follow_start = start + n;
+                let avail = (history.len() - follow_start).min(max_drafts);
+                if avail > 0 {
+                    return history[follow_start..follow_start + avail].to_vec();
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+
+    #[test]
+    fn sample_f32_greedy_and_temperature() {
+        let logits = [0.1f32, 2.0, 1.9, -3.0];
+        let mut rng = SampleRng::new(42);
+        assert_eq!(sample_f32(&logits, 0.0, &mut rng), 1);
+        let mut counts = [0usize; 4];
+        for _ in 0..400 {
+            let id = sample_f32(&logits, 1.0, &mut rng) as usize;
+            counts[id] += 1;
+        }
+        assert!(counts[1] > 50 && counts[2] > 50, "counts={counts:?}");
+        assert!(counts[1] + counts[2] > counts[0] + counts[3]);
+    }
+
+    #[test]
+    fn draft_ngram_matches_longest_recent_suffix() {
+        assert!(draft_ngram(&[1], 4).is_empty());
+        assert!(draft_ngram(&[1, 2, 3], 4).is_empty());
+        assert_eq!(draft_ngram(&[1, 2, 3, 4, 5, 6, 2, 3], 3), vec![4, 5, 6]);
+        assert_eq!(draft_ngram(&[1, 2, 3, 4, 5, 6, 2, 3], 2), vec![4, 5]);
+        assert_eq!(draft_ngram(&[7, 8, 10, 7, 8, 20, 7, 8], 1), vec![20]);
+    }
+}

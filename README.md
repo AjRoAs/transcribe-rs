@@ -41,7 +41,9 @@ python scripts/convert-wav2vec2.py path/to/hf-checkpoint-dir models/wav2vec2-bas
 ./target/release/transcribe -m models/wav2vec2-base-960h-F16.gguf --gpu audio.wav
 ```
 
-Both layouts are covered and match PyTorch (`transformers`) on the tested clips: `facebook/wav2vec2-base-960h` (group-norm front end, post-LN) and `facebook/wav2vec2-large-960h-lv60-self` (layer-norm front end, pre-LN). Audio is processed in 30 s chunks. The converter folds the weight-normalized positional conv; it needs `numpy safetensors gguf` (and `torch` for `.bin` checkpoints).
+Both layouts are covered and match PyTorch (`transformers`) on the tested clips: `facebook/wav2vec2-base-960h` (group-norm front end, post-LN) and `facebook/wav2vec2-large-960h-lv60-self` (layer-norm front end, pre-LN).
+
+**Meta omniASR CTC** (1,600+ languages) runs through the same family from its `Wav2Vec2ForCTC` conversions (e.g. `aadel4/omniASR-CTC-300M-v2`, `-1B`): character vocabulary with a space word delimiter, which the converter reads from `tokenizer_config.json`. `omniASR-CTC-300M-v2` matches `transformers` EXACT on 11 clips in 10 languages (`scripts/verify/oracle.py w2v`). Audio is processed in 30 s chunks. The converter folds the weight-normalized positional conv; it needs `numpy safetensors gguf` (and `torch` for `.bin` checkpoints).
 
 ## Newer open ASR models (Open ASR Leaderboard)
 
@@ -59,9 +61,16 @@ Both run on existing families; only the checkpoint conversion is new. Checked ag
 
 ## Batching, KV precision, C API
 
-- `transcribe asr --batch N` / `Session::run_batch`: the shared-LLM-decoder families (Qwen3-ASR, FunASR-nano, canary-qwen, MOSS, Granite) decode the clips in lockstep, so a step for N clips reads the weights once (4 clips: ~1.5-2x less decode time); the rest run one by one.
+- `transcribe asr --batch N` / `Session::run_batch`: the autoregressive families (Qwen3-ASR, FunASR-nano, canary-qwen, MOSS, Granite, Voxtral, Whisper, Canary, Cohere, Cohere v2, Moonshine) decode the clips in lockstep, so a step for N clips reads the weights once (4 clips: ~1.5-2x less decode time); the rest run one by one.
+- `--temperature T` samples every autoregressive decoder (seeded, deterministic; 0 = greedy). `--tokens` prints per-token rows where the family has frame timing; `Transcript::raw_text` keeps the text before special-tag cleanup.
 - `--kv-type auto|f32|f16`: decoder KV cache precision; `auto` is f16 for quantized weights (transcribe.cpp's rule).
-- `crates/transcribe-capi` builds `libtranscribe.{so,a}` implementing a drop-in subset of transcribe.cpp's `transcribe.h` (open/close, run, run_batch, segments/words, abort callback, timings, feature probes); compile C against `crates/transcribe-capi/include/transcribe.h`. Streaming, tokens, devices and family extensions are not exported yet (missing symbols fail at link time).
+- `crates/transcribe-capi` builds `libtranscribe.{so,a}`, a drop-in for transcribe.cpp's C API: all 171 functions declared in `include/transcribe.h` and `include/transcribe/*.h` link (devices and backend mask, open/close, run, run_batch, segments/words/tokens/speaker segments, raw text, streaming, abort, logging, timings, capabilities, limits, tokenize, family extensions for whisper/parakeet/voxtral_realtime/moonshine_streaming/sortformer/nemotron3_diar, and the VAD / diarize / langid / turn roles). `crates/transcribe-capi/tests/c/smoke.c` is a C client that exercises it end to end:
+  ```bash
+  cargo build --release -p transcribe-capi
+  gcc -Icrates/transcribe-capi/include crates/transcribe-capi/tests/c/smoke.c -Ltarget/release -ltranscribe -lm -o smoke
+  LD_LIBRARY_PATH=target/release ./smoke models/whisper-tiny-F16.gguf audio.wav
+  ```
+  Static build: backends are compiled in, so `transcribe_init_backends*` only fix the allowed mask. `transcribe_session_get_limits` reports the decoder context (`effective_n_ctx`) but not `max_audio_ms` / `max_kv_bytes` (0).
 
 ## Quantize
 
@@ -185,7 +194,8 @@ Training runs on the CPU autodiff backend with Adam, on the linears selected by 
 | Loss | Families |
 |---|---|
 | Teacher-forced cross-entropy (decoder) | `whisper`, `qwen3_asr`, `funasr_nano`, `canary_qwen`, `moss`, `granite`, `voxtral`, `canary`, `cohere_asr`, `cohere_v2`, `moonshine`, `moonshine_streaming` |
+| Frame-aligned cross-entropy (one token per audio frame: `[STREAMING_WORD]` + word tokens where a word starts, `[STREAMING_PAD]` elsewhere; word starts spread over the voiced span by character offset) | `voxtral_realtime` |
 | CTC | `wav2vec2`, `medasr`, `sensevoice`, `granite_speech5_ctc`, `granite_speech_nar` (over the editor, EOS as blank), `parakeet`/`gigaam` CTC heads |
 | Transducer (TDT / RNN-T), host decoder frozen, encoder trained | `parakeet`, `gigaam` |
 
-Not trainable: `voxtral_realtime` (its targets are frame-aligned token streams), the VAD / turn / language-ID / diarization models (they need frame or speaker labels, or have no `FastLinear` layers); adapters still load on all of them.
+Not trainable: the VAD / turn / language-ID / diarization models (they need frame or speaker labels, or have no `FastLinear` layers); adapters still load on all of them.

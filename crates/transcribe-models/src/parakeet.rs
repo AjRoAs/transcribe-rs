@@ -1381,6 +1381,10 @@ pub struct Parakeet<B: Backend> {
     vad_head: Option<VadHeadWeights<B>>,
     decoder: HostDecoderWeights,
     stream: Option<StreamingState<B>>,
+    stream_att_context_right: Option<i32>,
+    /// Buffered streaming window `(left_samples, chunk_samples, right_samples)`.
+    stream_buffered_samples: Option<(usize, usize, usize)>,
+    stream_buffered_pos: usize,
 }
 
 impl<B: Backend> Parakeet<B> {
@@ -1630,6 +1634,9 @@ impl<B: Backend> Parakeet<B> {
             vad_head,
             decoder,
             stream: None,
+            stream_att_context_right: None,
+            stream_buffered_samples: None,
+            stream_buffered_pos: 0,
         })
     }
 
@@ -2061,6 +2068,8 @@ impl<B: Backend> Parakeet<B> {
 
     fn build_transcript(&self, tokens: &[TdtToken], params: &RunParams, time_offset_s: f64) -> Transcript {
         let frame_s = self.hp.frame_seconds();
+        let all_ids: Vec<i32> = tokens.iter().map(|t| t.id).collect();
+        let raw_text = self.tok.decode(&all_ids);
         // keep_special_tags: language tags and <unk> stay in the result.
         let keep = params.keep_special_tags;
         let tokens: Vec<&TdtToken> = tokens.iter().filter(|t| keep || self.is_public(t.id)).collect();
@@ -2116,9 +2125,28 @@ impl<B: Backend> Parakeet<B> {
             }]
         };
 
+        let token_rows: Vec<transcribe_core::session::Token> =
+            if matches!(params.timestamps, TimestampKind::Token | TimestampKind::Auto) {
+                tokens
+                    .iter()
+                    .map(|t| transcribe_core::session::Token {
+                        id: t.id,
+                        text: self.tok.decode(&[t.id]),
+                        start: time_offset_s + t.step_at_emit as f64 * frame_s,
+                        end: time_offset_s + (t.step_at_emit + t.duration_frames.max(1)) as f64 * frame_s,
+                        p: 1.0,
+                        seg_index: Some(0),
+                        word_index: None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         Transcript {
             text,
+            raw_text: Some(raw_text),
             segments,
+            tokens: token_rows,
             language: params.language.clone(),
             tokens_per_second: 0.0,
             decode_secs: 0.0,
@@ -2327,10 +2355,75 @@ impl<B: Backend> Session for Parakeet<B> {
         "parakeet"
     }
 
-    /// Cache-aware (chunked) variants emit tokens as audio arrives; the
-    /// others would only buffer, so they stream through the windowed mode.
+    /// Cache-aware (chunked) variants emit tokens as audio arrives; buffered
+    /// streaming also activates when configured via `ParakeetBufferedStreamExt`.
     fn native_stream(&mut self) -> Option<&mut dyn StreamSession> {
-        (self.hp.enc_att_context_style == AttContextStyle::ChunkedLimited).then_some(self as &mut dyn StreamSession)
+        (self.hp.enc_att_context_style == AttContextStyle::ChunkedLimited
+            || self.stream_buffered_samples.is_some())
+            .then_some(self as &mut dyn StreamSession)
+    }
+
+    fn configure_stream(&mut self, ext: &transcribe_core::session::StreamExt) -> Result<(), SessionError> {
+        match ext {
+            transcribe_core::session::StreamExt::Parakeet(pk) => {
+                if self.hp.enc_att_context_style != AttContextStyle::ChunkedLimited {
+                    return Err(SessionError::Unsupported(
+                        "parakeet: att_context_right extension requires a cache-aware streaming model".into(),
+                    ));
+                }
+                match pk.att_context_right {
+                    None | Some(-1) => {
+                        self.stream_att_context_right = None;
+                        Ok(())
+                    }
+                    Some(v) if v < -1 => Err(SessionError::InvalidArg(format!(
+                        "parakeet: invalid att_context_right {v}"
+                    ))),
+                    Some(v) => {
+                        let ok = self.hp.enc_att_context_size_choices.iter().any(|&(_, r)| r == v)
+                            || v == self.hp.enc_att_context_right;
+                        if !ok {
+                            return Err(SessionError::InvalidArg(format!(
+                                "parakeet: att_context_right {v} not in model choices {:?}",
+                                self.hp.enc_att_context_size_choices
+                            )));
+                        }
+                        self.stream_att_context_right = Some(v);
+                        Ok(())
+                    }
+                }
+            }
+            transcribe_core::session::StreamExt::ParakeetBuffered(pb) => {
+                let frame_ms = (self.hp.enc_subsampling_factor * self.hp.fe_hop_length * 1000)
+                    / self.hp.fe_sample_rate.max(1);
+                let frame_ms = frame_ms.max(1) as i32;
+                let parse = |val: Option<i32>, default_ms: i32, allow_zero: bool, name: &str| -> Result<i32, SessionError> {
+                    match val {
+                        None | Some(-1) => Ok(default_ms),
+                        Some(v) if v < -1 => Err(SessionError::InvalidArg(format!("parakeet: invalid {name} {v}"))),
+                        Some(0) if !allow_zero => Err(SessionError::InvalidArg(format!("parakeet: {name} must be >= {frame_ms} ms"))),
+                        Some(v) if v % frame_ms != 0 => Err(SessionError::InvalidArg(format!("parakeet: {name} {v} ms must be a multiple of {frame_ms} ms"))),
+                        Some(v) => Ok(v),
+                    }
+                };
+                let left_ms = parse(pb.left_ms, 5600, true, "left_ms")?;
+                let chunk_ms = parse(pb.chunk_ms, 1040, false, "chunk_ms")?;
+                let right_ms = parse(pb.right_ms, 1040, true, "right_ms")?;
+                if left_ms + chunk_ms + right_ms > 120_000 {
+                    return Err(SessionError::InvalidArg(format!(
+                        "parakeet: buffered window ({left_ms}+{chunk_ms}+{right_ms} ms) exceeds 120000 ms"
+                    )));
+                }
+                let to_samples = |ms: i32| (ms as usize) * self.hp.fe_sample_rate / 1000;
+                self.stream_buffered_samples = Some((to_samples(left_ms), to_samples(chunk_ms), to_samples(right_ms)));
+                self.stream_buffered_pos = 0;
+                Ok(())
+            }
+            _ => Err(SessionError::Unsupported(format!(
+                "parakeet: unsupported stream extension {:?}",
+                ext
+            ))),
+        }
     }
 
     fn supports(&self, feature: Feature) -> bool {
@@ -2400,7 +2493,9 @@ impl<B: Backend> Session for Parakeet<B> {
                 let decode_secs = t0.elapsed().as_secs_f64();
                 let tr = Transcript {
                     text: all_text.join(" "),
+                    raw_text: None,
                     segments: all_segments,
+                    tokens: Vec::new(),
                     language: params.language.clone(),
                     tokens_per_second: if decode_secs > 0.0 {
                         total_tokens as f64 / decode_secs
@@ -2436,10 +2531,44 @@ impl<B: Backend> StreamSession for Parakeet<B> {
         self.stream.as_mut().unwrap().pcm_buf.extend_from_slice(audio);
 
         if self.hp.enc_att_context_style != AttContextStyle::ChunkedLimited {
+            if let Some((left_s, chunk_s, right_s)) = self.stream_buffered_samples {
+                let mut emitted = false;
+                loop {
+                    let buf_len = self.stream.as_ref().unwrap().pcm_buf.len();
+                    let commit_start = self.stream_buffered_pos;
+                    let commit_end = commit_start + chunk_s;
+                    if buf_len < commit_end + right_s {
+                        break;
+                    }
+                    let win_start = commit_start.saturating_sub(left_s);
+                    let win_end = (commit_end + right_s).min(buf_len);
+                    let slice = self.stream.as_ref().unwrap().pcm_buf[win_start..win_end].to_vec();
+                    let (enc_out, t_enc) = self.encode_offline(&slice, None)?;
+                    let toks = self.decode_encoder_out(&enc_out, t_enc, None)?;
+                    let spf = self.hp.enc_subsampling_factor * self.hp.fe_hop_length;
+                    let lo_f = (commit_start - win_start) / spf;
+                    let hi_f = (commit_end - win_start) / spf;
+                    let base_f = win_start / spf;
+                    for mut tk in toks {
+                        if tk.step_at_emit >= lo_f && tk.step_at_emit < hi_f {
+                            tk.step_at_emit += base_f;
+                            self.stream.as_mut().unwrap().emitted_tokens.push(tk);
+                            emitted = true;
+                        }
+                    }
+                    self.stream_buffered_pos = commit_end;
+                }
+                if !emitted {
+                    return Ok(None);
+                }
+                let ids: Vec<i32> = self.stream.as_ref().unwrap().emitted_tokens.iter().map(|t| t.id).collect();
+                return Ok(Some(self.public_text(&ids)));
+            }
             return Ok(None);
         }
 
-        let chunk_enc_frames = (self.hp.enc_att_context_right + 1).max(1) as usize;
+        let right_ctx = self.stream_att_context_right.unwrap_or(self.hp.enc_att_context_right);
+        let chunk_enc_frames = (right_ctx + 1).max(1) as usize;
         let chunk_mel_frames = chunk_enc_frames * self.hp.enc_subsampling_factor;
         let chunk_samples = chunk_mel_frames * self.hp.fe_hop_length;
 
@@ -2503,6 +2632,27 @@ impl<B: Backend> StreamSession for Parakeet<B> {
             return Ok(Transcript::new(String::new()));
         };
         if self.hp.enc_att_context_style != AttContextStyle::ChunkedLimited {
+            if let Some((left_s, _chunk_s, _right_s)) = self.stream_buffered_samples {
+                let commit_start = self.stream_buffered_pos;
+                let buf_len = st.pcm_buf.len();
+                let mut emitted = st.emitted_tokens;
+                if commit_start < buf_len {
+                    let win_start = commit_start.saturating_sub(left_s);
+                    let (enc_out, t_enc) = self.encode_offline(&st.pcm_buf[win_start..buf_len], None)?;
+                    let toks = self.decode_encoder_out(&enc_out, t_enc, None)?;
+                    let spf = self.hp.enc_subsampling_factor * self.hp.fe_hop_length;
+                    let lo_f = (commit_start - win_start) / spf;
+                    let base_f = win_start / spf;
+                    for mut tk in toks {
+                        if tk.step_at_emit >= lo_f {
+                            tk.step_at_emit += base_f;
+                            emitted.push(tk);
+                        }
+                    }
+                }
+                self.stream_buffered_pos = 0;
+                return Ok(self.build_transcript(&emitted, &RunParams::default(), 0.0));
+            }
             return self.run(&st.pcm_buf, &RunParams::default());
         }
         self.stream = Some(st);

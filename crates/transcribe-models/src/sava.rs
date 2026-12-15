@@ -1158,7 +1158,9 @@ impl<B: Backend> Session for Sava<B> {
                 );
                 Ok(Transcript {
                     text,
+                    raw_text: None,
                     segments,
+                    tokens: Vec::new(),
                     language: None,
                     tokens_per_second: 0.0,
                     decode_secs: 0.0,

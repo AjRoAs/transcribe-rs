@@ -1691,9 +1691,30 @@ impl<B: Backend> Session for Gigaam<B> {
                     words,
                     speaker: None,
                 };
+                let token_rows: Vec<transcribe_core::session::Token> =
+                    if matches!(params.timestamps, transcribe_core::session::TimestampKind::Token | transcribe_core::session::TimestampKind::Auto) {
+                        tokens
+                            .iter()
+                            .zip(frames.iter())
+                            .enumerate()
+                            .map(|(wi, (&tok_id, &f))| transcribe_core::session::Token {
+                                id: tok_id,
+                                text: self.tok.decode(&[tok_id]),
+                                start: f as f64 * sec_per_frame,
+                                end: (f + 1) as f64 * sec_per_frame,
+                                p: 1.0,
+                                seg_index: Some(0),
+                                word_index: Some(wi),
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 Ok(Transcript {
                     text,
+                    raw_text: None,
                     segments: if n_tokens > 0 { vec![seg] } else { Vec::new() },
+                    tokens: token_rows,
                     language: params.language.clone(),
                     tokens_per_second: 0.0,
                     decode_secs: 0.0,

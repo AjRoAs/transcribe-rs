@@ -816,6 +816,7 @@ impl<B: Backend> Moonshine<B> {
         &self,
         enc_out: Tensor<B, 2>,
         max_tokens_override: Option<usize>,
+        temperature: f32,
         abort: Option<&transcribe_core::session::AbortHook>,
     ) -> Result<(Vec<i32>, bool), SessionError> {
         let enc_out = crate::to_backend::<2, B, Cpu>(enc_out, &self.dec_device);
@@ -858,6 +859,7 @@ impl<B: Backend> Moonshine<B> {
         let mut generated_ids: Vec<i32> = Vec::new();
         let mut repeating = false;
         let mut aborted = false;
+        let mut rng = crate::SampleRng::new(0x4d4f_4f4e_5301);
 
         for pos in 0..max_pos {
             if abort.is_some_and(|a| a.fired()) {
@@ -927,8 +929,8 @@ impl<B: Backend> Moonshine<B> {
 
             let h = layer_norm_no_bias(h, &self.weights.dec_final_norm_w, 1e-5);
             let logits = self.weights.lm_head_t.forward(h);
-            let next_id = logits.argmax(1).into_scalar();
-            let next_token = format!("{next_id:?}").parse::<i32>().unwrap_or(eos);
+            let logits_host = crate::host_vec(&logits);
+            let next_token = crate::sample_f32(&logits_host, temperature, &mut rng);
 
             if next_token == eos {
                 cur_token = eos;
@@ -956,6 +958,7 @@ impl<B: Backend> Moonshine<B> {
         &self,
         enc_outs: Vec<Tensor<B, 2>>,
         max_tokens_override: Option<usize>,
+        temperature: f32,
         abort: Option<&transcribe_core::session::AbortHook>,
     ) -> Vec<(Vec<i32>, bool)> {
         let n_seq = enc_outs.len();
@@ -1007,6 +1010,9 @@ impl<B: Backend> Moonshine<B> {
         };
         let eos = self.hp.eos_token_id;
         let mut cur_tokens = vec![self.hp.decoder_start_token_id; n_seq];
+        let mut rngs: Vec<crate::SampleRng> = (0..n_seq)
+            .map(|i| crate::SampleRng::new(0x4d4f_4f4e_5302 ^ (i as u64 + 1)))
+            .collect();
         let mut generated: Vec<Vec<i32>> = vec![Vec::new(); n_seq];
         let mut repeating = vec![false; n_seq];
         let mut aborted = vec![false; n_seq];
@@ -1107,13 +1113,7 @@ impl<B: Backend> Moonshine<B> {
             let mut next_active = Vec::with_capacity(nb);
             for (bi, &s) in active.iter().enumerate() {
                 let row = &logits_host[bi * vocab..(bi + 1) * vocab];
-                let next_token = row
-                    .iter()
-                    .enumerate()
-                    .fold((0usize, f32::NEG_INFINITY), |best, (i, &v)| {
-                        if v > best.1 { (i, v) } else { best }
-                    })
-                    .0 as i32;
+                let next_token = crate::sample_f32(row, temperature, &mut rngs[s]);
                 if next_token == eos {
                     cur_tokens[s] = eos;
                     continue;
@@ -1283,7 +1283,7 @@ impl<B: Backend> Session for Moonshine<B> {
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
         let t0 = std::time::Instant::now();
         let enc_out = self.encode(audio)?;
-        let (ids, aborted) = self.decode_greedy(enc_out, params.max_tokens, params.abort.as_ref())?;
+        let (ids, aborted) = self.decode_greedy(enc_out, params.max_tokens, params.temperature, params.abort.as_ref())?;
         let decode_secs = t0.elapsed().as_secs_f64();
         let mut tr = if ids.is_empty() {
             Transcript::new(String::new())
@@ -1331,7 +1331,7 @@ impl<B: Backend> Session for Moonshine<B> {
                 Err(e) => slots[i] = Some(Err(e)),
             }
         }
-        let decoded = self.decode_greedy_batch(enc_outs, params.max_tokens, params.abort.as_ref());
+        let decoded = self.decode_greedy_batch(enc_outs, params.max_tokens, params.temperature, params.abort.as_ref());
         let decode_secs = t0.elapsed().as_secs_f64();
         for (i, (ids, aborted)) in ok_indices.into_iter().zip(decoded) {
             let mut tr = if ids.is_empty() {

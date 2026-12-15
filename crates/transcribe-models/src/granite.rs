@@ -813,7 +813,7 @@ impl<B: Backend> Session for Granite<B> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let eos = self.eos_id;
         let mult = self.hparams.dec_embedding_multiplier;
-        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.decoder, prepared, mult, &|t| t == eos, params.abort.as_ref(), &self.device);
+        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.decoder, prepared, mult, params.temperature, params.spec_drafts, &|t| t == eos, params.abort.as_ref(), &self.device);
         done.into_iter()
             .map(|r| {
                 let (seq, (clip_secs, t0)) = r?;
@@ -949,7 +949,9 @@ impl<B: Backend> Granite<B> {
         let hp = &self.hparams;
         let h = crate::qwen3_asr::embed_prompt(&self.decoder, &pieces, hp.dec_embedding_multiplier, &self.device);
         let mut kv = crate::qwen3_asr::KvCache::new(hp.dec_n_layers);
-        let next_tok = crate::qwen3_asr::argmax_f32(&self.decoder.forward_last_logits(h, 0, &mut kv, &self.device)?);
+        let logits = self.decoder.forward_last_logits(h, 0, &mut kv, &self.device)?;
+        let mut rng = crate::SampleRng::new(0x4752_414e_4901);
+        let next_tok = crate::sample_f32(&logits, params.temperature, &mut rng);
 
         let max_gen = params
             .max_tokens

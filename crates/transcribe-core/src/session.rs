@@ -62,6 +62,109 @@ pub enum TranscriptStyle {
     Clean,
 }
 
+/// How an initial prompt composes with `condition_on_prev` on long-form Whisper runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhisperPromptCondition {
+    #[default]
+    FirstSegment,
+    AllSegments,
+}
+
+/// Whisper-specific run options (mirrors `transcribe_whisper_run_ext`).
+#[derive(Debug, Clone)]
+pub struct WhisperRunExt {
+    /// Pre-tokenized initial prompt (takes precedence over `RunParams::prompt`).
+    pub prompt_tokens: Option<Vec<i32>>,
+    /// How the initial prompt composes with `condition_on_prev`.
+    pub prompt_condition: WhisperPromptCondition,
+    /// Cap for carried previous context tokens (`None` = default 223).
+    pub max_prev_context_tokens: Option<usize>,
+    /// Temperature fallback step (default 0.2; 0.0 disables fallback).
+    pub temperature_inc: f32,
+    /// Compression ratio fallback threshold (default 2.4; `+INF` disables).
+    pub compression_ratio_thold: f32,
+    /// Avg logprob fallback threshold (default -1.0; `-INF` disables).
+    pub logprob_thold: f32,
+    /// No-speech probability threshold (default 0.6; `+INF` disables).
+    pub no_speech_thold: f32,
+    /// Sampler seed when temperature > 0 (`0` = default seed).
+    pub seed: u32,
+    /// Max initial timestamp in seconds (default 1.0).
+    pub max_initial_timestamp: f32,
+}
+
+impl Default for WhisperRunExt {
+    fn default() -> Self {
+        Self {
+            prompt_tokens: None,
+            prompt_condition: WhisperPromptCondition::FirstSegment,
+            max_prev_context_tokens: None,
+            temperature_inc: 0.2,
+            compression_ratio_thold: 2.4,
+            logprob_thold: -1.0,
+            no_speech_thold: 0.6,
+            seed: 0,
+            max_initial_timestamp: 1.0,
+        }
+    }
+}
+
+/// Per-chunk Whisper observability (mirrors `transcribe_whisper_chunk_trace`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WhisperChunkTrace {
+    pub t0_ms: i64,
+    pub t1_ms: i64,
+    pub temperature_used: f32,
+    pub compression_ratio: f32,
+    pub avg_logprob: f32,
+    pub no_speech_prob: f32,
+    pub no_speech_triggered: bool,
+    pub n_fallbacks: i32,
+}
+
+/// Cache-aware Parakeet streaming options (`transcribe_parakeet_stream_ext`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ParakeetStreamExt {
+    /// Right-context lookahead in encoder frames (`None` or `-1` = model default).
+    pub att_context_right: Option<i32>,
+}
+
+/// Buffered Parakeet streaming options (`transcribe_parakeet_buffered_stream_ext`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ParakeetBufferedStreamExt {
+    /// Left context in ms (`None` or `-1` = model default).
+    pub left_ms: Option<i32>,
+    /// Chunk step in ms (`None` or `-1` = model default).
+    pub chunk_ms: Option<i32>,
+    /// Right lookahead in ms (`None` or `-1` = model default).
+    pub right_ms: Option<i32>,
+}
+
+/// Voxtral Realtime streaming options (`transcribe_voxtral_realtime_stream_ext`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VoxtralRealtimeStreamExt {
+    /// Transcription delay in 80 ms tokens (`1..=15` or `30`; `None` or `-1` = default).
+    pub num_delay_tokens: Option<i32>,
+    /// Minimum audio-time interval (ms) between tentative decodes (`None` or `-1` = default).
+    pub min_decode_interval_ms: Option<i32>,
+}
+
+/// Moonshine Streaming options (`transcribe_moonshine_streaming_stream_ext`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MoonshineStreamingStreamExt {
+    /// Minimum audio-time interval (ms) between tentative decodes (`None` or `-1` = default).
+    pub min_decode_interval_ms: Option<i32>,
+}
+
+/// Family-specific streaming extension knobs.
+#[derive(Debug, Clone, Copy)]
+pub enum StreamExt {
+    Parakeet(ParakeetStreamExt),
+    ParakeetBuffered(ParakeetBufferedStreamExt),
+    VoxtralRealtime(VoxtralRealtimeStreamExt),
+    MoonshineStreaming(MoonshineStreamingStreamExt),
+}
+
 /// Per-run decoding options (mirrors `transcribe_run_params`).
 #[derive(Debug, Clone)]
 pub struct RunParams {
@@ -108,6 +211,8 @@ pub struct RunParams {
     /// `<|...|>` tags) in the text instead of stripping them.
     pub keep_special_tags: bool,
     pub transcript_style: TranscriptStyle,
+    /// Whisper-specific run options (`whisper.h`).
+    pub whisper: Option<WhisperRunExt>,
 }
 
 /// A cancellation callback (`transcribe_abort_callback`).
@@ -155,6 +260,7 @@ impl Default for RunParams {
             target_language: None,
             keep_special_tags: false,
             transcript_style: TranscriptStyle::Default,
+            whisper: None,
         }
     }
 }
@@ -165,6 +271,18 @@ pub struct Word {
     pub start: f64,
     pub end: f64,
     pub text: String,
+}
+
+/// One decoded token with timing (mirrors `transcribe_token`).
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub id: i32,
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    pub p: f32,
+    pub seg_index: Option<usize>,
+    pub word_index: Option<usize>,
 }
 
 /// One VAD speech segment (sample indices at 16 kHz).
@@ -226,7 +344,12 @@ pub struct Segment {
 pub struct Transcript {
     /// Clean full text (segments joined).
     pub text: String,
+    /// Pre-cleanup raw decoded text (includes special tags / chat envelope
+    /// when different from `text`; `None` falls back to `text` via [`Self::raw_text`]).
+    pub raw_text: Option<String>,
     pub segments: Vec<Segment>,
+    /// Token-level rows when `TimestampKind::Token` / `Auto` is populated.
+    pub tokens: Vec<Token>,
     /// Detected/requested language (whisper langid, etc.).
     pub language: Option<String>,
     /// Decode throughput: tokens per second.
@@ -239,11 +362,18 @@ impl Transcript {
     pub fn new(text: String) -> Transcript {
         Transcript {
             text,
+            raw_text: None,
             segments: Vec::new(),
+            tokens: Vec::new(),
             language: None,
             tokens_per_second: 0.0,
             decode_secs: 0.0,
         }
+    }
+
+    /// Pre-cleanup raw text, falling back to `self.text` when identical.
+    pub fn raw_text(&self) -> &str {
+        self.raw_text.as_deref().unwrap_or(&self.text)
     }
 }
 
@@ -321,6 +451,28 @@ pub trait Session: Send {
     /// [`crate::stream::Streamer`]'s windowed mode.
     fn native_stream(&mut self) -> Option<&mut dyn StreamSession> {
         None
+    }
+    /// Diarization operating point for the next `diarize` call
+    /// (transcribe.cpp's `*_diarize_ext.preset`): 0 keeps the GGUF-shipped
+    /// configuration, other values are the family's named latency presets.
+    fn set_diarize_preset(&mut self, preset: u32) -> Result<(), SessionError> {
+        if preset == 0 {
+            Ok(())
+        } else {
+            Err(SessionError::Unsupported(format!("{}: no diarization presets", self.arch())))
+        }
+    }
+    /// Configure family-specific streaming knobs before starting a native stream.
+    fn configure_stream(&mut self, ext: &StreamExt) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported(format!(
+            "{}: stream extension {:?} not supported",
+            self.arch(),
+            ext
+        )))
+    }
+    /// Per-chunk Whisper observability traces from the most recent `run()`.
+    fn whisper_chunk_traces(&self) -> &[WhisperChunkTrace] {
+        &[]
     }
     /// DIARIZE role: speaker turns over the recording.
     fn diarize(&mut self, _audio: &[f32]) -> Result<Vec<Segment>, SessionError> {

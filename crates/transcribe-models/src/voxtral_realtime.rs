@@ -499,6 +499,9 @@ pub struct VoxtralRealtime<B: Backend> {
     w: Weights<B>,
     device: B::Device,
     stream: StreamState<B>,
+    stream_num_delay: usize,
+    stream_min_decode_interval_samples: usize,
+    stream_last_decode_pcm: usize,
 }
 
 impl<B: Backend> VoxtralRealtime<B> {
@@ -630,7 +633,8 @@ impl<B: Backend> VoxtralRealtime<B> {
                 })
                 .collect()
         });
-        let stream = StreamState::new(hp.enc_n_layers, hp.dec_n_layers, hp.default_num_delay_tokens);
+        let stream_num_delay = hp.default_num_delay_tokens;
+        let stream = StreamState::new(hp.enc_n_layers, hp.dec_n_layers, stream_num_delay);
 
         Ok(Self {
             hp,
@@ -652,6 +656,9 @@ impl<B: Backend> VoxtralRealtime<B> {
             },
             device: device.clone(),
             stream,
+            stream_num_delay,
+            stream_min_decode_interval_samples: 0,
+            stream_last_decode_pcm: 0,
         })
     }
 
@@ -914,8 +921,42 @@ impl<B: Backend> VoxtralRealtime<B> {
         x
     }
 
+    fn encode_audio_offline(&self, audio: &[f32], num_delay: usize) -> Result<Tensor<B, 2>, SessionError> {
+        let raw_per_tok = self.hp.audio_length_per_tok * self.hp.fe_hop_length;
+        let left = K_N_LEFT_PAD_TOKENS * raw_per_tok;
+        let right = (num_delay + 1 + K_OFFLINE_RIGHT_BUFFER_TOKENS) * raw_per_tok;
+        let raw_pad = ((audio.len() + raw_per_tok - 1) / raw_per_tok) * raw_per_tok;
+        let mut padded = vec![0.0f32; left + raw_pad + right];
+        padded[left..left + audio.len()].copy_from_slice(audio);
+
+        let mel_res = self.mel.compute(&padded, None);
+        let n_mels = mel_res.n_mels;
+        let n_frames = mel_res.n_frames;
+        let step_mel = 2 * self.hp.proj_downsample;
+        let usable_frames = (n_frames / step_mel) * step_mel;
+        if n_mels != self.hp.enc_num_mel_bins || usable_frames == 0 {
+            return Err(SessionError::Other("voxtral_realtime: invalid mel output".into()));
+        }
+        let mut mel_slice = vec![0.0f32; n_mels * usable_frames];
+        for m in 0..n_mels {
+            mel_slice[m * usable_frames..(m + 1) * usable_frames]
+                .copy_from_slice(&mel_res.mel[m * n_frames..m * n_frames + usable_frames]);
+        }
+        let mel_t: Tensor<B, 3> =
+            Tensor::from_data(TensorData::new(mel_slice, [1, n_mels, usable_frames]), &self.device);
+        let emb = self.run_conv_stem(mel_t);
+        let mut enc_kv: Vec<KvLayer<B>> = (0..self.hp.enc_n_layers).map(|_| KvLayer::new()).collect();
+        Ok(self.encode_blocks_and_project(emb, 0, &mut enc_kv))
+    }
+
     fn embed_tokens(&self, ids: &[i32]) -> Tensor<B, 2> {
         self.w.decoder.embed_ids(ids, &self.device)
+    }
+
+    /// Feed `x: [T, dec_hidden]` at `pos_start`; sample next token (greedy if `temperature <= 0`).
+    fn decode_forward_temp(&self, x: Tensor<B, 2>, pos_start: usize, ada_scales: &[Vec<f32>], dec_kv: &mut KvCache<B>, temperature: f32, rng: &mut crate::SampleRng) -> Result<i32, SessionError> {
+        let logits = self.w.decoder.forward_last_logits_scaled(x, pos_start, dec_kv, &self.device, Some(ada_scales))?;
+        Ok(crate::sample_f32(&logits, temperature, rng))
     }
 
     /// Feed `x: [T, dec_hidden]` at `pos_start`; greedy next token.
@@ -1048,6 +1089,42 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
         Some(self)
     }
 
+    fn configure_stream(&mut self, ext: &transcribe_core::session::StreamExt) -> Result<(), SessionError> {
+        match ext {
+            transcribe_core::session::StreamExt::VoxtralRealtime(vr) => {
+                let delay = match vr.num_delay_tokens {
+                    None | Some(-1) => self.hp.default_num_delay_tokens,
+                    Some(v) if (1..=15).contains(&v) || v == 30 => v as usize,
+                    Some(v) => {
+                        return Err(SessionError::InvalidArg(format!(
+                            "voxtral_realtime: invalid num_delay_tokens {v} (valid: 1..=15 or 30)"
+                        )));
+                    }
+                };
+                let min_samples = match vr.min_decode_interval_ms {
+                    None | Some(-1) | Some(0) => 0,
+                    Some(v) if v < -1 => {
+                        return Err(SessionError::InvalidArg(format!(
+                            "voxtral_realtime: invalid min_decode_interval_ms {v}"
+                        )));
+                    }
+                    Some(v) => (v as usize) * self.hp.fe_sample_rate / 1000,
+                };
+                self.stream_num_delay = delay;
+                self.stream_min_decode_interval_samples = min_samples;
+                if !self.stream.prompt_done {
+                    self.stream.num_delay = delay;
+                    self.stream.ada_scales = None;
+                }
+                Ok(())
+            }
+            _ => Err(SessionError::Unsupported(format!(
+                "voxtral_realtime: unsupported stream extension {:?}",
+                ext
+            ))),
+        }
+    }
+
     fn supports(&self, feature: Feature) -> bool {
         matches!(feature, Feature::Streaming)
     }
@@ -1058,33 +1135,8 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
         }
 
         let num_delay = K_OFFLINE_NUM_DELAY_TOKENS;
-        let raw_per_tok = self.hp.audio_length_per_tok * self.hp.fe_hop_length;
-        let left = K_N_LEFT_PAD_TOKENS * raw_per_tok;
-        let right = (num_delay + 1 + K_OFFLINE_RIGHT_BUFFER_TOKENS) * raw_per_tok;
-        let raw_pad = ((audio.len() + raw_per_tok - 1) / raw_per_tok) * raw_per_tok;
-        let mut padded = vec![0.0f32; left + raw_pad + right];
-        padded[left..left + audio.len()].copy_from_slice(audio);
-
-        let mel_res = self.mel.compute(&padded, None);
-        let n_mels = mel_res.n_mels;
-        let n_frames = mel_res.n_frames;
-        let step_mel = 2 * self.hp.proj_downsample;
-        let usable_frames = (n_frames / step_mel) * step_mel;
-        if n_mels != self.hp.enc_num_mel_bins || usable_frames == 0 {
-            return Err(SessionError::Other("voxtral_realtime: invalid mel output".into()));
-        }
-        let mut mel_slice = vec![0.0f32; n_mels * usable_frames];
-        for m in 0..n_mels {
-            mel_slice[m * usable_frames..(m + 1) * usable_frames]
-                .copy_from_slice(&mel_res.mel[m * n_frames..m * n_frames + usable_frames]);
-        }
-        let mel_t: Tensor<B, 3> =
-            Tensor::from_data(TensorData::new(mel_slice, [1, n_mels, usable_frames]), &self.device);
-
         let t_enc = Instant::now();
-        let emb = self.run_conv_stem(mel_t);
-        let mut enc_kv: Vec<KvLayer<B>> = (0..self.hp.enc_n_layers).map(|_| KvLayer::new()).collect();
-        let audio_embeds = self.encode_blocks_and_project(emb, 0, &mut enc_kv);
+        let audio_embeds = self.encode_audio_offline(audio, num_delay)?;
         let [n_audio, _] = audio_embeds.dims();
 
         let ada_scales = self.compute_ada_scales(num_delay);
@@ -1108,7 +1160,8 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
             self.embed_tokens(&prompt_ids) + audio_embeds.clone().slice([0..t_prompt, 0..self.hp.dec_hidden]);
         let mut dec_kv = KvCache::new(self.hp.dec_n_layers);
 
-        let mut next_tok = self.decode_forward(prefill_x, 0, &ada_scales, &mut dec_kv)?;
+        let mut rng = crate::SampleRng::new(0x564f_5852_5401);
+        let mut next_tok = self.decode_forward_temp(prefill_x, 0, &ada_scales, &mut dec_kv, params.temperature, &mut rng)?;
         if std::env::var_os("TRANSCRIBE_TIMINGS").is_some() {
             eprintln!("voxtral_realtime: encode {:.0} ms, prefill {t_prompt} rows {:.0} ms", (t0 - t_enc).as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3);
         }
@@ -1119,7 +1172,11 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
         }
 
         let mut cur_pos = t_prompt;
-        let k_drafts = params.spec_drafts.unwrap_or(DEFAULT_SPEC_DRAFTS).min(MAX_SPEC_DRAFTS);
+        let k_drafts = if params.temperature > 0.0 {
+            0
+        } else {
+            params.spec_drafts.unwrap_or(DEFAULT_SPEC_DRAFTS).min(MAX_SPEC_DRAFTS)
+        };
         let mut aborted = false;
         if k_drafts == 0 {
             while next_tok != eos_id && generated.len() < max_steps && cur_pos < n_audio {
@@ -1129,7 +1186,7 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
                 }
                 let step_x = self.embed_tokens(&[next_tok])
                     + audio_embeds.clone().slice([cur_pos..cur_pos + 1, 0..self.hp.dec_hidden]);
-                next_tok = self.decode_forward(step_x, cur_pos, &ada_scales, &mut dec_kv)?;
+                next_tok = self.decode_forward_temp(step_x, cur_pos, &ada_scales, &mut dec_kv, params.temperature, &mut rng)?;
                 if next_tok != eos_id {
                     generated.push(next_tok);
                 }
@@ -1173,6 +1230,12 @@ impl<B: Backend> VoxtralRealtime<B> {
 impl<B: Backend> StreamSession for VoxtralRealtime<B> {
     fn feed(&mut self, audio: &[f32]) -> Result<Option<String>, SessionError> {
         self.stream.pcm.extend_from_slice(audio);
+        if self.stream_min_decode_interval_samples > 0
+            && self.stream.pcm.len() < self.stream_last_decode_pcm + self.stream_min_decode_interval_samples
+        {
+            return Ok(None);
+        }
+        self.stream_last_decode_pcm = self.stream.pcm.len();
         let changed = self.stream_process(false)?;
         if changed {
             Ok(Some(self.text_of(&self.stream.generated)))
@@ -1188,8 +1251,9 @@ impl<B: Backend> StreamSession for VoxtralRealtime<B> {
         self.stream = StreamState::new(
             self.hp.enc_n_layers,
             self.hp.dec_n_layers,
-            self.hp.default_num_delay_tokens,
+            self.stream_num_delay,
         );
+        self.stream_last_decode_pcm = 0;
         let mut tr = Transcript::new(text.clone());
         if !text.is_empty() {
             tr.segments.push(Segment {
@@ -1201,6 +1265,125 @@ impl<B: Backend> StreamSession for VoxtralRealtime<B> {
             });
         }
         Ok(tr)
+    }
+}
+
+/// Frame-aligned targets for `voxtral_realtime` LoRA training, in the
+/// format the model emits: one token per audio frame, `[STREAMING_PAD]`
+/// on frames without a new word, and `word_id` (`[STREAMING_WORD]`)
+/// followed by the word's tokens where a word starts; no end token (the
+/// decode runs to the end of the audio). Word starts are spread over the
+/// voiced span `[speech_start, speech_end)` by character offset; a word
+/// that would overlap the previous one is pushed right, and words that no
+/// longer fit are packed at the end.
+fn align_frame_targets(words: &[(Vec<i32>, usize)], speech_start: usize, speech_end: usize, n_slots: usize, pad_id: i32, word_id: i32) -> Vec<i32> {
+    let mut out = vec![pad_id; n_slots];
+    let total_chars: usize = words.iter().map(|w| w.1).sum::<usize>().max(1);
+    let span_end = speech_end.clamp(speech_start + 1, n_slots.max(speech_start + 1)).min(n_slots);
+    let span = span_end.saturating_sub(speech_start).max(1);
+    let need: usize = words.iter().map(|w| w.0.len() + 1).sum();
+    let mut next_free = 0usize;
+    let mut chars_before = 0usize;
+    let mut still_needed = need;
+    for (toks, chars) in words {
+        let len = toks.len() + 1;
+        if len > n_slots.saturating_sub(next_free) {
+            break;
+        }
+        let ideal = speech_start + chars_before * span / total_chars;
+        // Leave room for every later word (packed at the end if needed).
+        let latest = n_slots.saturating_sub(still_needed);
+        let slot = ideal.max(next_free).min(latest.max(next_free));
+        out[slot] = word_id;
+        out[slot + 1..slot + len].copy_from_slice(toks);
+        next_free = slot + len;
+        chars_before += chars;
+        still_needed -= len;
+    }
+    out
+}
+
+/// Voiced frame span `[start, end)` of `audio` in `frame`-sample frames:
+/// the first and last frame whose RMS is above 10 % of the loudest one.
+fn voiced_span(audio: &[f32], frame: usize) -> (usize, usize) {
+    let rms: Vec<f32> = audio.chunks(frame.max(1)).map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt()).collect();
+    let peak = rms.iter().copied().fold(0.0f32, f32::max);
+    if peak <= 0.0 {
+        return (0, rms.len());
+    }
+    let thr = 0.1 * peak;
+    let start = rms.iter().position(|&r| r > thr).unwrap_or(0);
+    let end = rms.iter().rposition(|&r| r > thr).map_or(rms.len(), |i| i + 1);
+    (start, end)
+}
+
+/// LoRA trainer for `voxtral_realtime` (frozen encoder + projector + ada_scales
+/// on `Cpu`, trainable LoRA branches on `Qwen3Decoder<Ad>`).
+pub(crate) struct VoxtralRealtimeTrainer {
+    m: VoxtralRealtime<transcribe_core::backend::Cpu>,
+    dec: Qwen3Decoder<crate::qlora::Ad>,
+}
+
+impl VoxtralRealtimeTrainer {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        let dev = Default::default();
+        let m = VoxtralRealtime::<transcribe_core::backend::Cpu>::load(gguf, &dev)?;
+        let dec = m.w.decoder.to_autodiff();
+        Ok(Self { m, dec })
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for VoxtralRealtimeTrainer {
+    fn linears(&mut self) -> Vec<(String, &mut FastLinear<crate::qlora::Ad>)> {
+        self.dec.linears_mut()
+    }
+
+    fn loss(&self, audio: &[f32], text: &str, _language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        if audio.is_empty() {
+            return Err(SessionError::Other("voxtral_realtime train: empty audio".into()));
+        }
+        let mut words = Vec::new();
+        for w in text.split_whitespace() {
+            // Words carry their leading space, as the model emits them (" And").
+            let ids = self.m.tok.encode(&format!(" {w}"))?;
+            if !ids.is_empty() {
+                words.push((ids, w.chars().count() + 1));
+            }
+        }
+        if words.is_empty() {
+            return Err(SessionError::Other("voxtral_realtime train: empty target transcript".into()));
+        }
+        let word_id = self
+            .m
+            .tok
+            .find("[STREAMING_WORD]")
+            .ok_or_else(|| SessionError::Other("voxtral_realtime train: vocabulary has no [STREAMING_WORD]".into()))?;
+        let num_delay = K_OFFLINE_NUM_DELAY_TOKENS;
+        let audio_embeds = self.m.encode_audio_offline(audio, num_delay)?;
+        let [n_audio, dh] = audio_embeds.dims();
+        let t_prompt = 1 + K_N_LEFT_PAD_TOKENS + num_delay;
+        if n_audio <= t_prompt {
+            return Err(SessionError::Other("voxtral_realtime train: audio too short for prompt delay".into()));
+        }
+        // As decoding: one token from the prefill, then one per remaining audio row.
+        let n_slots = (n_audio - t_prompt).min(self.m.hp.dec_max_position.saturating_sub(t_prompt)) + 1;
+        let need: usize = words.iter().map(|w| w.0.len() + 1).sum();
+        if need > n_slots {
+            return Err(SessionError::Other(format!("voxtral_realtime train: transcript needs {need} frames, the clip has {n_slots}")));
+        }
+        let raw_per_tok = (self.m.hp.audio_length_per_tok * self.m.hp.fe_hop_length).max(1);
+        let (speech_start, speech_end) = voiced_span(audio, raw_per_tok);
+        let targets = align_frame_targets(&words, speech_start, speech_end, n_slots, self.m.hp.streaming_pad_token_id, word_id);
+        let total_in = t_prompt + targets.len() - 1;
+        let mut input_ids = Vec::with_capacity(total_in);
+        input_ids.push(self.m.tok.bos_id);
+        input_ids.extend(std::iter::repeat_n(self.m.hp.streaming_pad_token_id, t_prompt - 1));
+        input_ids.extend_from_slice(&targets[..targets.len() - 1]);
+        let x_cpu = self.m.embed_tokens(&input_ids) + audio_embeds.slice([0..total_in, 0..dh]);
+        let x = Tensor::<crate::qlora::Ad, 2>::from_inner(x_cpu);
+        let ada_scales = self.m.compute_ada_scales(num_delay);
+        let dev = Default::default();
+        Ok(self.dec.sequence_xent_from_inputs(x, t_prompt - 1, &targets, Some(&ada_scales), &dev))
     }
 }
 
@@ -1251,5 +1434,30 @@ mod tests {
         assert_eq!((k.dims()[1], start), (10, 0));
         let mask: Vec<f32> = sw_causal_mask::<Cpu>(10, 10, 0, start, 4, &device).into_data().to_vec().unwrap();
         assert_eq!(mask[0], 0.0, "query 0 must see key 0");
+    }
+
+    #[test]
+    fn align_frame_targets_marks_words_and_pads_the_rest() {
+        // pad 32, word 33; words: [5] ("a"), [6, 7] ("bc")
+        let words = vec![(vec![5], 2), (vec![6, 7], 3)];
+        let t = align_frame_targets(&words, 2, 12, 14, 32, 33);
+        assert_eq!(t.len(), 14);
+        assert_eq!(&t[2..4], &[33, 5], "first word at the voiced start");
+        let w2 = t.iter().rposition(|&x| x == 33).unwrap();
+        assert_eq!(&t[w2..w2 + 3], &[33, 6, 7]);
+        assert!(w2 >= 4 && w2 + 3 <= 14);
+        assert_eq!(t.iter().filter(|&&x| x != 32).count(), 5);
+        // Tight fit: words are packed instead of dropped.
+        let tight = align_frame_targets(&words, 4, 5, 5, 32, 33);
+        assert_eq!(tight, vec![33, 5, 33, 6, 7]);
+    }
+
+    #[test]
+    fn voiced_span_finds_the_loud_region() {
+        let mut a = vec![0.0f32; 1000];
+        for v in &mut a[300..620] {
+            *v = 0.5;
+        }
+        assert_eq!(voiced_span(&a, 100), (3, 7));
     }
 }

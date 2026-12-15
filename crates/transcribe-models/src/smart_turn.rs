@@ -234,18 +234,12 @@ fn tensor_out_dim(
 // ---- Primitive layers -------------------------------------------------------
 
 struct Linear<B: Backend> {
-    /// Stored transposed as `[in_dim, out_dim]` for `x.mm(w_t)`.
-    w_t: Tensor<B, 2>,
-    b: Option<Tensor<B, 1>>,
+    inner: crate::fast_linear::FastLinear<B>,
 }
 
 impl<B: Backend> Linear<B> {
     fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let y = x.mm(self.w_t.clone());
-        match &self.b {
-            Some(b) => y + b.clone().unsqueeze::<2>(),
-            None => y,
-        }
+        self.inner.forward(x)
     }
 }
 
@@ -354,13 +348,9 @@ fn load_linear<B: Backend>(
     out_dim: usize,
     device: &B::Device,
 ) -> Result<Linear<B>, SessionError> {
-    // GGUF stores [out_dim, in_dim] row-major (ggml ne = [in_dim, out_dim]).
-    let w = load_2d::<B>(gguf, w_name, out_dim, in_dim, device)?;
-    let b = match b_name {
-        Some(bn) => Some(load_1d::<B>(gguf, bn, out_dim, device)?),
-        None => None,
-    };
-    Ok(Linear { w_t: crate::transpose_contiguous(w), b })
+    Ok(Linear {
+        inner: crate::fast_linear::FastLinear::load(gguf, w_name, b_name, in_dim, out_dim, device)?,
+    })
 }
 
 fn load_ln<B: Backend>(
@@ -811,7 +801,9 @@ impl<B: Backend> Session for SmartTurn<B> {
         let text = format!("p={p:.6} ended={ended} threshold={threshold:.4}");
         Ok(Transcript {
             text,
+            raw_text: None,
             segments: Vec::new(),
+            tokens: Vec::new(),
             language: None,
             tokens_per_second: 0.0,
             decode_secs: t0.elapsed().as_secs_f64(),
@@ -895,12 +887,15 @@ mod tests {
         out_dim: usize,
         device: &<TestBackend as Backend>::Device,
     ) -> Linear<TestBackend> {
-        let w = Tensor::<TestBackend, 2>::from_data(
-            TensorData::new(w_out_in.to_vec(), [out_dim, in_dim]),
-            device,
-        );
-        let bias = Tensor::<TestBackend, 1>::from_data(TensorData::new(b.to_vec(), [out_dim]), device);
-        Linear { w_t: w.transpose(), b: Some(bias) }
+        Linear {
+            inner: crate::fast_linear::FastLinear::from_row_major(
+                w_out_in,
+                Some(b.to_vec()),
+                in_dim,
+                out_dim,
+                device,
+            ),
+        }
     }
 
     #[test]
@@ -1053,8 +1048,13 @@ mod tests {
         let zeros_1d = |n| Tensor::<TestBackend, 1>::zeros([n], &device);
         let ones_1d = |n| Tensor::<TestBackend, 1>::ones([n], &device);
         let small_lin = |in_d, out_d, bias: bool| Linear {
-            w_t: Tensor::<TestBackend, 2>::full([in_d, out_d], 0.05, &device),
-            b: if bias { Some(zeros_1d(out_d)) } else { None },
+            inner: crate::fast_linear::FastLinear::from_row_major(
+                &vec![0.05f32; out_d * in_d],
+                if bias { Some(vec![0.0f32; out_d]) } else { None },
+                in_d,
+                out_d,
+                &device,
+            ),
         };
         let ln = |dim| LayerNormW {
             w: ones_1d(dim),

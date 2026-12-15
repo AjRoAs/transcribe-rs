@@ -49,6 +49,10 @@ struct Cli {
     #[arg(long, global = true)]
     words: bool,
 
+    /// Token-level timestamps / rows.
+    #[arg(long, global = true)]
+    tokens: bool,
+
     /// No timestamps.
     #[arg(long, global = true)]
     no_timestamps: bool,
@@ -57,7 +61,7 @@ struct Cli {
     #[arg(long, global = true)]
     max_tokens: Option<usize>,
 
-    /// Sampling temperature (0.0 = greedy; whisper only, as transcribe.cpp).
+    /// Sampling temperature (0.0 = greedy; every autoregressive decoder, seeded).
     #[arg(long, global = true, default_value_t = 0.0)]
     temperature: f32,
 
@@ -261,7 +265,7 @@ impl PcmSource {
 /// settles; interim text to stderr (rewritten in place on a terminal).
 fn run_stream(session: &mut dyn Session, mut src: PcmSource, cli: &Cli, params: &RunParams) -> Result<(), String> {
     use std::io::{IsTerminal, Write};
-    let cfg = StreamConfig { step_secs: cli.step, max_window_secs: cli.window, silence_secs: cli.silence, native: !cli.windowed };
+    let cfg = StreamConfig { step_secs: cli.step, max_window_secs: cli.window, silence_secs: cli.silence, native: !cli.windowed, ext: None };
     let mut st = Streamer::new(cfg, params.clone());
     let chunk = (cli.chunk_ms.max(10) * 16).max(160);
     let tty = std::io::stderr().is_terminal();
@@ -492,6 +496,8 @@ fn main() {
         task,
         timestamps: if cli.no_timestamps {
             TimestampKind::None
+        } else if cli.tokens {
+            TimestampKind::Token
         } else if cli.words {
             TimestampKind::Word
         } else {
@@ -594,6 +600,14 @@ fn main() {
                                     "  [{:07.2} → {:07.2}] {}",
                                     seg.start, seg.end, seg.text
                                 );
+                            }
+                        }
+                        if cli.tokens {
+                            for tok in &tr.tokens {
+                                eprintln!("  [{:07.2} → {:07.2}] id={} p={:.3} {:?}", tok.start, tok.end, tok.id, tok.p, tok.text);
+                            }
+                            if tr.tokens.is_empty() {
+                                eprintln!("  aviso: {} no devolvió tokens con tiempos", session.arch());
                             }
                         }
                         if cli.words {

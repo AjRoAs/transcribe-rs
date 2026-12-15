@@ -11,7 +11,7 @@
 
 use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::{gelu, silu};
-use crate::qwen3_asr::{argmax_f32, KvCache, Qwen3DecConfig, Qwen3Decoder};
+use crate::qwen3_asr::{KvCache, Qwen3DecConfig, Qwen3Decoder};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
 use burn::tensor::ops::ConvOptions;
@@ -767,11 +767,6 @@ impl<B: Backend> Moss<B> {
         let y = layer_norm(y, &self.weights.adaptor_norm_w, &self.weights.adaptor_norm_b, self.hp.dec_rms_norm_eps);
         y.to_data().to_vec().unwrap()
     }
-
-    /// Greedy next token after feeding `x: [T, hidden]` at `pos_offset`.
-    fn decoder_step(&self, x: Tensor<B, 2>, pos_offset: usize, cache: &mut KvCache<B>) -> Result<u32, SessionError> {
-        Ok(argmax_f32(&self.weights.decoder.forward_last_logits(x, pos_offset, cache, &self.device)?) as u32)
-    }
 }
 
 impl<B: Backend> Session for Moss<B> {
@@ -794,7 +789,7 @@ impl<B: Backend> Session for Moss<B> {
     fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let eos = self.hp.eos_token_id as i32;
-        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.weights.decoder, prepared, 1.0, &|t| t == eos, params.abort.as_ref(), &self.device);
+        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.weights.decoder, prepared, 1.0, params.temperature, params.spec_drafts, &|t| t == eos, params.abort.as_ref(), &self.device);
         done.into_iter()
             .map(|r| {
                 let (seq, (audio_ms, t0)) = r?;
@@ -818,7 +813,7 @@ impl<B: Backend> Session for Moss<B> {
                                 s.end = 0.0;
                             }
                         }
-                        Transcript { text: full_text, segments, language: None, tokens_per_second: 0.0, decode_secs: 0.0 }
+                        Transcript { text: full_text, raw_text: Some(raw), segments, tokens: Vec::new(), language: None, tokens_per_second: 0.0, decode_secs: 0.0 }
                     }
                     None => Transcript::new(raw.trim().to_string()),
                 };
@@ -917,7 +912,9 @@ impl<B: Backend> Moss<B> {
 
         let mut cache = KvCache::new(self.hp.dec_n_layers);
         let x0: Tensor<B, 2> = Tensor::from_data(TensorData::new(prompt_emb, [prompt_len, dh]), &self.device);
-        let next = self.decoder_step(x0, 0, &mut cache)? as i32;
+        let logits = self.weights.decoder.forward_last_logits(x0, 0, &mut cache, &self.device)?;
+        let mut rng = crate::SampleRng::new(0x4d4f_5353_0001);
+        let next = crate::sample_f32(&logits, params.temperature, &mut rng);
         let seq = crate::qwen3_asr::BatchSeq { kv: cache, pos: prompt_len, next, generated: Vec::new(), max_new };
         Ok((seq, (audio_ms, t0)))
     }

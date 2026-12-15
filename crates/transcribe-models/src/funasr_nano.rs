@@ -17,7 +17,7 @@ use transcribe_core::session::{
 };
 use transcribe_core::tokenizer::Tokenizer;
 
-use crate::qwen3_asr::{argmax_f32, KvCache, Qwen3DecConfig, Qwen3Decoder};
+use crate::qwen3_asr::{KvCache, Qwen3DecConfig, Qwen3Decoder};
 use crate::sensevoice::{
     build_sinusoidal_pe, layer_norm_eps, load_1d, load_linear_t, load_sanm_block,
     sanm_block_projection, sanm_block_residual, sv_layer_norm, SanmBlock,
@@ -417,7 +417,7 @@ impl<B: Backend> Session for FunasrNano<B> {
     fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let (eos, im_end) = (self.hp.eos_token_id, self.im_end);
-        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos || t == im_end, params.abort.as_ref(), &self.device);
+        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, params.temperature, params.spec_drafts, &|t| t == eos || t == im_end, params.abort.as_ref(), &self.device);
         done.into_iter()
             .map(|r| {
                 let (seq, (dur, t0)) = r?;
@@ -537,7 +537,8 @@ impl<B: Backend> FunasrNano<B> {
         let prompt_emb = crate::qwen3_asr::embed_prompt(&self.decoder, &pieces, 1.0, &self.device);
                 let mut kv = KvCache::new(self.decoder.cfg.n_layers);
                 let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &self.device)?;
-                let next_tok = argmax_f32(&logits);
+                let mut rng = crate::SampleRng::new(0x4655_4e41_5301);
+                let next_tok = crate::sample_f32(&logits, params.temperature, &mut rng);
 
                 let max_new = params.max_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS);
                 let seq = crate::qwen3_asr::BatchSeq { kv, pos: t_prompt, next: next_tok, generated: Vec::new(), max_new };

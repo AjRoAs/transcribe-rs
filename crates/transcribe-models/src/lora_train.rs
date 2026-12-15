@@ -636,7 +636,7 @@ fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 /// families' naming schemes.
 pub const DEFAULT_TARGETS: &str = r"attn[._](linear_)?(q|v|qkv|kv|qk_in|vg_in)\.weight$";
 
-pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite", "canary", "cohere_asr", "cohere_v2", "moonshine", "moonshine_streaming", "wav2vec2", "medasr", "sensevoice", "granite_speech5_ctc", "parakeet", "gigaam", "voxtral", "granite_speech_nar"];
+pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite", "canary", "cohere_asr", "cohere_v2", "moonshine", "moonshine_streaming", "wav2vec2", "medasr", "sensevoice", "granite_speech5_ctc", "parakeet", "gigaam", "voxtral", "voxtral_realtime", "granite_speech_nar"];
 
 /// Fine-tune the model at `model` on `samples`. `resume` continues from an
 /// adapter (same rank and layers); `on_step` is called after every sample.
@@ -679,6 +679,7 @@ pub fn train_lora(
         "parakeet" => train(&mut crate::parakeet::ParakeetTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         "wav2vec2" => train(&mut crate::wav2vec2::Wav2Vec2Trainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         "moonshine_streaming" => train(&mut crate::moonshine_streaming::MoonshineStreamingTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
+        "voxtral_realtime" => train(&mut crate::voxtral_realtime::VoxtralRealtimeTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         other => {
             return Err(SessionError::Unsupported(format!(
                 "LoRA training is not implemented for {other}; trainable: {}",

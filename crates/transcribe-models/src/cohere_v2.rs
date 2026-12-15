@@ -1843,20 +1843,134 @@ fn decoder_step<B: Backend, D: Backend>(
     w.dec_embed_t.forward(x)
 }
 
-fn argmax_last_row<B: Backend>(logits: Tensor<B, 2>) -> i32 {
+/// Lockstep single-token decoder step across `live.len()` chunk sequences.
+#[allow(clippy::too_many_arguments)]
+fn decoder_step_batch<B: Backend, D: Backend>(
+    tokens: &[i32],
+    n_pasts: &[usize],
+    w: &WeightsV2<B, D>,
+    hp: &HParams,
+    self_kvs: &mut [Vec<SelfKvV2<D>>],
+    cross_kvs: &[Vec<CrossKvV2<D>>],
+    live: &[usize],
+    dev: &D::Device,
+) -> Tensor<D, 2> {
+    let b_act = live.len();
+    let nh = hp.dec_n_heads;
+    let nh_kv = hp.dec_n_kv_heads;
+    let n_rep = nh / nh_kv;
+    let hd = hp.dec_head_dim;
+    let dm = hp.dec_d_model;
+    let scale = (hd as f32).powf(-0.5);
+
+    let mut emb = Vec::with_capacity(b_act * dm);
+    for &tok in tokens {
+        let off = (tok as usize) * dm;
+        emb.extend(w.dec_embed[off..off + dm].iter().map(|v| v.to_f32()));
+    }
+    let mut x = Tensor::<D, 2>::from_data(TensorData::new(emb, [b_act, dm]), dev);
+
+    let ropes: Vec<(Tensor<D, 3>, Tensor<D, 3>)> = n_pasts
+        .iter()
+        .map(|&p| {
+            let (cv, sv) = rope_tables(hp.dec_rope_theta, hd, p, 1);
+            (
+                Tensor::<D, 3>::from_data(TensorData::new(cv, [1, 1, hd]), dev),
+                Tensor::<D, 3>::from_data(TensorData::new(sv, [1, 1, hd]), dev),
+            )
+        })
+        .collect();
+
+    for (il, b) in w.dec_blocks.iter().enumerate() {
+        // 1. Self-attention (batched QKV/O projections, per-seq KV + RoPE)
+        {
+            let h = rms_norm_2d(x.clone(), &b.norm_self_w, hp.dec_rms_eps);
+            let q_all = b.self_q.forward(h.clone());
+            let k_all = b.self_k.forward(h.clone());
+            let v_all = b.self_v.forward(h);
+            let mut outs = Vec::with_capacity(b_act);
+            for (bi, &s) in live.iter().enumerate() {
+                let q = q_all
+                    .clone()
+                    .slice([bi..bi + 1, 0..nh * hd])
+                    .reshape([1, nh, hd])
+                    .swap_dims(0, 1);
+                let k_new = k_all
+                    .clone()
+                    .slice([bi..bi + 1, 0..nh_kv * hd])
+                    .reshape([1, nh_kv, hd])
+                    .swap_dims(0, 1);
+                let v_new = v_all
+                    .clone()
+                    .slice([bi..bi + 1, 0..nh_kv * hd])
+                    .reshape([1, nh_kv, hd])
+                    .swap_dims(0, 1);
+                let (ref cos, ref sin) = ropes[bi];
+                let q = apply_rope(rms_norm_3d(q, &b.self_q_norm, hp.dec_rms_eps), cos, sin);
+                let k_new = apply_rope(rms_norm_3d(k_new, &b.self_k_norm, hp.dec_rms_eps), cos, sin);
+
+                let k_cat = match self_kvs[s][il].k.take() {
+                    Some(prev) => Tensor::cat(vec![prev, k_new], 1),
+                    None => k_new,
+                };
+                let v_cat = match self_kvs[s][il].v.take() {
+                    Some(prev) => Tensor::cat(vec![prev, v_new], 1),
+                    None => v_new,
+                };
+                let k_rep = repeat_kv(k_cat.clone(), n_rep);
+                let v_rep = repeat_kv(v_cat.clone(), n_rep);
+                let scores = q.mm_scaled(k_rep.swap_dims(1, 2), scale);
+                let o = softmax(scores, 2)
+                    .mm(v_rep)
+                    .swap_dims(0, 1)
+                    .reshape([1, nh * hd]);
+                self_kvs[s][il].k = Some(k_cat);
+                self_kvs[s][il].v = Some(v_cat);
+                outs.push(o);
+            }
+            let out = Tensor::cat(outs, 0);
+            x = x + b.self_o.forward(out);
+        }
+        // 2. Cross-attention (batched Q/O projections, per-seq cross KV)
+        {
+            let h = rms_norm_2d(x.clone(), &b.norm_cross_w, hp.dec_rms_eps);
+            let q_all = b.cross_q.forward(h);
+            let mut outs = Vec::with_capacity(b_act);
+            for (bi, &s) in live.iter().enumerate() {
+                let q = q_all
+                    .clone()
+                    .slice([bi..bi + 1, 0..nh * hd])
+                    .reshape([1, nh, hd])
+                    .swap_dims(0, 1);
+                let q = rms_norm_3d(q, &b.cross_q_norm, hp.dec_rms_eps);
+                let scores = q.mm_scaled(cross_kvs[s][il].k_t.clone(), scale);
+                let o = softmax(scores, 2)
+                    .mm(cross_kvs[s][il].v.clone())
+                    .swap_dims(0, 1)
+                    .reshape([1, nh * hd]);
+                outs.push(o);
+            }
+            let out = Tensor::cat(outs, 0);
+            x = x + b.cross_o.forward(out);
+        }
+        // 3. SwiGLU FFN (fully batched)
+        {
+            let h = rms_norm_2d(x.clone(), &b.norm_ff_w, hp.dec_rms_eps);
+            let g = silu(b.ff_gate.forward(h.clone()));
+            let u = b.ff_up.forward(h);
+            x = x + b.ff_down.forward(g * u);
+        }
+    }
+
+    let x = rms_norm_2d(x, &w.dec_final_norm, hp.dec_rms_eps);
+    w.dec_embed_t.forward(x)
+}
+
+fn sample_last_row<B: Backend>(logits: Tensor<B, 2>, temperature: f32, rng: &mut crate::SampleRng) -> i32 {
     let [n_tok, vocab] = logits.dims();
     let last = logits.slice([(n_tok - 1)..n_tok, 0..vocab]);
     let data = crate::host_vec(&last);
-    let slice = data.as_slice();
-    let mut best_i = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &v) in slice.iter().enumerate() {
-        if v > best_v {
-            best_v = v;
-            best_i = i;
-        }
-    }
-    best_i as i32
+    crate::sample_f32(&data, temperature, rng)
 }
 
 // ===========================================================================
@@ -2140,7 +2254,8 @@ impl<B: Backend> Session for CohereV2<B> {
                 &cross_kv,
                 &self.dec_device,
             );
-            let mut next_tok = argmax_last_row(logits);
+            let mut rng = crate::SampleRng::new(0x434f_4856_3201);
+            let mut next_tok = sample_last_row(logits, params.temperature, &mut rng);
             let mut generated = Vec::new();
             if next_tok != self.hp.eos_id {
                 generated.push(next_tok);
@@ -2161,7 +2276,7 @@ impl<B: Backend> Session for CohereV2<B> {
                     &self.dec_device,
                 );
                 n_past += 1;
-                next_tok = argmax_last_row(logits);
+                next_tok = sample_last_row(logits, params.temperature, &mut rng);
                 if next_tok == self.hp.eos_id {
                     break;
                 }
@@ -2231,6 +2346,237 @@ impl<B: Backend> Session for CohereV2<B> {
             tr.tokens_per_second = total_gen as f64 / tr.decode_secs;
         }
         transcribe_core::session::partial(Ok(tr), aborted)
+    }
+
+    fn run_batch(
+        &mut self,
+        audios: &[&[f32]],
+        params: &RunParams,
+    ) -> Vec<Result<Transcript, SessionError>> {
+        if audios.is_empty() {
+            return Vec::new();
+        }
+        if audios.len() == 1 {
+            return vec![self.run(audios[0], params)];
+        }
+        let t0 = Instant::now();
+        let (prompt, lang) = match self.build_prompt(params) {
+            Ok(v) => v,
+            Err(e) => return audios.iter().map(|_| Err(SessionError::Other(e.to_string()))).collect(),
+        };
+        let want_words = matches!(
+            params.timestamps,
+            TimestampKind::Auto | TimestampKind::Word | TimestampKind::Token
+        );
+        let chunker = ChunkerParams {
+            sample_rate: self.hp.fe_sample_rate,
+            max_audio_clip_s: self.hp.chunk_max_audio_clip_s,
+            overlap_s: self.hp.chunk_overlap_s,
+            energy_window: self.hp.chunk_energy_window,
+        };
+        let cap = params
+            .max_tokens
+            .map(|m| (prompt.len() + m).min(self.hp.gen_max_length))
+            .unwrap_or(self.hp.gen_max_length);
+        let frame_sec = self.hp.fe_hop_length as f64 / self.hp.fe_sample_rate as f64;
+
+        struct ChunkJob {
+            audio_idx: usize,
+            chunk_start_s: f64,
+            chunk_end_s: f64,
+            n_valid: usize,
+            ctc_logits: Option<Vec<f32>>,
+            wbh_logits: Option<Vec<f32>>,
+            t_full: usize,
+        }
+
+        let mut jobs: Vec<ChunkJob> = Vec::new();
+        let mut self_kvs: Vec<Vec<SelfKvV2<Cpu>>> = Vec::new();
+        let mut cross_kvs: Vec<Vec<CrossKvV2<Cpu>>> = Vec::new();
+        let mut next_toks: Vec<i32> = Vec::new();
+        let mut n_pasts: Vec<usize> = Vec::new();
+        let mut generated: Vec<Vec<i32>> = Vec::new();
+        let mut done: Vec<bool> = Vec::new();
+        let mut rngs: Vec<crate::SampleRng> = Vec::new();
+
+        for (audio_idx, audio) in audios.iter().enumerate() {
+            if audio.is_empty() {
+                continue;
+            }
+            let chunks = if fits_single_pass(audio.len(), &chunker) {
+                vec![ChunkSpan { start: 0, end: audio.len() }]
+            } else {
+                split_audio_chunks_energy(audio, &chunker)
+            };
+            for chunk in chunks {
+                let slice = &audio[chunk.start..chunk.end];
+                let n_valid = slice.len() / self.hp.fe_hop_length;
+                if n_valid == 0 {
+                    continue;
+                }
+                let mel_res = self.mel.compute(slice, None);
+                let n_valid_clamped = n_valid.min(mel_res.n_frames);
+                let enc = run_encoder(
+                    &self.weights,
+                    &self.hp,
+                    &mel_res.mel,
+                    mel_res.n_frames,
+                    n_valid_clamped,
+                    want_words,
+                    &self.device,
+                );
+                let enc_dec = crate::to_backend::<2, B, Cpu>(enc.enc_dec_valid.clone(), &self.dec_device);
+                let cross_kv = precompute_cross_kv(&enc_dec, &self.weights, &self.hp);
+                let mut self_kv: Vec<SelfKvV2<Cpu>> = (0..self.hp.dec_n_layers)
+                    .map(|_| SelfKvV2 { k: None, v: None })
+                    .collect();
+                let logits = decoder_step(
+                    &prompt,
+                    0,
+                    &self.weights,
+                    &self.hp,
+                    &mut self_kv,
+                    &cross_kv,
+                    &self.dec_device,
+                );
+                let job_id = jobs.len();
+                let mut rng = crate::SampleRng::new(0x434f_4856_3202 ^ (job_id as u64 + 1));
+                let next = sample_last_row(logits, params.temperature, &mut rng);
+                let mut gen = Vec::new();
+                let is_done = next == self.hp.eos_id || prompt.len() + 1 >= cap;
+                if next != self.hp.eos_id {
+                    gen.push(next);
+                }
+                jobs.push(ChunkJob {
+                    audio_idx,
+                    chunk_start_s: chunk.start as f64 / self.hp.fe_sample_rate as f64,
+                    chunk_end_s: chunk.end as f64 / self.hp.fe_sample_rate as f64,
+                    n_valid: n_valid_clamped,
+                    ctc_logits: enc.ctc_logits,
+                    wbh_logits: enc.wbh_logits,
+                    t_full: enc.t_full,
+                });
+                self_kvs.push(self_kv);
+                cross_kvs.push(cross_kv);
+                next_toks.push(next);
+                n_pasts.push(prompt.len());
+                generated.push(gen);
+                done.push(is_done);
+                rngs.push(rng);
+            }
+        }
+
+        let mut aborted = false;
+        loop {
+            let live: Vec<usize> = (0..jobs.len())
+                .filter(|&s| !done[s] && n_pasts[s] + 1 < cap)
+                .collect();
+            if live.is_empty() {
+                break;
+            }
+            if params.aborted() {
+                aborted = true;
+                break;
+            }
+            let step_toks: Vec<i32> = live.iter().map(|&s| next_toks[s]).collect();
+            let step_pasts: Vec<usize> = live.iter().map(|&s| n_pasts[s]).collect();
+            let logits = decoder_step_batch(
+                &step_toks,
+                &step_pasts,
+                &self.weights,
+                &self.hp,
+                &mut self_kvs,
+                &cross_kvs,
+                &live,
+                &self.dec_device,
+            );
+            let [b_act, vocab] = logits.dims();
+            let data = crate::host_vec(&logits);
+            debug_assert_eq!(b_act, live.len());
+            for (bi, &s) in live.iter().enumerate() {
+                n_pasts[s] += 1;
+                let row = &data[bi * vocab..(bi + 1) * vocab];
+                let next = crate::sample_f32(row, params.temperature, &mut rngs[s]);
+                next_toks[s] = next;
+                if next == self.hp.eos_id {
+                    done[s] = true;
+                    continue;
+                }
+                generated[s].push(next);
+            }
+        }
+
+        let mut per_audio_segs: Vec<Vec<Segment>> = vec![Vec::new(); audios.len()];
+        let mut per_audio_texts: Vec<Vec<String>> = vec![Vec::new(); audios.len()];
+        let mut per_audio_gen: Vec<usize> = vec![0; audios.len()];
+
+        for (s, job) in jobs.into_iter().enumerate() {
+            per_audio_gen[job.audio_idx] += generated[s].len();
+            let piece_text = self.text.decode(&generated[s]);
+            let words = if want_words && !piece_text.is_empty() {
+                let (ctc_words, label_err) = self.text.map_to_ctc_labels(&piece_text, &lang);
+                let aligned = align_row(
+                    &ctc_words,
+                    label_err,
+                    job.ctc_logits.as_deref().unwrap_or(&[]),
+                    job.t_full,
+                    self.hp.ctc_n_classes,
+                    self.hp.ctc_blank_id,
+                    job.wbh_logits.as_deref().unwrap_or(&[]),
+                    job.n_valid,
+                    &AlignParams {
+                        subsampling_factor: self.hp.ts_sub_factor,
+                        window_frames: self.hp.ts_window_frames,
+                        penalty: self.hp.ts_penalty,
+                        min_duration_frames: self.hp.ts_min_duration,
+                    },
+                );
+                aligned
+                    .into_iter()
+                    .map(|aw| Word {
+                        start: job.chunk_start_s + aw.start_frame as f64 * frame_sec,
+                        end: job.chunk_start_s + aw.end_frame as f64 * frame_sec,
+                        text: aw.text,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !piece_text.is_empty() {
+                per_audio_texts[job.audio_idx].push(piece_text.clone());
+                per_audio_segs[job.audio_idx].push(Segment {
+                    start: job.chunk_start_s,
+                    end: job.chunk_end_s,
+                    text: piece_text,
+                    words,
+                    speaker: None,
+                });
+            }
+        }
+
+        let elapsed = t0.elapsed().as_secs_f64();
+        (0..audios.len())
+            .map(|i| {
+                let no_space = self.hp.no_space_languages.iter().any(|l| l == &lang)
+                    || (lang == "auto"
+                        && per_audio_texts[i]
+                            .iter()
+                            .any(|t| is_chinese_or_japanese_script(t)));
+                let full_text = if no_space {
+                    per_audio_texts[i].join("")
+                } else {
+                    per_audio_texts[i].join(" ")
+                };
+                let mut tr = Transcript::new(full_text);
+                tr.segments = std::mem::take(&mut per_audio_segs[i]);
+                tr.language = if lang == "auto" { None } else { Some(lang.clone()) };
+                tr.decode_secs = elapsed;
+                if elapsed > 0.0 {
+                    tr.tokens_per_second = per_audio_gen[i] as f64 / elapsed;
+                }
+                transcribe_core::session::partial(Ok(tr), aborted)
+            })
+            .collect()
     }
 }
 

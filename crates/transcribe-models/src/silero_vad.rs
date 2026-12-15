@@ -937,7 +937,9 @@ impl<B: Backend> Session for SileroVad<B> {
 
         Ok(Transcript {
             text: lines.join("\n"),
+            raw_text: None,
             segments,
+            tokens: Vec::new(),
             language: None,
             tokens_per_second: 0.0,
             decode_secs,

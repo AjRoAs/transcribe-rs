@@ -3,9 +3,8 @@
 //! Port of transcribe.cpp's `src/arch/canary_qwen/` (FastConformer perception encoder
 //! + Linear(1024 -> 2048) projection + Qwen3-1.7B causal LM decoder).
 
-use crate::qwen3_asr::{argmax_f32, KvCache, Qwen3DecConfig, Qwen3Decoder};
+use crate::qwen3_asr::{KvCache, Qwen3DecConfig, Qwen3Decoder};
 use burn::tensor::backend::Backend;
-use burn::tensor::Tensor;
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
@@ -226,11 +225,6 @@ impl<B: Backend> CanaryQwen<B> {
             prompt_suffix_ids,
         })
     }
-
-    /// Feed `x: [T, hidden]` at `n_past`; greedy next token.
-    fn decode_embeds(&self, x: Tensor<B, 2>, n_past: usize, kv: &mut KvCache<B>) -> Result<i32, SessionError> {
-        Ok(argmax_f32(&self.decoder.forward_last_logits(x, n_past, kv, &self.device)?))
-    }
 }
 
 impl<B: Backend> Session for CanaryQwen<B> {
@@ -238,8 +232,8 @@ impl<B: Backend> Session for CanaryQwen<B> {
         "canary_qwen"
     }
 
-    fn supports(&self, _feature: Feature) -> bool {
-        false
+    fn supports(&self, feature: Feature) -> bool {
+        matches!(feature, Feature::Vocabulary)
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
@@ -249,7 +243,7 @@ impl<B: Backend> Session for CanaryQwen<B> {
     fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let eos = self.hp.eos_token_id;
-        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos, params.abort.as_ref(), &self.device);
+        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, params.temperature, params.spec_drafts, &|t| t == eos, params.abort.as_ref(), &self.device);
         done.into_iter()
             .map(|r| {
                 let (seq, (duration, t0)) = r?;
@@ -272,10 +266,24 @@ impl<B: Backend> Session for CanaryQwen<B> {
 
 impl<B: Backend> CanaryQwen<B> {
     /// Prompt of one clip (template ids and audio rows), with its length.
-    pub(crate) fn prompt_pieces(&self, audio: &[f32], _params: &RunParams) -> Result<(Vec<crate::qwen3_asr::PromptPiece>, usize), SessionError> {
+    pub(crate) fn prompt_pieces(&self, audio: &[f32], params: &RunParams) -> Result<(Vec<crate::qwen3_asr::PromptPiece>, usize), SessionError> {
         if audio.is_empty() {
             return Err(SessionError::Other("canary_qwen: empty audio".into()));
         }
+        let terms = transcribe_core::prompting::terms(&params.phrases);
+        let prefix_ids = if terms.is_empty() {
+            self.prompt_prefix_ids.clone()
+        } else {
+            for t in &terms {
+                transcribe_core::prompting::check_plain_text(&self.tok, t, "vocabulary")?;
+            }
+            let mut ids = vec![self.prompt_prefix_ids[0]];
+            ids.extend(
+                self.tok
+                    .encode(&format!("user\nTranscribe the following (keywords: {}): ", terms.join(", ")))?,
+            );
+            ids
+        };
         let mel_res = self.mel.compute(audio, None);
         let (mel_buf, mel_frames) = drop_nemo_padding_frame(
             &mel_res.mel,
@@ -299,11 +307,11 @@ impl<B: Backend> CanaryQwen<B> {
         let [t_enc, _] = audio_emb.dims();
 
         let pieces = vec![
-            crate::qwen3_asr::PromptPiece::Ids(self.prompt_prefix_ids.clone()),
+            crate::qwen3_asr::PromptPiece::Ids(prefix_ids.clone()),
             crate::qwen3_asr::PromptPiece::Rows(crate::host_vec(&audio_emb)),
             crate::qwen3_asr::PromptPiece::Ids(self.prompt_suffix_ids.clone()),
         ];
-        let t_prompt = self.prompt_prefix_ids.len() + t_enc + self.prompt_suffix_ids.len();
+        let t_prompt = prefix_ids.len() + t_enc + self.prompt_suffix_ids.len();
         if t_prompt >= self.hp.dec_max_position {
             return Err(SessionError::Other(format!(
                 "canary_qwen: prompt len {t_prompt} exceeds max_position {}",
@@ -326,7 +334,9 @@ impl<B: Backend> CanaryQwen<B> {
             .unwrap_or(K_GEN_RESERVE)
             .min(self.hp.dec_max_position.saturating_sub(t_prompt));
 
-        let next = self.decode_embeds(prompt_emb, 0, &mut kv_cache)?;
+        let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv_cache, &self.device)?;
+        let mut rng = crate::SampleRng::new(0x4341_4e51_5701);
+        let next = crate::sample_f32(&logits, params.temperature, &mut rng);
         let seq = crate::qwen3_asr::BatchSeq { kv: kv_cache, pos: t_prompt, next, generated: Vec::new(), max_new };
         Ok((seq, (audio.len() as f64 / self.hp.fe_sample_rate as f64, t0)))
     }

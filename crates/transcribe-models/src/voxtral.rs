@@ -4,7 +4,7 @@
 //! voxtral-small-24b-2507).
 
 use crate::fast_linear::{FastLinear, LinExt};
-use crate::qwen3_asr::{argmax_f32, decode_prepared, embed_prompt, BatchSeq, DecVariant, KvCache, PromptPiece, Qwen3DecConfig, Qwen3Decoder};
+use crate::qwen3_asr::{decode_prepared, embed_prompt, BatchSeq, DecVariant, KvCache, PromptPiece, Qwen3DecConfig, Qwen3Decoder};
 use std::time::Instant;
 
 use crate::fast_ops::{attention, gelu};
@@ -655,13 +655,43 @@ impl<B: Backend> Voxtral<B> {
         let prefix_len = ids.len();
         ids.extend(std::iter::repeat_n(self.hp.audio_token_id, n_audio));
 
+        let terms = transcribe_core::prompting::terms(&params.phrases);
+        for t in &terms {
+            transcribe_core::prompting::check_plain_text(&self.tok, t, "vocabulary")?;
+        }
         let instruction = match params.task {
-            Task::Translate => Some(format!(
-                "Translate this to {}.",
-                lang_name_for(params.target_language.as_deref())
-            )),
-            Task::Instruct => params.prompt.clone(),
-            Task::Transcribe => None,
+            Task::Translate => {
+                let mut s = format!(
+                    "Translate this to {}.",
+                    lang_name_for(params.target_language.as_deref())
+                );
+                if !terms.is_empty() {
+                    s.push_str(&format!(" Keywords: {}", terms.join(", ")));
+                }
+                Some(s)
+            }
+            Task::Instruct => params.prompt.clone().map(|mut p| {
+                if !terms.is_empty() {
+                    p.push_str(&format!("\nKeywords: {}", terms.join(", ")));
+                }
+                p
+            }),
+            Task::Transcribe => {
+                if terms.is_empty() {
+                    None
+                } else {
+                    let lang_hint = params
+                        .language
+                        .as_deref()
+                        .filter(|l| !l.is_empty())
+                        .map(|l| format!(" in {}", lang_name_for(Some(l))))
+                        .unwrap_or_default();
+                    Some(format!(
+                        "Transcribe the audio{lang_hint}. Keywords: {}",
+                        terms.join(", ")
+                    ))
+                }
+            }
         };
 
         if let Some(instr) = instruction {
@@ -711,7 +741,9 @@ impl<B: Backend> Voxtral<B> {
         let max_new = params.max_tokens.unwrap_or(default_budget).min(model_max - t_prompt);
         let x = embed_prompt(&self.decoder, &pieces, 1.0, &self.dec_device);
         let mut kv = KvCache::new(self.hp.dec_n_layers);
-        let next = argmax_f32(&self.decoder.forward_last_logits(x, 0, &mut kv, &self.dec_device)?);
+        let logits = self.decoder.forward_last_logits(x, 0, &mut kv, &self.dec_device)?;
+        let mut rng = crate::SampleRng::new(0x564f_5854_5201);
+        let next = crate::sample_f32(&logits, params.temperature, &mut rng);
         if std::env::var_os("TRANSCRIBE_TIMINGS").is_some() {
             eprintln!("voxtral timings: mel+encode+prefill={:.0} ms ({t_prompt} tokens)", t0.elapsed().as_secs_f64() * 1e3);
         }
@@ -757,7 +789,7 @@ impl<B: Backend> Session for Voxtral<B> {
     }
 
     fn supports(&self, feature: Feature) -> bool {
-        matches!(feature, Feature::Instruct)
+        matches!(feature, Feature::Instruct | Feature::Vocabulary)
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
@@ -772,7 +804,7 @@ impl<B: Backend> Session for Voxtral<B> {
             .map(|a| if a.is_empty() { Err(SessionError::Other(String::new())) } else { self.prepare(a, params) })
             .collect();
         let eos = self.specials.eos;
-        let (done, aborted) = decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos, params.abort.as_ref(), &self.dec_device);
+        let (done, aborted) = decode_prepared(&self.decoder, prepared, 1.0, params.temperature, params.spec_drafts, &|t| t == eos, params.abort.as_ref(), &self.dec_device);
         done.into_iter()
             .zip(audios)
             .map(|(r, a)| {

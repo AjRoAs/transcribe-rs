@@ -46,6 +46,9 @@ struct HParams {
     do_normalize: bool,
     sample_rate: usize,
     blank_id: i32,
+    /// CTC word-separator piece: `|` (fairseq letter targets, the 960h
+    /// checkpoints) or `" "` (omniASR's character vocabulary).
+    word_delimiter: String,
 }
 
 fn req<T>(v: Option<T>, key: &str) -> Result<T, SessionError> {
@@ -74,6 +77,7 @@ impl HParams {
             do_normalize: g.get_bool("stt.wav2vec2.do_normalize").unwrap_or(true),
             sample_rate: u("stt.frontend.sample_rate")?,
             blank_id: req(g.get_i32("stt.wav2vec2.blank_id").or_else(|| g.get_u32("stt.wav2vec2.blank_id").map(|v| v as i32)), "blank_id")?,
+            word_delimiter: g.get_str("stt.wav2vec2.word_delimiter").filter(|s| !s.is_empty()).unwrap_or("|").to_string(),
         };
         let n = hp.conv_dim.len();
         if n == 0 || hp.conv_kernel.len() != n || hp.conv_stride.len() != n || hp.n_heads == 0 || hp.hidden % hp.n_heads != 0 {
@@ -355,20 +359,26 @@ impl<B: Backend> Wav2Vec2<B> {
     }
 
     /// CTC label ids of a transcript: characters of the vocabulary (tried
-    /// as written, then upper/lower-cased), each word closed by `|` — the
-    /// fairseq letter-target format the 960h checkpoints learned (they emit
-    /// a final `|`).
+    /// as written, then upper/lower-cased) with words joined by the word
+    /// delimiter. Fairseq letter targets (`|`, the 960h checkpoints) close
+    /// every word, the last one too, as those models emit it; a space
+    /// delimiter (omniASR) only separates words.
     fn char_targets(&self, text: &str) -> Result<Vec<i32>, SessionError> {
         let find = |p: &str| self.tokens.iter().position(|t| t == p).map(|i| i as i32);
-        let sep = find("|").ok_or_else(|| SessionError::Other("wav2vec2: vocabulary has no word separator '|'".into()))?;
+        let delim = self.hp.word_delimiter.as_str();
+        let sep = find(delim).ok_or_else(|| SessionError::Other(format!("wav2vec2: vocabulary has no word separator {delim:?}")))?;
+        let close_last = delim == "|";
         let mut ids = Vec::new();
-        for word in text.split_whitespace() {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        for (wi, word) in words.iter().enumerate() {
             for c in word.chars() {
                 let s = c.to_string();
                 let id = find(&s).or_else(|| find(&s.to_uppercase())).or_else(|| find(&s.to_lowercase()));
                 ids.push(id.ok_or_else(|| SessionError::Other(format!("wav2vec2: character {c:?} is not in the vocabulary")))?);
             }
-            ids.push(sep);
+            if close_last || wi + 1 < words.len() {
+                ids.push(sep);
+            }
         }
         Ok(ids)
     }
@@ -425,8 +435,8 @@ impl<B: Backend> Session for Wav2Vec2<B> {
                 let mut phrases = Vec::new();
                 for term in &terms {
                     if let Ok(mut ids) = self.char_targets(term) {
-                        // Drop trailing word separator `|` so the phrase matches at utterance end too.
-                        if ids.last().and_then(|&id| self.tokens.get(id as usize)).map(String::as_str) == Some("|") {
+                        // Drop a trailing word separator so the phrase matches at utterance end too.
+                        if ids.last().and_then(|&id| self.tokens.get(id as usize)).map(String::as_str) == Some(self.hp.word_delimiter.as_str()) {
                             ids.pop();
                         }
                         if !ids.is_empty() {
@@ -446,6 +456,8 @@ impl<B: Backend> Session for Wav2Vec2<B> {
         let mut res = stamp_result(
             || {
                 let mut words: Vec<Word> = Vec::new();
+                let mut token_rows: Vec<transcribe_core::session::Token> = Vec::new();
+                let emit_tokens = matches!(params.timestamps, transcribe_core::session::TimestampKind::Token | transcribe_core::session::TimestampKind::Auto);
                 let mut cur: Option<Word> = None;
                 for (ci, part) in audio.chunks(chunk).enumerate() {
                     if params.aborted() {
@@ -464,7 +476,18 @@ impl<B: Backend> Session for Wav2Vec2<B> {
                     for (&id, &f) in ids.iter().zip(&frames) {
                         let piece = self.tokens.get(id as usize).map(String::as_str).unwrap_or("");
                         let (start, end) = (offset + f as f64 * secs_per_frame, offset + (f + 1) as f64 * secs_per_frame);
-                        if piece == "|" {
+                        if emit_tokens {
+                            token_rows.push(transcribe_core::session::Token {
+                                id,
+                                text: piece.to_string(),
+                                start,
+                                end,
+                                p: 1.0,
+                                seg_index: Some(0),
+                                word_index: None,
+                            });
+                        }
+                        if piece == self.hp.word_delimiter {
                             words.extend(cur.take());
                         } else {
                             match cur.as_mut() {
@@ -490,7 +513,9 @@ impl<B: Backend> Session for Wav2Vec2<B> {
                 };
                 Ok(Transcript {
                     text,
+                    raw_text: None,
                     segments: if n_tokens > 0 { vec![seg] } else { Vec::new() },
+                    tokens: token_rows,
                     language: params.language.clone(),
                     tokens_per_second: 0.0,
                     decode_secs: 0.0,

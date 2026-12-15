@@ -665,6 +665,28 @@ impl SortformerStreamParams {
         }
         p
     }
+
+    /// [`Self::from_hparams`] with a public diarize preset applied
+    /// (transcribe.cpp `resolve_stream_params`): 0 DEFAULT (GGUF cfg),
+    /// 1 VERY_HIGH_LATENCY, 2 HIGH_LATENCY, 3 LOW_LATENCY.
+    pub fn resolve(hp: &SortformerHParams, preset: u32) -> Self {
+        let mut p = Self::from_hparams(hp);
+        // (chunk_len, chunk_right_context, fifo_len, spkcache_update_period, spkcache_len)
+        let row = match preset {
+            1 => Some((340, 40, 40, 300, 188)),
+            2 => Some((124, 1, 124, 124, 188)),
+            3 => Some((6, 7, 188, 144, 188)),
+            _ => None,
+        };
+        if let Some((c, rc, f, up, sc)) = row {
+            p.chunk_len = c;
+            p.chunk_right_context = rc;
+            p.fifo_len = f;
+            p.spkcache_update_period = up;
+            p.spkcache_len = sc;
+        }
+        p
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1020,6 +1042,8 @@ pub struct Sortformer<B: Backend> {
     mel: MelFrontend,
     device: B::Device,
     stream_pcm: Vec<f32>,
+    /// Public diarize preset (0 = GGUF cfg), see [`SortformerStreamParams::resolve`].
+    preset: u32,
 }
 
 impl<B: Backend> Sortformer<B> {
@@ -1051,11 +1075,12 @@ impl<B: Backend> Sortformer<B> {
             mel,
             device: device.clone(),
             stream_pcm: Vec::new(),
+            preset: 0,
         })
     }
 
     fn run_streaming_mel(&self, mel_buf: &[f32], mel_n_frames: usize, abort: Option<&transcribe_core::session::AbortHook>) -> (Vec<f32>, usize, bool) {
-        let p = SortformerStreamParams::from_hparams(&self.hp);
+        let p = SortformerStreamParams::resolve(&self.hp, self.preset);
         let ed = self.hp.enc_d_model;
         let n_spk = self.hp.max_speakers;
         let sub = self.hp.enc_subsampling_factor;
@@ -1146,6 +1171,14 @@ impl<B: Backend> Session for Sortformer<B> {
         "sortformer"
     }
 
+    fn set_diarize_preset(&mut self, preset: u32) -> Result<(), SessionError> {
+        if preset > 3 {
+            return Err(SessionError::Other(format!("sortformer: diarize preset {preset} out of range")));
+        }
+        self.preset = preset;
+        Ok(())
+    }
+
     fn supports(&self, feature: Feature) -> bool {
         matches!(feature, Feature::Diarization | Feature::Streaming | Feature::Timestamps)
     }
@@ -1164,7 +1197,9 @@ impl<B: Backend> Session for Sortformer<B> {
                 let text = format_diar_text(&segments);
                 Ok(Transcript {
                     text,
+                    raw_text: None,
                     segments,
+                    tokens: Vec::new(),
                     language: None,
                     tokens_per_second: 0.0,
                     decode_secs: 0.0,

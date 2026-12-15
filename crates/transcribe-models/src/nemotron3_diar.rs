@@ -452,6 +452,30 @@ impl StreamParams {
             max_index: hp.max_index,
         }
     }
+
+    /// [`Self::from_hparams`] with a public diarize preset applied
+    /// (transcribe.cpp `resolve_stream_params`, NVIDIA card presets): 0
+    /// DEFAULT (GGUF cfg), 1 VERY_HIGH_LATENCY, 2 LOW_LATENCY, 3
+    /// VERY_LOW_LATENCY, 4 ULTRA_LOW_LATENCY.
+    pub fn resolve(hp: &Nemotron3DiarHParams, preset: u32) -> Self {
+        let mut p = Self::from_hparams(hp);
+        // (spkcache_len, fifo_len, chunk_len, chunk_right_context, spkcache_update_period)
+        let row = match preset {
+            1 => Some((264, 40, 340, 40, 300)),
+            2 => Some((264, 264, 9, 4, 222)),
+            3 => Some((264, 264, 6, 2, 222)),
+            4 => Some((264, 264, 3, 1, 222)),
+            _ => None,
+        };
+        if let Some((sc, f, c, rc, up)) = row {
+            p.spkcache_len = sc;
+            p.fifo_len = f;
+            p.chunk_len = c;
+            p.chunk_right_context = rc;
+            p.spkcache_update_period = up;
+        }
+        p
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -696,6 +720,8 @@ pub struct Nemotron3Diar<B: Backend> {
     mel: MelFrontend,
     device: B::Device,
     stream_pcm: Vec<f32>,
+    /// Public diarize preset (0 = GGUF cfg), see [`StreamParams::resolve`].
+    preset: u32,
 }
 
 impl<B: Backend> Nemotron3Diar<B> {
@@ -728,11 +754,12 @@ impl<B: Backend> Nemotron3Diar<B> {
             mel,
             device: device.clone(),
             stream_pcm: Vec::new(),
+            preset: 0,
         })
     }
 
     fn run_streaming_mel(&self, mel_buf: &[f32], mel_n_frames: usize, abort: Option<&transcribe_core::session::AbortHook>) -> (Vec<f32>, usize, bool) {
-        let p = StreamParams::from_hparams(&self.hp);
+        let p = StreamParams::resolve(&self.hp, self.preset);
         let d = self.hp.enc_d_model;
         let sub = self.hp.enc_subsampling_factor;
         let nm = self.hp.fe_num_mels;
@@ -845,6 +872,14 @@ impl<B: Backend> Session for Nemotron3Diar<B> {
         "nemotron3_diar"
     }
 
+    fn set_diarize_preset(&mut self, preset: u32) -> Result<(), SessionError> {
+        if preset > 4 {
+            return Err(SessionError::Other(format!("nemotron3_diar: diarize preset {preset} out of range")));
+        }
+        self.preset = preset;
+        Ok(())
+    }
+
     fn supports(&self, feature: Feature) -> bool {
         matches!(feature, Feature::Diarization | Feature::Streaming | Feature::Timestamps)
     }
@@ -863,7 +898,9 @@ impl<B: Backend> Session for Nemotron3Diar<B> {
                 let text = format_diar_text(&segments);
                 Ok(Transcript {
                     text,
+                    raw_text: None,
                     segments,
+                    tokens: Vec::new(),
                     language: None,
                     tokens_per_second: 0.0,
                     decode_secs: 0.0,

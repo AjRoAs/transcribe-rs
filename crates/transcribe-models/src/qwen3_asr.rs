@@ -226,6 +226,8 @@ pub(crate) fn decode_prepared<D: Backend, P>(
     decoder: &Qwen3Decoder<D>,
     prepared: Vec<Result<(BatchSeq<D>, P), SessionError>>,
     embed_mult: f32,
+    temperature: f32,
+    spec_drafts: Option<usize>,
     stop: &dyn Fn(i32) -> bool,
     abort: Option<&transcribe_core::session::AbortHook>,
     device: &D::Device,
@@ -241,7 +243,7 @@ pub(crate) fn decode_prepared<D: Backend, P>(
             Err(e) => out.push(Some(Err(e))),
         }
     }
-    let aborted = match decoder.greedy_batch(&mut seqs, embed_mult, stop, abort, device) {
+    let aborted = match decoder.decode_batch(&mut seqs, embed_mult, temperature, spec_drafts, stop, abort, device) {
         Ok(a) => a,
         Err(e) => {
             let r = out
@@ -524,6 +526,27 @@ impl<B: Backend> Qwen3Decoder<B> {
         crate::lora_train::target_xent(logits, 0, targets, device)
     }
 
+    /// Training loss over a pre-assembled input sequence `x: [T, hidden]` with
+    /// optional per-layer FFN scale vectors (`voxtral_realtime`). Row
+    /// `first + j` predicts `targets[j]`.
+    pub(crate) fn sequence_xent_from_inputs(
+        &self,
+        x: Tensor<B, 2>,
+        first: usize,
+        targets: &[i32],
+        ffn_scale: Option<&[Vec<f32>]>,
+        device: &B::Device,
+    ) -> Tensor<B, 1> {
+        let [t, h] = x.dims();
+        let n = targets.len();
+        assert!(n > 0 && first + n <= t, "sequence_xent_from_inputs: invalid target range");
+        let mut kv = KvCache::new(self.cfg.n_layers);
+        let hidden = self.forward_hidden(x, 0, &mut kv, device, ffn_scale);
+        let rows = rms_norm_2d(hidden.slice([first..first + n, 0..h]), &self.final_norm_w, self.cfg.rms_norm_eps);
+        let logits = self.lm.logits(rows) / self.cfg.variant.logits_div;
+        crate::lora_train::target_xent(logits, 0, targets, device)
+    }
+
     pub fn embed_ids(&self, ids: &[i32], device: &B::Device) -> Tensor<B, 2> {
         self.lm.embed(ids, device)
     }
@@ -738,15 +761,73 @@ impl<B: Backend> Qwen3Decoder<B> {
     /// `stop(token)` or after `max_new` tokens; `embed_mult` scales the token
     /// embeddings (Granite). Off the CPU it steps the sequences one by one.
     /// Returns whether `abort` fired (the sequences keep what they decoded).
-    pub fn greedy_batch(
+    pub fn decode_batch(
         &self,
         seqs: &mut [BatchSeq<B>],
         embed_mult: f32,
+        temperature: f32,
+        spec_drafts: Option<usize>,
         stop: &dyn Fn(i32) -> bool,
         abort: Option<&transcribe_core::session::AbortHook>,
         device: &B::Device,
     ) -> Result<bool, SessionError> {
         let vocab = self.cfg.vocab_size;
+        let k_spec = if temperature <= 0.0 && seqs.len() == 1 {
+            spec_drafts.unwrap_or(0).min(16)
+        } else {
+            0
+        };
+        if k_spec > 0 {
+            let s = &mut seqs[0];
+            let (mut passes, mut drafted, mut accepted, t0) = (0usize, 0usize, 0usize, std::time::Instant::now());
+            let timings = std::env::var_os("TRANSCRIBE_TIMINGS").is_some();
+            while !stop(s.next) && s.generated.len() < s.max_new {
+                if abort.is_some_and(|a| a.fired()) {
+                    return Ok(true);
+                }
+                s.generated.push(s.next);
+                let remaining = s.max_new - s.generated.len();
+                let draft = crate::draft_ngram(&s.generated, k_spec.min(remaining));
+                let mut ids = Vec::with_capacity(1 + draft.len());
+                ids.push(s.next);
+                ids.extend_from_slice(&draft);
+                let mut x = self.embed_ids(&ids, device);
+                if embed_mult != 1.0 {
+                    x = x * embed_mult;
+                }
+                passes += 1;
+                drafted += draft.len();
+                if draft.is_empty() {
+                    let logits = self.forward_last_logits(x, s.pos, &mut s.kv, device)?;
+                    s.next = argmax_f32(&logits);
+                    s.pos += 1;
+                } else {
+                    let logits = self.forward_all_logits_scaled(x, s.pos, &mut s.kv, device, None)?;
+                    let predicted: Vec<i32> = logits.chunks_exact(vocab).map(argmax_f32).collect();
+                    let mut n_accept = 0;
+                    while n_accept < draft.len()
+                        && predicted[n_accept] == draft[n_accept]
+                        && !stop(draft[n_accept])
+                        && s.generated.len() + n_accept < s.max_new
+                    {
+                        n_accept += 1;
+                    }
+                    accepted += n_accept;
+                    s.generated.extend_from_slice(&draft[..n_accept]);
+                    s.next = predicted[n_accept];
+                    s.pos += 1 + n_accept;
+                    if n_accept < draft.len() {
+                        s.kv.truncate(s.pos);
+                    }
+                }
+            }
+            if timings {
+                let dt = t0.elapsed().as_secs_f64();
+                eprintln!("qwen3 spec k={k_spec}: {passes} passes, {accepted}/{drafted} drafts accepted, {:.1} ms/pass", dt * 1e3 / passes.max(1) as f64);
+            }
+            return Ok(false);
+        }
+        let mut rng = crate::SampleRng::new(0x5157_454e_3302);
         loop {
             let live: Vec<usize> = (0..seqs.len()).filter(|&i| !stop(seqs[i].next) && seqs[i].generated.len() < seqs[i].max_new).collect();
             if live.is_empty() {
@@ -778,7 +859,7 @@ impl<B: Backend> Qwen3Decoder<B> {
                     let logits = self.forward_host_spans(host, &xs, &mut spans, None, false);
                     drop(spans);
                     for (j, &i) in live.iter().enumerate() {
-                        seqs[i].next = argmax_f32(&logits[j * vocab..(j + 1) * vocab]);
+                        seqs[i].next = crate::sample_f32(&logits[j * vocab..(j + 1) * vocab], temperature, &mut rng);
                         seqs[i].pos += 1;
                     }
                 }
@@ -786,7 +867,7 @@ impl<B: Backend> Qwen3Decoder<B> {
                     for (j, &i) in live.iter().enumerate() {
                         let row = x.clone().slice([j..j + 1, 0..self.cfg.hidden]);
                         let s = &mut seqs[i];
-                        s.next = argmax_f32(&self.forward_last_logits(row, s.pos, &mut s.kv, device)?);
+                        s.next = crate::sample_f32(&self.forward_last_logits(row, s.pos, &mut s.kv, device)?, temperature, &mut rng);
                         s.pos += 1;
                     }
                 }
@@ -1447,13 +1528,14 @@ impl<B: Backend> Session for Qwen3Asr<B> {
         // Encode and prefill each clip, then decode the prefilled ones together.
         let prepared = audios.iter().map(|a| self.prepare(a, params).map(|p| (p.seq, (p.user_lang, p.dur, p.t0)))).collect();
         let (eos, im_end) = (self.hp.eos_token_id, self.chat.im_end);
-        let (done, aborted) = decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos || t == im_end, params.abort.as_ref(), &self.dec_device);
+        let (done, aborted) = decode_prepared(&self.decoder, prepared, 1.0, params.temperature, params.spec_drafts, &|t| t == eos || t == im_end, params.abort.as_ref(), &self.dec_device);
         done.into_iter()
             .map(|r| {
                 let (seq, (user_lang, dur, t0)) = r?;
                 let raw = self.tok.decode(&seq.generated);
                 let (text, detected) = parse_qwen3_output(&raw, user_lang);
                 let mut tr = Transcript::new(text.clone());
+                tr.raw_text = Some(raw);
                 tr.language = detected;
                 if !text.is_empty() {
                     tr.segments.push(Segment { start: 0.0, end: dur, text, words: Vec::new(), speaker: None });
@@ -1505,7 +1587,8 @@ impl<B: Backend> Qwen3Asr<B> {
         let user_supplied_lang = params.language.as_deref().is_some_and(|l| !l.is_empty());
                 let mut kv = KvCache::new(self.decoder.cfg.n_layers);
                 let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &self.dec_device)?;
-                let next_tok = argmax_f32(&logits);
+                let mut rng = crate::SampleRng::new(0x5157_454e_3301);
+                let next_tok = crate::sample_f32(&logits, params.temperature, &mut rng);
 
                 if t_prompt + GEN_RESERVE > self.hp.dec_context {
                     return Err(SessionError::Other(format!(

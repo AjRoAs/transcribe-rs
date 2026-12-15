@@ -1295,18 +1295,12 @@ impl<B: Backend> Canary<B> {
         n_past: usize,
         self_kv: &mut [Option<(Tensor<Cpu, 3>, Tensor<Cpu, 3>)>],
         cross_kv: &[(Tensor<Cpu, 3>, Tensor<Cpu, 3>)],
+        temperature: f32,
+        rng: &mut crate::SampleRng,
     ) -> i32 {
         let logits = self.dec.forward(&self.hp, token_ids, n_past, self_kv, cross_kv, &self.dec_device, false);
         let data = crate::host_vec(&logits);
-        let mut best_id = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (i, &v) in data.iter().enumerate() {
-            if v > best_val {
-                best_val = v;
-                best_id = i;
-            }
-        }
-        best_id as i32
+        crate::sample_f32(&data, temperature, rng)
     }
 
     /// Encoder output `[t_enc, d_dec]` of one clip (host decoder backend).
@@ -1432,7 +1426,8 @@ impl<B: Backend> Session for Canary<B> {
                     .unwrap_or(K_GEN_RESERVE)
                     .min(self.hp.dec_max_position.saturating_sub(prompt_ids.len()));
 
-                let mut next = self.decode_step(&prompt_ids, 0, &mut self_kv, &cross_kv);
+                let mut rng = crate::SampleRng::new(0x4341_4e41_5201);
+                let mut next = self.decode_step(&prompt_ids, 0, &mut self_kv, &cross_kv, params.temperature, &mut rng);
                 let mut generated = Vec::new();
                 let mut n_past = prompt_ids.len();
                 while next != self.hp.eos_token_id && generated.len() < max_new {
@@ -1444,11 +1439,12 @@ impl<B: Backend> Session for Canary<B> {
                     if generated.len() >= max_new {
                         break;
                     }
-                    next = self.decode_step(&[next], n_past, &mut self_kv, &cross_kv);
+                    next = self.decode_step(&[next], n_past, &mut self_kv, &cross_kv, params.temperature, &mut rng);
                     n_past += 1;
                 }
                 n_generated = generated.len();
 
+                let raw = self.tok.decode(&generated);
                 let clean_ids: Vec<i32> = generated
                     .into_iter()
                     .filter(|&id| params.keep_special_tags || !self.tok.is_strippable_special(id))
@@ -1456,6 +1452,7 @@ impl<B: Backend> Session for Canary<B> {
                 let text = self.tok.decode(&clean_ids).trim().to_string();
                 let duration = audio.len() as f64 / self.hp.fe_sample_rate as f64;
                 let mut tr = Transcript::new(text.clone());
+                tr.raw_text = Some(raw);
                 tr.language = Some(params.language.clone().unwrap_or_else(|| "en".into()));
                 if !text.is_empty() {
                     tr.segments.push(Segment {
@@ -1491,11 +1488,13 @@ impl<B: Backend> Session for Canary<B> {
             max_new: usize,
             done: bool,
             t0: Instant,
+            rng: crate::SampleRng,
         }
         let t_start = Instant::now();
         let prepared: Vec<Result<Seq, SessionError>> = audios
             .iter()
-            .map(|audio| {
+            .enumerate()
+            .map(|(seq_idx, audio)| {
                 if audio.is_empty() {
                     return Err(SessionError::Other("canary: empty audio".into()));
                 }
@@ -1507,8 +1506,9 @@ impl<B: Backend> Session for Canary<B> {
                 let cross = self.dec.cross_kv(&self.hp, self.encode_clip(audio)?);
                 let mut kv: SelfKv<Cpu> = vec![None; self.dec.blocks.len()];
                 let max_new = params.max_tokens.unwrap_or(K_GEN_RESERVE).min(self.hp.dec_max_position.saturating_sub(prompt_ids.len()));
-                let next = self.decode_step(&prompt_ids, 0, &mut kv, &cross);
-                Ok(Seq { cross, kv, pos: prompt_ids.len(), next, generated: Vec::new(), max_new, done: false, t0 })
+                let mut rng = crate::SampleRng::new(0x4341_4e41_5202 ^ (seq_idx as u64 + 1));
+                let next = self.decode_step(&prompt_ids, 0, &mut kv, &cross, params.temperature, &mut rng);
+                Ok(Seq { cross, kv, pos: prompt_ids.len(), next, generated: Vec::new(), max_new, done: false, t0, rng })
             })
             .collect();
         let mut seqs: Vec<Seq> = Vec::new();
@@ -1565,7 +1565,7 @@ impl<B: Backend> Session for Canary<B> {
             let vocab = logits.len() / live.len();
             for (j, &i) in live.iter().enumerate() {
                 let s = &mut seqs[i];
-                s.next = crate::qwen3_asr::argmax_f32(&logits[j * vocab..(j + 1) * vocab]);
+                s.next = crate::sample_f32(&logits[j * vocab..(j + 1) * vocab], params.temperature, &mut s.rng);
                 s.pos += 1;
                 s.done = s.next == eos;
             }
@@ -1581,9 +1581,11 @@ impl<B: Backend> Session for Canary<B> {
                     return r.expect("error kept for a failed clip");
                 }
                 let s = seqs.next().expect("one sequence per prepared clip");
+                let raw = self.tok.decode(&s.generated);
                 let clean: Vec<i32> = s.generated.iter().copied().filter(|&id| params.keep_special_tags || !self.tok.is_strippable_special(id)).collect();
                 let text = self.tok.decode(&clean).trim().to_string();
                 let mut tr = Transcript::new(text.clone());
+                tr.raw_text = Some(raw);
                 tr.language = Some(params.language.clone().unwrap_or_else(|| "en".into()));
                 if !text.is_empty() {
                     tr.segments.push(Segment { start: 0.0, end: duration(audio), text, words: Vec::new(), speaker: None });

@@ -71,7 +71,10 @@ def main():
     w.add_bool("stt.wav2vec2.do_normalize", bool(pre.get("do_normalize", True)))
     w.add_uint32("stt.frontend.sample_rate", int(pre.get("sampling_rate", 16000)))
     w.add_uint32("stt.wav2vec2.blank_id", int(cfg.get("pad_token_id", 0)))
-    w.add_string("stt.wav2vec2.word_delimiter", "|")
+    tok_cfg_path = a.checkpoint / "tokenizer_config.json"
+    tok_cfg = json.loads(tok_cfg_path.read_text()) if tok_cfg_path.exists() else {}
+    # "|" for the fairseq letter vocabularies, " " for omniASR's character one.
+    w.add_string("stt.wav2vec2.word_delimiter", tok_cfg.get("word_delimiter_token") or "|")
     w.add_array("tokenizer.ggml.tokens", tokens)
 
     big = np.float16 if a.f16 else np.float32
