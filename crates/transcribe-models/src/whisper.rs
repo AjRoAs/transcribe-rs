@@ -18,7 +18,7 @@ use burn::tensor::{Int, Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::{GgufError, GgufFile, MetaValue};
 use transcribe_core::session::{
-    Feature, RunParams, Segment, Session, SessionError, Task, TimestampKind, Transcript,
+    Feature, RunParams, Segment, Session, SessionError, Task, TimestampKind, Transcript, Word,
 };
 use transcribe_core::tokenizer::Tokenizer;
 
@@ -832,6 +832,316 @@ fn decode_step<B: Backend, D: Backend>(
     w.dec_token_embd_t.forward(x)
 }
 
+// ---- Word-level timestamps (OpenAI Whisper cross-attention DTW) ------------
+
+/// Official OpenAI Whisper alignment `(layer, head)` presets; falls back to
+/// all heads in the upper half of decoder layers for custom architectures.
+fn whisper_alignment_heads(hp: &WhisperHParams) -> Vec<(usize, usize)> {
+    let raw: &[(usize, usize)] = match (hp.dec_n_layers, hp.dec_n_heads, hp.cap_lang_detect) {
+        (4, 6, true) => &[(2, 2), (3, 0), (3, 2), (3, 3), (3, 4), (3, 5)],
+        (4, 6, false) => &[(1, 0), (2, 0), (2, 5), (3, 0), (3, 1), (3, 2), (3, 3), (3, 4)],
+        (6, 8, true) => &[(3, 1), (4, 2), (4, 3), (4, 7), (5, 1), (5, 2), (5, 4), (5, 6)],
+        (6, 8, false) => &[(3, 3), (4, 7), (5, 1), (5, 5), (5, 7)],
+        (12, 12, true) => &[(5, 3), (5, 9), (8, 0), (8, 4), (8, 7), (8, 8), (9, 0), (9, 7), (9, 9), (10, 5)],
+        (12, 12, false) => &[
+            (6, 6), (7, 0), (7, 3), (7, 8), (8, 2), (8, 5), (8, 7), (9, 0),
+            (9, 4), (9, 8), (9, 10), (10, 0), (10, 1), (10, 2), (10, 3),
+            (10, 6), (10, 11), (11, 2), (11, 4),
+        ],
+        (24, 16, true) => &[(13, 15), (15, 4), (15, 15), (16, 1), (20, 0), (23, 4)],
+        (24, 16, false) => &[
+            (11, 4), (14, 1), (14, 12), (14, 14), (15, 4), (16, 0), (16, 4),
+            (16, 9), (17, 12), (17, 14), (18, 7), (18, 10), (18, 15), (20, 0),
+            (20, 3), (20, 9), (20, 14), (21, 12),
+        ],
+        (4, 20, true) => &[(2, 4), (2, 11), (3, 3), (3, 6), (3, 11), (3, 14)],
+        (32, 20, true) => &[
+            (10, 12), (13, 17), (16, 11), (16, 12), (16, 13), (17, 15), (17, 16),
+            (18, 4), (18, 11), (18, 19), (19, 11), (21, 2), (21, 3), (22, 3),
+            (22, 9), (22, 12), (23, 5), (23, 7), (23, 13), (25, 5), (26, 1),
+            (26, 12), (27, 15),
+        ],
+        _ => {
+            let mut out = Vec::new();
+            let start = hp.dec_n_layers / 2;
+            for l in start..hp.dec_n_layers {
+                for h in 0..hp.dec_n_heads {
+                    out.push((l, h));
+                }
+            }
+            return out;
+        }
+    };
+    raw.iter()
+        .copied()
+        .filter(|&(l, h)| l < hp.dec_n_layers && h < hp.dec_n_heads)
+        .collect()
+}
+
+/// Teacher-forced decoder pass collecting cross-attention weights for the
+/// selected alignment heads over `[prompt_ids..., generated_ids...]`.
+/// Returns one `[n_gen * n_audio_frames]` matrix per alignment head, where
+/// row `k` is the attention distribution at the step that predicted `generated_ids[k]`.
+fn collect_cross_attn_weights<B: Backend, D: Backend>(
+    w: &WhisperWeights<B, D>,
+    hp: &WhisperHParams,
+    cross_kv: &CrossKv<D>,
+    prompt_ids: &[i32],
+    generated_ids: &[i32],
+    n_audio_frames: usize,
+    device: &D::Device,
+) -> Vec<Vec<f32>> {
+    let align_heads = whisper_alignment_heads(hp);
+    if align_heads.is_empty() || generated_ids.is_empty() || prompt_ids.is_empty() || n_audio_frames == 0 {
+        return Vec::new();
+    }
+    let max_layer = align_heads.iter().map(|&(l, _)| l).max().unwrap_or(0);
+    let max_pos = hp.dec_max_target_positions;
+    let mut full_ids = Vec::with_capacity((prompt_ids.len() + generated_ids.len()).min(max_pos));
+    full_ids.extend_from_slice(prompt_ids);
+    let rem = max_pos.saturating_sub(full_ids.len());
+    let n_gen = generated_ids.len().min(rem);
+    if n_gen == 0 {
+        return Vec::new();
+    }
+    full_ids.extend_from_slice(&generated_ids[..n_gen]);
+    let n_tokens = full_ids.len();
+    let row_start = prompt_ids.len() - 1;
+
+    let d_model = hp.dec_d_model;
+    let n_heads = hp.dec_n_heads;
+    let head_dim = d_model / n_heads;
+    let scale = (head_dim as f32).powf(-0.5);
+
+    let idx = Tensor::<D, 1, Int>::from_data(TensorData::new(full_ids, [n_tokens]), device);
+    let tok_emb = w.dec_token_embd.clone().select(0, idx);
+    let pos_emb = w.dec_pos_emb.clone().slice([0..n_tokens, 0..d_model]);
+    let mut x = tok_emb + pos_emb;
+    let mask = if n_tokens > 1 {
+        Some(causal_mask::<D>(n_tokens, device))
+    } else {
+        None
+    };
+
+    let mut collected: Vec<Vec<f32>> = Vec::with_capacity(align_heads.len());
+    for (li, b) in w.dec_blocks.iter().enumerate() {
+        if li > max_layer {
+            break;
+        }
+        // Self-attention
+        let h = b.norm_self.forward(x.clone());
+        let q = split_heads(b.self_q.forward(h.clone()), n_heads, head_dim);
+        let k = split_heads(b.self_k.forward(h.clone()), n_heads, head_dim);
+        let v = split_heads(b.self_v.forward(h), n_heads, head_dim);
+        let self_out = b.self_out.forward(mha_attend(q, k, v, mask.clone(), head_dim));
+        x = x + self_out;
+
+        // Cross-attention
+        let h = b.norm_cross.forward(x.clone());
+        let q = split_heads(b.cross_q.forward(h), n_heads, head_dim);
+        let (ref ck, ref cv) = cross_kv.layers[li];
+        let layer_heads: Vec<usize> = align_heads
+            .iter()
+            .filter_map(|&(l, hh)| (l == li).then_some(hh))
+            .collect();
+        if layer_heads.is_empty() {
+            let cross_out = b.cross_out.forward(mha_attend(q, ck.clone(), cv.clone(), None, head_dim));
+            x = x + cross_out;
+        } else {
+            let t_enc = ck.dims()[1];
+            let n_frames = n_audio_frames.min(t_enc);
+            let scores = q.mm(ck.clone().swap_dims(1, 2)) * scale;
+            let probs = softmax(scores, 2);
+            let probs_host: Vec<f32> = crate::host_vec(&probs);
+            for &hh in &layer_heads {
+                let mut mat = Vec::with_capacity(n_gen * n_frames);
+                let h_base = hh * n_tokens * t_enc;
+                for k_idx in 0..n_gen {
+                    let src_row = h_base + (row_start + k_idx) * t_enc;
+                    mat.extend_from_slice(&probs_host[src_row..src_row + n_frames]);
+                }
+                collected.push(mat);
+            }
+            if li < max_layer {
+                let ctx = probs.mm(cv.clone());
+                let merged = ctx.swap_dims(0, 1).reshape([n_tokens, n_heads * head_dim]);
+                x = x + b.cross_out.forward(merged);
+            }
+        }
+        if li < max_layer {
+            let h = b.norm_ffn.forward(x.clone());
+            let ffn = b.ffn_fc2.forward(gelu(b.ffn_fc1.forward(h)));
+            x = x + ffn;
+        }
+    }
+    collected
+}
+
+fn median_filter_row(row: &[f32], width: usize) -> Vec<f32> {
+    let n = row.len();
+    if n == 0 || width <= 1 {
+        return row.to_vec();
+    }
+    let half = width / 2;
+    let mut buf = Vec::with_capacity(width);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        buf.clear();
+        for d in 0..width {
+            let idx = (i + d).saturating_sub(half).min(n - 1);
+            buf.push(row[idx]);
+        }
+        buf.sort_unstable_by(|a, b| a.total_cmp(b));
+        out.push(buf[buf.len() / 2]);
+    }
+    out
+}
+
+/// Classic DTW on a `[n_rows, n_cols]` cost matrix. Returns `(start_col, end_col_excl)`
+/// for each row `0..n_rows`.
+fn dtw_align_matrix(cost: &[f32], n_rows: usize, n_cols: usize) -> Vec<(usize, usize)> {
+    if n_rows == 0 || n_cols == 0 {
+        return Vec::new();
+    }
+    let stride = n_cols + 1;
+    let mut dp = vec![f32::INFINITY; (n_rows + 1) * stride];
+    let mut trace = vec![0u8; (n_rows + 1) * stride];
+    dp[0] = 0.0;
+    for i in 1..=n_rows {
+        for j in 1..=n_cols {
+            let c0 = dp[(i - 1) * stride + (j - 1)];
+            let c1 = dp[(i - 1) * stride + j];
+            let c2 = dp[i * stride + (j - 1)];
+            let (best, dir) = if c0 <= c1 && c0 <= c2 {
+                (c0, 0u8)
+            } else if c1 <= c2 {
+                (c1, 1u8)
+            } else {
+                (c2, 2u8)
+            };
+            dp[i * stride + j] = cost[(i - 1) * n_cols + (j - 1)] + best;
+            trace[i * stride + j] = dir;
+        }
+    }
+    let mut row_min = vec![usize::MAX; n_rows];
+    let mut row_max = vec![0usize; n_rows];
+    let mut i = n_rows;
+    let mut j = n_cols;
+    while i > 0 && j > 0 {
+        let r = i - 1;
+        let c = j - 1;
+        if c < row_min[r] {
+            row_min[r] = c;
+        }
+        if c + 1 > row_max[r] {
+            row_max[r] = c + 1;
+        }
+        match trace[i * stride + j] {
+            0 => {
+                i -= 1;
+                j -= 1;
+            }
+            1 => i -= 1,
+            _ => j -= 1,
+        }
+    }
+    row_min
+        .into_iter()
+        .zip(row_max)
+        .map(|(lo, hi)| if lo == usize::MAX { (0, 1.min(n_cols)) } else { (lo, hi.max(lo + 1)) })
+        .collect()
+}
+
+/// Compute word timestamps for a segment's text tokens using cross-attention DTW.
+fn align_whisper_segment_words(
+    head_mats: &[Vec<f32>],
+    n_audio_frames: usize,
+    text_token_indices: &[(usize, i32)],
+    frame_lo: usize,
+    frame_hi: usize,
+    time_offset_s: f64,
+    seg_start: f64,
+    seg_end: f64,
+    tok: &Tokenizer,
+) -> Vec<Word> {
+    let n_text = text_token_indices.len();
+    let f_lo = frame_lo.min(n_audio_frames.saturating_sub(1));
+    let f_hi = frame_hi.min(n_audio_frames).max(f_lo + 1);
+    let n_cols = f_hi - f_lo;
+    if head_mats.is_empty() || n_text == 0 || n_cols == 0 {
+        return Vec::new();
+    }
+    let mut avg = vec![0.0f32; n_text * n_cols];
+    let inv_heads = 1.0 / head_mats.len() as f32;
+    for mat in head_mats {
+        for (ri, &(gen_idx, _)) in text_token_indices.iter().enumerate() {
+            let base = gen_idx * n_audio_frames;
+            if base + f_hi > mat.len() {
+                continue;
+            }
+            let slice = &mat[base + f_lo..base + f_hi];
+            let mean = slice.iter().sum::<f32>() / n_cols as f32;
+            let var = slice.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n_cols as f32;
+            let inv_std = 1.0 / (var + 1e-6).sqrt();
+            let norm: Vec<f32> = slice.iter().map(|&v| (v - mean) * inv_std).collect();
+            let filt = median_filter_row(&norm, 7);
+            let dst = &mut avg[ri * n_cols..(ri + 1) * n_cols];
+            for (d, f) in dst.iter_mut().zip(filt) {
+                *d += f * inv_heads;
+            }
+        }
+    }
+    let cost: Vec<f32> = avg.into_iter().map(|v| -v).collect();
+    let spans = dtw_align_matrix(&cost, n_text, n_cols);
+
+    let mut words = Vec::new();
+    let mut cur_word = String::new();
+    let mut cur_start = seg_start;
+    let mut cur_end = seg_start;
+    for (&(_, tok_id), &(c0, c1)) in text_token_indices.iter().zip(&spans) {
+        let piece = tok.decode(&[tok_id]);
+        if piece.is_empty() {
+            continue;
+        }
+        let t0 = (time_offset_s + (f_lo + c0) as f64 * 0.02).clamp(seg_start, seg_end);
+        let t1 = (time_offset_s + (f_lo + c1) as f64 * 0.02).clamp(t0, seg_end);
+        let starts_ws = piece.chars().next().is_some_and(char::is_whitespace);
+        let trimmed = piece.trim();
+        if starts_ws && !cur_word.is_empty() {
+            words.push(Word {
+                start: cur_start,
+                end: cur_end,
+                text: cur_word.trim().to_string(),
+            });
+            cur_word.clear();
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if cur_word.is_empty() {
+            cur_start = t0;
+            cur_word.push_str(piece.trim_start());
+        } else {
+            cur_word.push_str(&piece);
+        }
+        cur_end = t1;
+    }
+    if !cur_word.trim().is_empty() {
+        words.push(Word {
+            start: cur_start,
+            end: cur_end,
+            text: cur_word.trim().to_string(),
+        });
+    }
+    // Eliminate 1-frame (20 ms) boundary overlap from vertical DTW transitions.
+    for i in 1..words.len() {
+        if words[i].start < words[i - 1].end {
+            words[i - 1].end = words[i].start.max(words[i - 1].start);
+        }
+    }
+    words
+}
+
 // ---- Decoding rules & metrics (exact port of model.cpp) ---------------------
 
 /// Exact port of `apply_whisper_timestamp_rules` in `model.cpp`.
@@ -934,6 +1244,8 @@ fn apply_whisper_timestamp_rules(
 
 struct WhisperSegmentResult {
     segments: Vec<Segment>,
+    /// `(begin, end)` index range into `generated_ids` for each entry in `segments`.
+    segment_token_ranges: Vec<(usize, usize)>,
     prev_chunk_segments: Vec<Vec<i32>>,
     segment_offset_frames: usize,
 }
@@ -950,6 +1262,7 @@ fn whisper_retrieve_segment(
 ) -> WhisperSegmentResult {
     let mut out = WhisperSegmentResult {
         segments: Vec::new(),
+        segment_token_ranges: Vec::new(),
         prev_chunk_segments: Vec::new(),
         segment_offset_frames: seek_num_frames,
     };
@@ -1028,6 +1341,7 @@ fn whisper_retrieve_segment(
                         words: Vec::new(),
                         speaker: None,
                     });
+                    out.segment_token_ranges.push((last_slice, current_slice));
                 }
             }
             out.prev_chunk_segments
@@ -1064,6 +1378,7 @@ fn whisper_retrieve_segment(
                     words: Vec::new(),
                     speaker: None,
                 });
+                out.segment_token_ranges.push((0, gn));
             }
         }
         if gn > 0 {
@@ -1387,9 +1702,9 @@ impl<B: Backend> Session for Whisper<B> {
         if audio.is_empty() {
             return Ok(Transcript::new(String::new()));
         }
-        if params.timestamps == TimestampKind::Word || params.timestamps == TimestampKind::Token {
+        if params.timestamps == TimestampKind::Token {
             return Err(SessionError::Unsupported(
-                "whisper: only segment timestamps are supported".into(),
+                "whisper: token timestamps are not supported".into(),
             ));
         }
 
@@ -1430,11 +1745,13 @@ impl<B: Backend> Session for Whisper<B> {
         // would force an initial timestamp near 0 s while the prefix's speech
         // is still playing, which derails the continuation.
         let has_prefix = params.prefix.as_deref().is_some_and(|p| !p.trim().is_empty());
-        if has_prefix && params.timestamps == TimestampKind::Segment {
-            return Err(SessionError::Unsupported("whisper: a transcript prefix cannot be combined with segment timestamps".into()));
+        if has_prefix && matches!(params.timestamps, TimestampKind::Segment | TimestampKind::Word) {
+            return Err(SessionError::Unsupported("whisper: a transcript prefix cannot be combined with timestamps".into()));
         }
-        let want_segment_timestamps =
-            (params.timestamps == TimestampKind::Auto && !has_prefix) || params.timestamps == TimestampKind::Segment;
+        let want_word_timestamps = params.timestamps == TimestampKind::Word;
+        let want_segment_timestamps = (params.timestamps == TimestampKind::Auto && !has_prefix)
+            || params.timestamps == TimestampKind::Segment
+            || want_word_timestamps;
         let is_multilingual = self.hp.cap_lang_detect;
 
         let task_token = if is_multilingual {
@@ -1806,7 +2123,7 @@ impl<B: Backend> Session for Whisper<B> {
             // HF: no conditioning on a hot decode (presumed hallucinated).
             do_condition_on_prev = params.condition_on_prev && accepted_t < 0.5;
 
-            let seg_res = whisper_retrieve_segment(
+            let mut seg_res = whisper_retrieve_segment(
                 &accepted_generated_ids,
                 &self.tok,
                 time_offset_ms,
@@ -1815,6 +2132,55 @@ impl<B: Backend> Session for Whisper<B> {
                 timestamp_begin,
                 vocab_size,
             );
+            if want_word_timestamps
+                && !no_speech_fired
+                && !accepted_generated_ids.is_empty()
+                && !seg_res.segments.is_empty()
+            {
+                let clip_secs = audio.len() as f64 / self.hp.fe_sample_rate as f64;
+                let time_offset_s = time_offset_ms as f64 / 1000.0;
+                let chunk_secs = (clip_secs - time_offset_s).max(0.02);
+                let n_audio_frames = ((chunk_secs / 0.02).ceil() as usize)
+                    .min((seek_num_frames / 2).max(1))
+                    .max(1);
+                let head_mats = collect_cross_attn_weights(
+                    &self.weights,
+                    &self.hp,
+                    &cross_kv,
+                    &prompt_ids,
+                    &accepted_generated_ids,
+                    n_audio_frames,
+                    &self.dec_device,
+                );
+                if !head_mats.is_empty() {
+                    let token_is_ts = |id: i32| id >= timestamp_begin && (id as usize) < vocab_size;
+                    for (seg, &(begin, end)) in
+                        seg_res.segments.iter_mut().zip(&seg_res.segment_token_ranges)
+                    {
+                        let text_indices: Vec<(usize, i32)> = (begin..end.min(accepted_generated_ids.len()))
+                            .filter_map(|idx| {
+                                let id = accepted_generated_ids[idx];
+                                (id >= 0 && id < 50257 && !token_is_ts(id)).then_some((idx, id))
+                            })
+                            .collect();
+                        let seg_end = seg.end.min(clip_secs).max(seg.start);
+                        seg.end = seg_end;
+                        let f_lo = (((seg.start - time_offset_s).max(0.0)) / 0.02).floor() as usize;
+                        let f_hi = (((seg_end - time_offset_s).max(0.02)) / 0.02).ceil() as usize;
+                        seg.words = align_whisper_segment_words(
+                            &head_mats,
+                            n_audio_frames,
+                            &text_indices,
+                            f_lo,
+                            f_hi,
+                            time_offset_s,
+                            seg.start,
+                            seg_end,
+                            &self.tok,
+                        );
+                    }
+                }
+            }
             all_segments.extend(seg_res.segments);
             if !no_speech_fired && !seg_res.prev_chunk_segments.is_empty() {
                 prev_history_segments.extend(seg_res.prev_chunk_segments);
@@ -2066,5 +2432,26 @@ mod tests {
         assert_eq!(id, 1);
         let z = (0.0f64.exp() + 2.0f64.exp() + 1.0f64.exp()).ln() as f32;
         assert!((lp - (2.0 - z)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn median_filter_smooths_isolated_spike() {
+        let row = vec![0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0];
+        let filt = median_filter_row(&row, 5);
+        assert_eq!(filt, vec![0.0; 7]);
+    }
+
+    #[test]
+    fn dtw_align_recovers_diagonal_blocks() {
+        // 3 tokens x 6 frames; strong negative cost on cols (0..2), (2..4), (4..6)
+        let mut cost = vec![0.0f32; 3 * 6];
+        cost[0 * 6 + 0] = -5.0;
+        cost[0 * 6 + 1] = -5.0;
+        cost[1 * 6 + 2] = -5.0;
+        cost[1 * 6 + 3] = -5.0;
+        cost[2 * 6 + 4] = -5.0;
+        cost[2 * 6 + 5] = -5.0;
+        let spans = dtw_align_matrix(&cost, 3, 6);
+        assert_eq!(spans, vec![(0, 2), (2, 4), (4, 6)]);
     }
 }

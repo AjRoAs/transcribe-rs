@@ -298,13 +298,37 @@ impl<B: Backend> Wav2Vec2<B> {
 /// Greedy CTC over `logits: [t, vocab]`: collapse repeats, drop blanks and the
 /// special tokens (ids 1-3: `<s>`, `</s>`, `<unk>`). A blank between two equal
 /// tokens keeps both.
+#[cfg(test)]
 fn greedy_ctc(logits: &[f32], t: usize, vocab: usize, blank: i32) -> (Vec<i32>, Vec<usize>) {
+    greedy_ctc_boost(logits, t, vocab, blank, None)
+}
+
+fn greedy_ctc_boost(
+    logits: &[f32],
+    t: usize,
+    vocab: usize,
+    blank: i32,
+    boost: Option<&transcribe_core::phrase_boost::PhraseBoost>,
+) -> (Vec<i32>, Vec<usize>) {
     let (mut ids, mut frames) = (Vec::new(), Vec::new());
     let mut prev = -1i32;
+    let mut boost_state = transcribe_core::phrase_boost::ROOT;
+    let mut scratch = Vec::new();
     for f in 0..t {
         let row = &logits[f * vocab..(f + 1) * vocab];
-        let best = row.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &x)| if x > a.1 { (i, x) } else { a }).0 as i32;
+        let best = match boost {
+            Some(b) => b.biased_argmax(boost_state, row, blank as usize, &mut scratch) as i32,
+            None => {
+                row.iter()
+                    .enumerate()
+                    .fold((0usize, f32::NEG_INFINITY), |a, (i, &x)| if x > a.1 { (i, x) } else { a })
+                    .0 as i32
+            }
+        };
         if best != prev && best != blank && !(1..=3).contains(&best) {
+            if let Some(b) = boost {
+                boost_state = b.next(boost_state, best);
+            }
             ids.push(best);
             frames.push(f);
         }
@@ -386,13 +410,34 @@ impl<B: Backend> Session for Wav2Vec2<B> {
     }
 
     fn supports(&self, feature: Feature) -> bool {
-        matches!(feature, Feature::Timestamps)
+        matches!(feature, Feature::Timestamps | Feature::Vocabulary)
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
         if audio.is_empty() {
             return Ok(Transcript::new(String::new()));
         }
+        let boost = {
+            let terms = transcribe_core::prompting::terms(&params.phrases);
+            if terms.is_empty() {
+                None
+            } else {
+                let mut phrases = Vec::new();
+                for term in &terms {
+                    if let Ok(mut ids) = self.char_targets(term) {
+                        // Drop trailing word separator `|` so the phrase matches at utterance end too.
+                        if ids.last().and_then(|&id| self.tokens.get(id as usize)).map(String::as_str) == Some("|") {
+                            ids.pop();
+                        }
+                        if !ids.is_empty() {
+                            phrases.push(ids);
+                        }
+                    }
+                }
+                let b = transcribe_core::phrase_boost::PhraseBoost::new(&phrases, 3.0);
+                (!b.is_empty()).then_some(b)
+            }
+        };
         let chunk = CHUNK_SECS * self.hp.sample_rate;
         // 320 samples per encoder frame.
         let secs_per_frame = 320.0 / self.hp.sample_rate as f64;
@@ -413,7 +458,7 @@ impl<B: Backend> Session for Wav2Vec2<B> {
                     let logits_t = self.logits(part);
                     let t = logits_t.dims()[0];
                     let logits: Vec<f32> = crate::host_vec(&logits_t);
-                    let (ids, frames) = greedy_ctc(&logits, t, self.tokens.len(), self.hp.blank_id);
+                    let (ids, frames) = greedy_ctc_boost(&logits, t, self.tokens.len(), self.hp.blank_id, boost.as_ref());
                     n_tokens += ids.len();
                     let offset = (ci * chunk) as f64 / self.hp.sample_rate as f64;
                     for (&id, &f) in ids.iter().zip(&frames) {
@@ -475,5 +520,21 @@ mod tests {
         let (ids, frames) = greedy_ctc(&logits, seq.len(), 7, 0);
         assert_eq!(ids, vec![5, 5, 6, 4, 6]);
         assert_eq!(frames, vec![0, 3, 4, 7, 8]);
+    }
+
+    #[test]
+    fn greedy_ctc_boost_promotes_close_phrase_candidate() {
+        // vocab 7: 0 blank, 1-3 specials, 4 '|', 5 'a', 6 'b'
+        // First token of a phrase earns 0; once token 5 is emitted, token 6 earns +3.
+        let mut logits = vec![0.0f32; 2 * 7];
+        logits[5] = 1.0;
+        logits[7 + 4] = 1.0;
+        logits[7 + 6] = 0.2;
+        let boost = transcribe_core::phrase_boost::PhraseBoost::new(&[vec![5, 6]], 3.0);
+        let (ids_plain, _) = greedy_ctc(&logits, 2, 7, 0);
+        assert_eq!(ids_plain, vec![5, 4]);
+        let (ids, frames) = greedy_ctc_boost(&logits, 2, 7, 0, Some(&boost));
+        assert_eq!(ids, vec![5, 6]);
+        assert_eq!(frames, vec![0, 1]);
     }
 }

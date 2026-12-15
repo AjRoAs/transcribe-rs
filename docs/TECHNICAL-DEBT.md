@@ -10,14 +10,7 @@ All 25/25 `transcribe.cpp` families plus `wav2vec2` (Rust-only) are implemented.
 
 ## `RunParams` / `Transcript` Options Missing vs `transcribe.cpp`
 
-| Option | Affected families | Current gap |
-|---|---|---|
-| `pnc` (`on/off/default`) | `parakeet`, `canary`, `cohere`, `cohere_v2` | Fixed to model default; no per-run toggle in `RunParams` or CLI |
-| `itn` (`on/off/default`) | `parakeet`, `sensevoice`, `funasr_nano` | Fixed to model default; no per-run toggle in `RunParams` or CLI |
-| `diarize` (`on/off/default`) | `parakeet`, `granite`, `moss` | Fixed to model default; no per-run toggle in `RunParams` or CLI |
-| `target_language` | `canary`, `granite` (4.1-2b), `voxtral` | Only `language` + `Task::Translate` exists; no explicit target language |
-| `keep_special_tags` / `raw_text` | `canary`, `parakeet`, `sensevoice` (+ global `raw_text`) | Not exposed in `RunParams` / `Transcript` |
-| `transcript_style` | Style-capable families | Not exposed in `RunParams` |
+- **`Transcript::raw_text`:** Pre-cleanup raw decode text is not stored separately on `Transcript` yet (`pnc`, `itn`, `diarize`, `target_language`, `keep_special_tags`, and `transcript_style` were added in `2f66bbb`).
 
 ## Per-Family Extension Knobs (`include/transcribe/<family>.h`)
 
@@ -30,16 +23,13 @@ All 25/25 `transcribe.cpp` families plus `wav2vec2` (Rust-only) are implemented.
 
 ## Inference & Decoding
 
-- **Lockstep batching (`--batch N` / `Session::run_batch`):** Wired for `qwen3_asr`, `funasr_nano`, `canary_qwen`, `moss`, `granite`, `voxtral`, and `canary`. Remaining autoregressive decoders (`whisper`, `cohere`, `cohere_v2`, `moonshine`) still fall back to sequential execution.
-- **Beam search (`RunParams::beam_width`):** Exposed in `transcribe-core/src/session.rs`, but all decoders currently run greedy.
-- **Repetition penalty (`RunParams::repetition_penalty`):** Exposed in `RunParams`, but not applied by any decoder.
+- **Lockstep batching (`--batch N` / `Session::run_batch`):** Wired for `qwen3_asr`, `funasr_nano`, `canary_qwen`, `moss`, `granite`, `voxtral`, `canary`, and `moonshine`. Remaining autoregressive decoders (`whisper`, `cohere`, `cohere_v2`) still fall back to sequential execution.
 - **Temperature sampling (`RunParams::temperature`):** Only wired in `whisper`; other autoregressive decoders run greedy.
 - **Speculative decoding (`RunParams::spec_drafts`):** Implemented only in `voxtral_realtime`; other autoregressive decoders do not use it yet.
-- **Vocabulary / phrase boosting (`RunParams::phrases`):** Wired for `parakeet` (TDT/RNN-T), `whisper`, `qwen3_asr`, `granite`, and `funasr_nano` (and `moss` in progress). Missing in other CTC/RNN-T families (`gigaam`, `wav2vec2`, `medasr`, `granite5_ctc`) and prompt-capable LLMs (`voxtral`, `canary_qwen`).
+- **Vocabulary / phrase boosting (`RunParams::phrases`):** Wired for `parakeet` (TDT/RNN-T), `gigaam` (RNN-T/CTC), `granite5_ctc`, `medasr`, `wav2vec2`, `whisper`, `qwen3_asr`, `granite`, `funasr_nano`, and `moss`. Missing in prompt-capable LLMs (`voxtral`, `canary_qwen`).
 
 ## Timestamps & Token Output
 
-- **Whisper word timestamps:** `whisper` currently emits segment timestamps only; cross-attention DTW word alignment is not implemented.
 - **Token-level output:** `TimestampKind::Token` exists in `transcribe-core`, but `Transcript` does not store token rows.
 
 ## Training (LoRA / QLoRA)

@@ -757,21 +757,40 @@ pub fn ctc_greedy_collapse(
     blank_id: i32,
     suppress_blank: bool,
 ) -> Vec<CtcToken> {
+    ctc_greedy_collapse_boost(logits, t_len, vocab, blank_id, suppress_blank, None)
+}
+
+fn ctc_greedy_collapse_boost(
+    logits: &[f32],
+    t_len: usize,
+    vocab: usize,
+    blank_id: i32,
+    suppress_blank: bool,
+    boost: Option<&transcribe_core::phrase_boost::PhraseBoost>,
+) -> Vec<CtcToken> {
     let mut out = Vec::new();
     if t_len == 0 || vocab == 0 {
         return out;
     }
     let mut prev: i32 = -1;
+    let mut boost_state = transcribe_core::phrase_boost::ROOT;
+    let mut scratch = Vec::new();
     for t in 0..t_len {
         let row = &logits[t * vocab..(t + 1) * vocab];
-        let mut best = 0usize;
-        let mut best_v = row[0];
-        for (i, &v) in row.iter().enumerate().skip(1) {
-            if v > best_v {
-                best_v = v;
-                best = i;
+        let best = match boost {
+            Some(b) => b.biased_argmax(boost_state, row, blank_id as usize, &mut scratch),
+            None => {
+                let mut best = 0usize;
+                let mut best_v = row[0];
+                for (i, &v) in row.iter().enumerate().skip(1) {
+                    if v > best_v {
+                        best_v = v;
+                        best = i;
+                    }
+                }
+                best
             }
-        }
+        };
         let label = best as i32;
         if label == prev {
             continue;
@@ -779,6 +798,11 @@ pub fn ctc_greedy_collapse(
         prev = label;
         if suppress_blank && label == blank_id {
             continue;
+        }
+        if let Some(b) = boost {
+            if label != blank_id {
+                boost_state = b.next(boost_state, label);
+            }
         }
         out.push(CtcToken { id: label, frame: t });
     }
@@ -881,7 +905,7 @@ impl<B: Backend> Session for Granite5Ctc<B> {
     }
 
     fn supports(&self, feature: Feature) -> bool {
-        matches!(feature, Feature::Timestamps)
+        matches!(feature, Feature::Timestamps | Feature::Vocabulary)
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
@@ -896,12 +920,48 @@ impl<B: Backend> Session for Granite5Ctc<B> {
             .to_vec()
             .map_err(|e| SessionError::Other(format!("granite5_ctc: to_data failed: {e:?}")))?;
 
-        let tokens = ctc_greedy_collapse(
+        let boost = {
+            let terms = transcribe_core::prompting::terms(&params.phrases);
+            if terms.is_empty() {
+                None
+            } else {
+                let mut phrases = Vec::new();
+                for term in &terms {
+                    if let Ok(ids) = self.tok.encode(term) {
+                        if !ids.is_empty() {
+                            phrases.push(ids);
+                        }
+                    }
+                    if let Ok(ids) = self.tok.encode(&format!(" {term}")) {
+                        if !ids.is_empty() {
+                            phrases.push(ids);
+                        }
+                    }
+                    let lower = term.to_lowercase();
+                    if lower != *term {
+                        if let Ok(ids) = self.tok.encode(&lower) {
+                            if !ids.is_empty() {
+                                phrases.push(ids);
+                            }
+                        }
+                        if let Ok(ids) = self.tok.encode(&format!(" {lower}")) {
+                            if !ids.is_empty() {
+                                phrases.push(ids);
+                            }
+                        }
+                    }
+                }
+                let b = transcribe_core::phrase_boost::PhraseBoost::new(&phrases, 3.0);
+                (!b.is_empty()).then_some(b)
+            }
+        };
+        let tokens = ctc_greedy_collapse_boost(
             &logits_vec,
             t_out,
             vocab,
             self.hparams.blank_id,
             params.suppress_blank,
+            boost.as_ref(),
         );
         let ids: Vec<i32> = tokens.iter().map(|t| t.id).collect();
         let raw = self.tok.decode(&ids);

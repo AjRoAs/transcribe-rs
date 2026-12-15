@@ -948,6 +948,194 @@ impl<B: Backend> Moonshine<B> {
 
         Ok((generated_ids, aborted))
     }
+
+    /// Lockstep greedy decoding for multiple clips: linears, norms, MLP and
+    /// tied lm_head run once over `[active, d]` per step while self/cross
+    /// attention runs per sequence against its own caches.
+    fn decode_greedy_batch(
+        &self,
+        enc_outs: Vec<Tensor<B, 2>>,
+        max_tokens_override: Option<usize>,
+        abort: Option<&transcribe_core::session::AbortHook>,
+    ) -> Vec<(Vec<i32>, bool)> {
+        let n_seq = enc_outs.len();
+        if n_seq == 0 {
+            return Vec::new();
+        }
+        let n_layers = self.hp.dec_n_layers;
+        let d_model = self.hp.dec_d_model;
+        let n_heads = self.hp.dec_n_heads;
+        let head_dim = self.hp.dec_head_dim();
+        let rot_dim = self.hp.dec_head_dim_rot();
+        let ffn_dim = self.hp.dec_ffn_dim;
+        let vocab = self.hp.dec_vocab_size;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+
+        let mut cross_k_caches: Vec<Vec<Tensor<Cpu, 3>>> = Vec::with_capacity(n_seq);
+        let mut cross_v_caches: Vec<Vec<Tensor<Cpu, 3>>> = Vec::with_capacity(n_seq);
+        for enc_out in enc_outs {
+            let enc_out = crate::to_backend::<2, B, Cpu>(enc_out, &self.dec_device);
+            let [t_enc, _] = enc_out.dims();
+            let mut cks = Vec::with_capacity(n_layers);
+            let mut cvs = Vec::with_capacity(n_layers);
+            for blk in &self.weights.dec_blocks {
+                let ck = enc_out
+                    .clone()
+                    .lin(&blk.cross_k_t)
+                    .reshape([t_enc, n_heads, head_dim])
+                    .swap_dims(0, 1);
+                let cv = enc_out
+                    .clone()
+                    .lin(&blk.cross_v_t)
+                    .reshape([t_enc, n_heads, head_dim])
+                    .swap_dims(0, 1);
+                cks.push(crate::contiguous(ck.swap_dims(1, 2)));
+                cvs.push(crate::contiguous(cv));
+            }
+            cross_k_caches.push(cks);
+            cross_v_caches.push(cvs);
+        }
+
+        let mut self_k_caches: Vec<Vec<Option<Tensor<Cpu, 3>>>> =
+            (0..n_seq).map(|_| vec![None; n_layers]).collect();
+        let mut self_v_caches: Vec<Vec<Option<Tensor<Cpu, 3>>>> =
+            (0..n_seq).map(|_| vec![None; n_layers]).collect();
+
+        let max_pos = match max_tokens_override {
+            Some(m) if m > 0 => m.min(self.hp.dec_max_position_embeddings),
+            _ => self.hp.dec_max_position_embeddings,
+        };
+        let eos = self.hp.eos_token_id;
+        let mut cur_tokens = vec![self.hp.decoder_start_token_id; n_seq];
+        let mut generated: Vec<Vec<i32>> = vec![Vec::new(); n_seq];
+        let mut repeating = vec![false; n_seq];
+        let mut aborted = vec![false; n_seq];
+        let mut active: Vec<usize> = (0..n_seq).collect();
+
+        for pos in 0..max_pos {
+            if active.is_empty() {
+                break;
+            }
+            if abort.is_some_and(|a| a.fired()) {
+                for &s in &active {
+                    aborted[s] = true;
+                }
+                break;
+            }
+            let nb = active.len();
+            let tok_ids: Vec<i32> = active.iter().map(|&s| cur_tokens[s]).collect();
+            let idx = Tensor::<Cpu, 1, Int>::from_data(TensorData::new(tok_ids, [nb]), &self.dec_device);
+            let mut h = self.weights.token_embd_w.clone().select(0, idx);
+
+            for (il, blk) in self.weights.dec_blocks.iter().enumerate() {
+                // 1. Pre-LN causal self-attention with partial RoPE + per-seq KV cache
+                let y = layer_norm_no_bias(h.clone(), &blk.norm_self_w, 1e-5);
+                let q_all = blk.self_q.forward(y.clone());
+                let k_all_new = blk.self_k.forward(y.clone());
+                let v_all_new = blk.self_v.forward(y);
+                let mut self_rows = Vec::with_capacity(nb);
+                for (bi, &s) in active.iter().enumerate() {
+                    let q = q_all
+                        .clone()
+                        .slice([bi..bi + 1, 0..d_model])
+                        .reshape([1, n_heads, head_dim])
+                        .swap_dims(0, 1);
+                    let k_new = k_all_new
+                        .clone()
+                        .slice([bi..bi + 1, 0..d_model])
+                        .reshape([1, n_heads, head_dim])
+                        .swap_dims(0, 1);
+                    let v_new = v_all_new
+                        .clone()
+                        .slice([bi..bi + 1, 0..d_model])
+                        .reshape([1, n_heads, head_dim])
+                        .swap_dims(0, 1);
+                    let q = apply_partial_rope(q, pos, rot_dim, self.hp.rope_theta, &self.dec_device);
+                    let k_new = apply_partial_rope(k_new, pos, rot_dim, self.hp.rope_theta, &self.dec_device);
+                    let k_all = match self_k_caches[s][il].take() {
+                        Some(prev) => Tensor::cat(vec![prev, k_new], 1),
+                        None => k_new,
+                    };
+                    let v_all = match self_v_caches[s][il].take() {
+                        Some(prev) => Tensor::cat(vec![prev, v_new], 1),
+                        None => v_new,
+                    };
+                    let scores = q.mm_scaled(k_all.clone().swap_dims(1, 2), scale);
+                    let attn = softmax(scores, 2);
+                    let row = attn
+                        .mm(v_all.clone())
+                        .swap_dims(0, 1)
+                        .reshape([1, d_model]);
+                    self_k_caches[s][il] = Some(k_all);
+                    self_v_caches[s][il] = Some(v_all);
+                    self_rows.push(row);
+                }
+                h = h + blk.self_out.forward(Tensor::cat(self_rows, 0));
+
+                // 2. Pre-LN cross-attention
+                let y = layer_norm_no_bias(h.clone(), &blk.norm_cross_w, 1e-5);
+                let q_all = blk.cross_q.forward(y);
+                let mut cross_rows = Vec::with_capacity(nb);
+                for (bi, &s) in active.iter().enumerate() {
+                    let q = q_all
+                        .clone()
+                        .slice([bi..bi + 1, 0..d_model])
+                        .reshape([1, n_heads, head_dim])
+                        .swap_dims(0, 1);
+                    let scores = q.mm_scaled(cross_k_caches[s][il].clone(), scale);
+                    let attn = softmax(scores, 2);
+                    let row = attn
+                        .mm(cross_v_caches[s][il].clone())
+                        .swap_dims(0, 1)
+                        .reshape([1, d_model]);
+                    cross_rows.push(row);
+                }
+                h = h + blk.cross_out.forward(Tensor::cat(cross_rows, 0));
+
+                // 3. Pre-LN SwiGLU MLP
+                let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
+                let fc1 = blk.ffn_fc1.forward(y);
+                let x_proj = fc1.clone().slice([0..nb, 0..ffn_dim]);
+                let gate = fc1.slice([0..nb, ffn_dim..2 * ffn_dim]);
+                h = h + blk.ffn_fc2.forward(silu(gate) * x_proj);
+            }
+
+            let h = layer_norm_no_bias(h, &self.weights.dec_final_norm_w, 1e-5);
+            let logits = self.weights.lm_head_t.forward(h);
+            let logits_host = crate::host_vec(&logits);
+
+            let mut next_active = Vec::with_capacity(nb);
+            for (bi, &s) in active.iter().enumerate() {
+                let row = &logits_host[bi * vocab..(bi + 1) * vocab];
+                let next_token = row
+                    .iter()
+                    .enumerate()
+                    .fold((0usize, f32::NEG_INFINITY), |best, (i, &v)| {
+                        if v > best.1 { (i, v) } else { best }
+                    })
+                    .0 as i32;
+                if next_token == eos {
+                    cur_tokens[s] = eos;
+                    continue;
+                }
+                generated[s].push(next_token);
+                cur_tokens[s] = next_token;
+                if stop_on_repetition(&mut generated[s]) {
+                    repeating[s] = true;
+                    continue;
+                }
+                next_active.push(s);
+            }
+            active = next_active;
+        }
+
+        for s in 0..n_seq {
+            if !repeating[s] && !aborted[s] && cur_tokens[s] != eos {
+                trim_repetition_at_budget_stop(&mut generated[s]);
+            }
+        }
+        generated.into_iter().zip(aborted).collect()
+    }
 }
 
 impl<B: Backend, D: Backend> MoonshineWeights<B, D> {
@@ -1120,6 +1308,57 @@ impl<B: Backend> Session for Moonshine<B> {
             tr.tokens_per_second = ids.len() as f64 / decode_secs;
         }
         transcribe_core::session::partial(Ok(tr), aborted)
+    }
+
+    fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
+        if audios.len() <= 1 {
+            return audios.iter().map(|a| self.run(a, params)).collect();
+        }
+        let t0 = std::time::Instant::now();
+        let mut slots: Vec<Option<Result<Transcript, SessionError>>> = (0..audios.len()).map(|_| None).collect();
+        let mut ok_indices = Vec::with_capacity(audios.len());
+        let mut enc_outs = Vec::with_capacity(audios.len());
+        for (i, audio) in audios.iter().enumerate() {
+            if params.aborted() {
+                slots[i] = Some(Err(SessionError::aborted_empty()));
+                continue;
+            }
+            match self.encode(audio) {
+                Ok(enc) => {
+                    ok_indices.push(i);
+                    enc_outs.push(enc);
+                }
+                Err(e) => slots[i] = Some(Err(e)),
+            }
+        }
+        let decoded = self.decode_greedy_batch(enc_outs, params.max_tokens, params.abort.as_ref());
+        let decode_secs = t0.elapsed().as_secs_f64();
+        for (i, (ids, aborted)) in ok_indices.into_iter().zip(decoded) {
+            let mut tr = if ids.is_empty() {
+                Transcript::new(String::new())
+            } else {
+                let mut full = self.tok.decode(&ids);
+                if full.starts_with(' ') {
+                    full.remove(0);
+                }
+                let seg = Segment {
+                    start: 0.0,
+                    end: 0.0,
+                    text: full.clone(),
+                    words: Vec::new(),
+                    speaker: None,
+                };
+                let mut tr = Transcript::new(full);
+                tr.segments.push(seg);
+                tr
+            };
+            tr.decode_secs = decode_secs;
+            if decode_secs > 0.0 {
+                tr.tokens_per_second = ids.len() as f64 / decode_secs;
+            }
+            slots[i] = Some(transcribe_core::session::partial(Ok(tr), aborted));
+        }
+        slots.into_iter().map(|s| s.unwrap()).collect()
     }
 }
 

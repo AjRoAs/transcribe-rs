@@ -754,6 +754,7 @@ fn decode_rnnt_greedy(
     hp: &GigaamHParams,
     encoded: &[f32],
     t_enc: usize,
+    boost: Option<&transcribe_core::phrase_boost::PhraseBoost>,
 ) -> (Vec<i32>, Vec<usize>) {
     let h_dim = hp.pred_hidden;
     let enc_d = hp.enc_d_model;
@@ -788,6 +789,8 @@ fn decode_rnnt_greedy(
     let mut out_frames = Vec::new();
     let mut fresh = true;
     let mut predictor_dirty = true;
+    let mut boost_state = transcribe_core::phrase_boost::ROOT;
+    let mut scratch = Vec::new();
 
     for t in 0..t_enc {
         let enc_p = &enc_proj_all[t * jh..(t + 1) * jh];
@@ -819,19 +822,28 @@ fn decode_rnnt_greedy(
                 join[i] = (enc_p[i] + pred_proj[i]).max(0.0);
             }
             matvec_add(&dec.joint_out_w, Some(&dec.joint_out_b), &join, n_class, jh, &mut logits);
-            let mut best = 0usize;
-            let mut best_v = logits[0];
-            for (i, &v) in logits.iter().enumerate().skip(1) {
-                if v > best_v {
-                    best_v = v;
-                    best = i;
+            let best = match boost {
+                Some(b) => b.biased_argmax(boost_state, &logits, blank_id, &mut scratch),
+                None => {
+                    let mut best = 0usize;
+                    let mut best_v = logits[0];
+                    for (i, &v) in logits.iter().enumerate().skip(1) {
+                        if v > best_v {
+                            best_v = v;
+                            best = i;
+                        }
+                    }
+                    best
                 }
-            }
+            };
             if best == blank_id {
                 if std::env::var("GIGAAM_DEBUG").is_ok() && t < 12 {
-                    println!("dbg t={t} blank wins ({best_v:.3})");
+                    println!("dbg t={t} blank wins ({:.3})", logits[best]);
                 }
                 break;
+            }
+            if let Some(b) = boost {
+                boost_state = b.next(boost_state, best as i32);
             }
             out_tokens.push(best as i32);
             out_frames.push(t);
@@ -856,21 +868,41 @@ pub fn decode_ctc_greedy_gigaam(
     encoded: &[f32],
     t_enc: usize,
 ) -> (Vec<i32>, Vec<usize>) {
+    decode_ctc_greedy_gigaam_boost(ctc_w, ctc_b, d_model, n_classes, encoded, t_enc, None)
+}
+
+fn decode_ctc_greedy_gigaam_boost(
+    ctc_w: &[f32],
+    ctc_b: &[f32],
+    d_model: usize,
+    n_classes: usize,
+    encoded: &[f32],
+    t_enc: usize,
+    boost: Option<&transcribe_core::phrase_boost::PhraseBoost>,
+) -> (Vec<i32>, Vec<usize>) {
     let blank_id = (n_classes - 1) as i32;
     let mut row = vec![0.0f32; n_classes];
     let mut out_tokens = Vec::new();
     let mut out_frames = Vec::new();
     let mut prev: i32 = -1;
+    let mut boost_state = transcribe_core::phrase_boost::ROOT;
+    let mut scratch = Vec::new();
     for t in 0..t_enc {
         matvec_add(ctc_w, Some(ctc_b), &encoded[t * d_model..(t + 1) * d_model], n_classes, d_model, &mut row);
-        let mut best = 0usize;
-        let mut best_v = row[0];
-        for (c, &v) in row.iter().enumerate().skip(1) {
-            if v > best_v {
-                best_v = v;
-                best = c;
+        let best = match boost {
+            Some(b) => b.biased_argmax(boost_state, &row, blank_id as usize, &mut scratch),
+            None => {
+                let mut best = 0usize;
+                let mut best_v = row[0];
+                for (c, &v) in row.iter().enumerate().skip(1) {
+                    if v > best_v {
+                        best_v = v;
+                        best = c;
+                    }
+                }
+                best
             }
-        }
+        };
         let best_i = best as i32;
         if best_i == prev {
             continue;
@@ -878,6 +910,9 @@ pub fn decode_ctc_greedy_gigaam(
         prev = best_i;
         if best_i == blank_id {
             continue;
+        }
+        if let Some(b) = boost {
+            boost_state = b.next(boost_state, best_i);
         }
         out_tokens.push(best_i);
         out_frames.push(t);
@@ -1508,7 +1543,7 @@ impl crate::lora_train::LoraModel<crate::qlora::Ad> for GigaamTrainer {
         let enc_host = crate::host_vec(&enc);
         if std::env::var_os("TRANSCRIBE_LORA_CHECK").is_some() {
             let ids = match &m.decoder {
-                Decoder::Rnnt(r) => decode_rnnt_greedy(r, hp, &enc_host, t_enc).0,
+                Decoder::Rnnt(r) => decode_rnnt_greedy(r, hp, &enc_host, t_enc, None).0,
                 Decoder::Ctc(c) => decode_ctc_greedy_gigaam(&c.ctc_w, &c.ctc_b, d, hp.head_n_classes, &enc_host, t_enc).0,
             };
             let at = ids.iter().zip(&labels).position(|(a, b)| a != b).or((ids.len() != labels.len()).then(|| ids.len().min(labels.len())));
@@ -1583,13 +1618,36 @@ impl<B: Backend> Session for Gigaam<B> {
     }
 
     fn supports(&self, feature: Feature) -> bool {
-        matches!(feature, Feature::Timestamps)
+        matches!(feature, Feature::Timestamps | Feature::Vocabulary)
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
         if audio.is_empty() {
             return Ok(Transcript::new(String::new()));
         }
+        let boost = {
+            let terms = transcribe_core::prompting::terms(&params.phrases);
+            if terms.is_empty() {
+                None
+            } else {
+                let mut phrases = Vec::new();
+                for term in &terms {
+                    let ids = self.tok.encode_sentencepiece_bpe(term, 0, -1, true);
+                    if !ids.is_empty() && !ids.iter().any(|&id| self.tok.is_unknown(id)) {
+                        phrases.push(ids);
+                    }
+                    let lower = term.to_lowercase();
+                    if lower != *term {
+                        let ids = self.tok.encode_sentencepiece_bpe(&lower, 0, -1, true);
+                        if !ids.is_empty() && !ids.iter().any(|&id| self.tok.is_unknown(id)) {
+                            phrases.push(ids);
+                        }
+                    }
+                }
+                let b = transcribe_core::phrase_boost::PhraseBoost::new(&phrases, 3.0);
+                (!b.is_empty()).then_some(b)
+            }
+        };
         let mut n_tokens = 0usize;
         let mut res = stamp_result(
             || {
@@ -1602,14 +1660,15 @@ impl<B: Backend> Session for Gigaam<B> {
                     return Err(SessionError::aborted_empty());
                 }
                 let (tokens, frames) = match &self.decoder {
-                    Decoder::Rnnt(r) => decode_rnnt_greedy(r, &self.hp, &encoded, t_enc),
-                    Decoder::Ctc(c) => decode_ctc_greedy_gigaam(
+                    Decoder::Rnnt(r) => decode_rnnt_greedy(r, &self.hp, &encoded, t_enc, boost.as_ref()),
+                    Decoder::Ctc(c) => decode_ctc_greedy_gigaam_boost(
                         &c.ctc_w,
                         &c.ctc_b,
                         self.hp.enc_d_model,
                         self.hp.head_n_classes,
                         &encoded,
                         t_enc,
+                        boost.as_ref(),
                     ),
                 };
                 n_tokens = tokens.len();
@@ -1706,7 +1765,7 @@ mod tests {
                 let mut idx: Vec<usize> = (0..n_class).collect();
                 idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
                 println!("top5 logits: {:?}", idx[..5.min(n_class)].iter().map(|&i| (i, format!("{:.4}", logits[i]))).collect::<Vec<_>>());
-                decode_rnnt_greedy(r, &s.hp, &encoded, t_enc)
+                decode_rnnt_greedy(r, &s.hp, &encoded, t_enc, None)
             }
             Decoder::Ctc(c) => decode_ctc_greedy_gigaam(&c.ctc_w, &c.ctc_b, s.hp.enc_d_model, s.hp.head_n_classes, &encoded, t_enc),
         };

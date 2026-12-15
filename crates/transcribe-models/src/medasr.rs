@@ -255,19 +255,37 @@ fn build_rope_tables<B: Backend>(
 }
 
 pub fn decode_ctc_greedy(logits: &[f32], vocab: usize, t_enc: usize, blank_id: i32) -> (Vec<i32>, Vec<usize>) {
+    decode_ctc_greedy_boost(logits, vocab, t_enc, blank_id, None)
+}
+
+fn decode_ctc_greedy_boost(
+    logits: &[f32],
+    vocab: usize,
+    t_enc: usize,
+    blank_id: i32,
+    boost: Option<&transcribe_core::phrase_boost::PhraseBoost>,
+) -> (Vec<i32>, Vec<usize>) {
     let mut tokens = Vec::new();
     let mut frames = Vec::new();
     let mut prev: i32 = -1;
+    let mut boost_state = transcribe_core::phrase_boost::ROOT;
+    let mut scratch = Vec::new();
     for t in 0..t_enc {
         let row = &logits[t * vocab..(t + 1) * vocab];
-        let mut best = 0usize;
-        let mut best_v = row[0];
-        for (v, &val) in row.iter().enumerate().skip(1) {
-            if val > best_v {
-                best_v = val;
-                best = v;
+        let best = match boost {
+            Some(b) => b.biased_argmax(boost_state, row, blank_id as usize, &mut scratch),
+            None => {
+                let mut best = 0usize;
+                let mut best_v = row[0];
+                for (v, &val) in row.iter().enumerate().skip(1) {
+                    if val > best_v {
+                        best_v = val;
+                        best = v;
+                    }
+                }
+                best
             }
-        }
+        };
         let best_i = best as i32;
         if best_i == blank_id {
             prev = -1;
@@ -280,6 +298,9 @@ pub fn decode_ctc_greedy(logits: &[f32], vocab: usize, t_enc: usize, blank_id: i
         // skip_special_tokens=True: drop ids 1 (<s>), 2 (</s>), 3 (<unk>).
         if best_i == 1 || best_i == 2 || best_i == 3 {
             continue;
+        }
+        if let Some(b) = boost {
+            boost_state = b.next(boost_state, best_i);
         }
         tokens.push(best_i);
         frames.push(t);
@@ -581,13 +602,36 @@ impl<B: Backend> Session for MedAsr<B> {
     }
 
     fn supports(&self, feature: Feature) -> bool {
-        matches!(feature, Feature::Timestamps)
+        matches!(feature, Feature::Timestamps | Feature::Vocabulary)
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
         if audio.is_empty() {
             return Ok(Transcript::new(String::new()));
         }
+        let boost = {
+            let terms = transcribe_core::prompting::terms(&params.phrases);
+            if terms.is_empty() {
+                None
+            } else {
+                let mut phrases = Vec::new();
+                for term in &terms {
+                    let ids = self.tok.encode_unigram(term, true);
+                    if !ids.is_empty() && !ids.iter().any(|&id| self.tok.is_unknown(id)) {
+                        phrases.push(ids);
+                    }
+                    let lower = term.to_lowercase();
+                    if lower != *term {
+                        let ids = self.tok.encode_unigram(&lower, true);
+                        if !ids.is_empty() && !ids.iter().any(|&id| self.tok.is_unknown(id)) {
+                            phrases.push(ids);
+                        }
+                    }
+                }
+                let b = transcribe_core::phrase_boost::PhraseBoost::new(&phrases, 3.0);
+                (!b.is_empty()).then_some(b)
+            }
+        };
         let mut n_tokens = 0usize;
         let mut res = stamp_result(
             || {
@@ -599,11 +643,12 @@ impl<B: Backend> Session for MedAsr<B> {
                     return Err(SessionError::aborted_empty());
                 }
                 let logits: Vec<f32> = logits_t.to_data().to_vec().unwrap();
-                let (tokens, frames) = decode_ctc_greedy(
+                let (tokens, frames) = decode_ctc_greedy_boost(
                     &logits,
                     self.hp.ctc_vocab_size,
                     t_enc,
                     self.hp.ctc_blank_id,
+                    boost.as_ref(),
                 );
                 n_tokens = tokens.len();
                 let text = self.tok.decode(&tokens).trim().to_string();
