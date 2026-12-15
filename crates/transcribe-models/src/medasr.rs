@@ -584,7 +584,7 @@ impl<B: Backend> Session for MedAsr<B> {
         matches!(feature, Feature::Timestamps)
     }
 
-    fn run(&mut self, audio: &[f32], _params: &RunParams) -> Result<Transcript, SessionError> {
+    fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
         if audio.is_empty() {
             return Ok(Transcript::new(String::new()));
         }
@@ -595,6 +595,9 @@ impl<B: Backend> Session for MedAsr<B> {
                     return Ok(Transcript::new(String::new()));
                 };
                 let t_enc = logits_t.dims()[0];
+                if params.aborted() {
+                    return Err(SessionError::aborted_empty());
+                }
                 let logits: Vec<f32> = logits_t.to_data().to_vec().unwrap();
                 let (tokens, frames) = decode_ctc_greedy(
                     &logits,

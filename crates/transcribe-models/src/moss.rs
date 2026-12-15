@@ -766,8 +766,8 @@ impl<B: Backend> Session for Moss<B> {
     fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let eos = self.hp.eos_token_id as i32;
-        crate::qwen3_asr::decode_prepared(&self.weights.decoder, prepared, 1.0, &|t| t == eos, params.abort.as_ref(), &self.device)
-            .into_iter()
+        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.weights.decoder, prepared, 1.0, &|t| t == eos, params.abort.as_ref(), &self.device);
+        done.into_iter()
             .map(|r| {
                 let (seq, (audio_ms, t0)) = r?;
                 if audio_ms < 0 {
@@ -792,6 +792,7 @@ impl<B: Backend> Session for Moss<B> {
                 }
                 Ok(tr)
             })
+            .map(|r| transcribe_core::session::partial(r, aborted))
             .collect()
     }
 }

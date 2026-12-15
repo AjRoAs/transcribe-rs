@@ -249,8 +249,8 @@ impl<B: Backend> Session for CanaryQwen<B> {
     fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let eos = self.hp.eos_token_id;
-        crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos, params.abort.as_ref(), &self.device)
-            .into_iter()
+        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos, params.abort.as_ref(), &self.device);
+        done.into_iter()
             .map(|r| {
                 let (seq, (duration, t0)) = r?;
                 let text = self.tok.decode(&seq.generated).trim().to_string();
@@ -265,6 +265,7 @@ impl<B: Backend> Session for CanaryQwen<B> {
                 }
                 Ok(tr)
             })
+            .map(|r| transcribe_core::session::partial(r, aborted))
             .collect()
     }
 }

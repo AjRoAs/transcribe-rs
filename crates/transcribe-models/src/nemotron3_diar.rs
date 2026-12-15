@@ -731,7 +731,7 @@ impl<B: Backend> Nemotron3Diar<B> {
         })
     }
 
-    fn run_streaming_mel(&self, mel_buf: &[f32], mel_n_frames: usize) -> (Vec<f32>, usize) {
+    fn run_streaming_mel(&self, mel_buf: &[f32], mel_n_frames: usize, abort: Option<&transcribe_core::session::AbortHook>) -> (Vec<f32>, usize, bool) {
         let p = StreamParams::from_hparams(&self.hp);
         let d = self.hp.enc_d_model;
         let sub = self.hp.enc_subsampling_factor;
@@ -751,7 +751,12 @@ impl<B: Backend> Nemotron3Diar<B> {
         let mut st = StreamState::default();
         let mut stt = 0usize;
 
+        let mut aborted = false;
         while stt < mel_n_frames {
+            if abort.is_some_and(|h| h.fired()) {
+                aborted = true;
+                break;
+            }
             let left = (p.chunk_left_context * sub).min(stt);
             let lc = (left + sub / 2) / sub;
             let win_lo = stt - left;
@@ -831,7 +836,7 @@ impl<B: Backend> Nemotron3Diar<B> {
 
         let used_n = st.total_n.min(mel_n_frames);
         st.total_preds.truncate(used_n * ns);
-        (st.total_preds, used_n)
+        (st.total_preds, used_n, aborted)
     }
 }
 
@@ -844,15 +849,15 @@ impl<B: Backend> Session for Nemotron3Diar<B> {
         matches!(feature, Feature::Diarization | Feature::Streaming | Feature::Timestamps)
     }
 
-    fn run(&mut self, audio: &[f32], _params: &RunParams) -> Result<Transcript, SessionError> {
+    fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
         if audio.is_empty() {
             return Ok(Transcript::new(String::new()));
         }
         let mel_res = self.mel.compute(audio, None);
         let frame_ms = 1000.0 * self.hp.output_hop as f64 / self.hp.fe_sample_rate as f64;
         let ns = self.hp.max_speakers;
-        let (probs, used_n) = self.run_streaming_mel(&mel_res.mel, mel_res.n_frames);
-        stamp_result(
+        let (probs, used_n, aborted) = self.run_streaming_mel(&mel_res.mel, mel_res.n_frames, params.abort.as_ref());
+        let r = stamp_result(
             || {
                 let segments = probs_to_segments(&probs, used_n, ns, frame_ms);
                 let text = format_diar_text(&segments);
@@ -865,7 +870,8 @@ impl<B: Backend> Session for Nemotron3Diar<B> {
                 })
             },
             used_n,
-        )
+        );
+        transcribe_core::session::partial(r, aborted)
     }
 
     fn diarize(&mut self, audio: &[f32]) -> Result<Vec<Segment>, SessionError> {
@@ -875,7 +881,7 @@ impl<B: Backend> Session for Nemotron3Diar<B> {
         let mel_res = self.mel.compute(audio, None);
         let frame_ms = 1000.0 * self.hp.output_hop as f64 / self.hp.fe_sample_rate as f64;
         let ns = self.hp.max_speakers;
-        let (probs, used_n) = self.run_streaming_mel(&mel_res.mel, mel_res.n_frames);
+        let (probs, used_n, _) = self.run_streaming_mel(&mel_res.mel, mel_res.n_frames, None);
         Ok(probs_to_segments(&probs, used_n, ns, frame_ms))
     }
 }

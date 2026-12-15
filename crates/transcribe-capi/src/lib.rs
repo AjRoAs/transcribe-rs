@@ -183,7 +183,7 @@ fn cstring(s: &str) -> CString {
 
 fn status_of(e: &SessionError) -> transcribe_status {
     match e {
-        SessionError::Aborted => TRANSCRIBE_ERR_ABORTED,
+        SessionError::Aborted(_) => TRANSCRIBE_ERR_ABORTED,
         SessionError::Gguf(_) => TRANSCRIBE_ERR_GGUF,
         SessionError::UnknownArch(_) => TRANSCRIBE_ERR_UNSUPPORTED_ARCH,
         SessionError::Unsupported(m) => {
@@ -650,7 +650,11 @@ pub unsafe extern "C" fn transcribe_run(
                 TRANSCRIBE_OK
             }
             Err(e) => {
-                s.aborted = matches!(e, SessionError::Aborted);
+                // An aborted run keeps what was decoded readable, as in transcribe.cpp.
+                if let SessionError::Aborted(tr) = &e {
+                    s.aborted = true;
+                    s.result = result_of(tr);
+                }
                 status_of(&e)
             }
         }
@@ -702,7 +706,10 @@ pub unsafe extern "C" fn transcribe_run_batch(
                 None => (TRANSCRIBE_ERR_INVALID_ARG, Res::default()),
                 Some(_) => match outs.next() {
                     Some(Ok(tr)) => (TRANSCRIBE_OK, result_of(&tr)),
-                    Some(Err(e)) => (status_of(&e), Res::default()),
+                    Some(Err(e)) => match &e {
+                        SessionError::Aborted(tr) => (TRANSCRIBE_ERR_ABORTED, result_of(tr)),
+                        _ => (status_of(&e), Res::default()),
+                    },
                     None => (TRANSCRIBE_ERR_BACKEND, Res::default()),
                 },
             });

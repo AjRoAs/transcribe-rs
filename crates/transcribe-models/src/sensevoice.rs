@@ -634,6 +634,9 @@ impl<B: Backend> Session for SenseVoice<B> {
         }
         let t0 = Instant::now();
         let logits = self.logits(audio, params.language.as_deref())?;
+        if params.aborted() {
+            return Err(SessionError::aborted_empty());
+        }
         let t_full = logits.dims()[0];
                 let logits_vec: Vec<f32> = logits
                     .into_data()

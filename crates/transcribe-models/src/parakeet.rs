@@ -2376,7 +2376,12 @@ impl<B: Backend> Session for Parakeet<B> {
                 let mut total_tokens = 0usize;
                 let mut all_text = Vec::new();
                 let mut all_segments = Vec::new();
+                let mut aborted = false;
                 for sg in segs {
+                    if params.aborted() {
+                        aborted = true;
+                        break;
+                    }
                     let slice = &audio[sg.start..sg.start + sg.n_samples];
                     let (enc_out, t_enc) = self.encode_offline(slice, params.language.as_deref())?;
                     let toks = self.decode_encoder_out(&enc_out, t_enc, boost.as_ref())?;
@@ -2389,7 +2394,7 @@ impl<B: Backend> Session for Parakeet<B> {
                     all_segments.extend(tr.segments);
                 }
                 let decode_secs = t0.elapsed().as_secs_f64();
-                return Ok(Transcript {
+                let tr = Transcript {
                     text: all_text.join(" "),
                     segments: all_segments,
                     language: params.language.clone(),
@@ -2399,12 +2404,16 @@ impl<B: Backend> Session for Parakeet<B> {
                         0.0
                     },
                     decode_secs,
-                });
+                };
+                return transcribe_core::session::partial(Ok(tr), aborted);
             }
         }
 
         let t0 = std::time::Instant::now();
         let (enc_out, t_enc) = self.encode_offline(audio, params.language.as_deref())?;
+        if params.aborted() {
+            return Err(SessionError::Aborted(Box::new(Transcript::new(String::new()))));
+        }
         let toks = self.decode_encoder_out(&enc_out, t_enc, boost.as_ref())?;
         let mut tr = self.build_transcript(&toks, params, 0.0);
         tr.decode_secs = t0.elapsed().as_secs_f64();

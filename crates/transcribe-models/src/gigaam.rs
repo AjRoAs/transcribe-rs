@@ -1598,6 +1598,9 @@ impl<B: Backend> Session for Gigaam<B> {
                     return Ok(Transcript::new(String::new()));
                 }
                 let (encoded, t_enc) = self.encode_windowed(mel_buf, n_frames, params.language.as_deref());
+                if params.aborted() {
+                    return Err(SessionError::aborted_empty());
+                }
                 let (tokens, frames) = match &self.decoder {
                     Decoder::Rnnt(r) => decode_rnnt_greedy(r, &self.hp, &encoded, t_enc),
                     Decoder::Ctc(c) => decode_ctc_greedy_gigaam(

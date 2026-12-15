@@ -229,7 +229,7 @@ pub(crate) fn decode_prepared<D: Backend, P>(
     stop: &dyn Fn(i32) -> bool,
     abort: Option<&transcribe_core::session::AbortHook>,
     device: &D::Device,
-) -> Vec<Result<(BatchSeq<D>, P), SessionError>> {
+) -> (Vec<Result<(BatchSeq<D>, P), SessionError>>, bool) {
     let (mut seqs, mut ctx, mut out) = (Vec::new(), Vec::new(), Vec::with_capacity(prepared.len()));
     for p in prepared {
         match p {
@@ -241,19 +241,21 @@ pub(crate) fn decode_prepared<D: Backend, P>(
             Err(e) => out.push(Some(Err(e))),
         }
     }
-    if let Err(e) = decoder.greedy_batch(&mut seqs, embed_mult, stop, abort, device) {
-        let aborted = matches!(e, SessionError::Aborted);
-        return out
-            .into_iter()
-            .map(|r| match r {
-                Some(Err(prep)) => Err(prep),
-                _ if aborted => Err(SessionError::Aborted),
-                _ => Err(SessionError::Other(e.to_string())),
-            })
-            .collect();
-    }
+    let aborted = match decoder.greedy_batch(&mut seqs, embed_mult, stop, abort, device) {
+        Ok(a) => a,
+        Err(e) => {
+            let r = out
+                .into_iter()
+                .map(|r| match r {
+                    Some(Err(prep)) => Err(prep),
+                    _ => Err(SessionError::Other(e.to_string())),
+                })
+                .collect();
+            return (r, false);
+        }
+    };
     let mut done = seqs.into_iter().zip(ctx);
-    out.into_iter().map(|r| r.unwrap_or_else(|| Ok(done.next().expect("one sequence per prepared clip")))).collect()
+    (out.into_iter().map(|r| r.unwrap_or_else(|| Ok(done.next().expect("one sequence per prepared clip")))).collect(), aborted)
 }
 
 /// One stretch of a decoder prompt: token ids (embedded by the decoder,
@@ -735,6 +737,7 @@ impl<B: Backend> Qwen3Decoder<B> {
     /// steps are bound by reading the weights). A sequence stops at
     /// `stop(token)` or after `max_new` tokens; `embed_mult` scales the token
     /// embeddings (Granite). Off the CPU it steps the sequences one by one.
+    /// Returns whether `abort` fired (the sequences keep what they decoded).
     pub fn greedy_batch(
         &self,
         seqs: &mut [BatchSeq<B>],
@@ -742,15 +745,15 @@ impl<B: Backend> Qwen3Decoder<B> {
         stop: &dyn Fn(i32) -> bool,
         abort: Option<&transcribe_core::session::AbortHook>,
         device: &B::Device,
-    ) -> Result<(), SessionError> {
+    ) -> Result<bool, SessionError> {
         let vocab = self.cfg.vocab_size;
         loop {
-            if abort.is_some_and(|a| a.fired()) {
-                return Err(SessionError::Aborted);
-            }
             let live: Vec<usize> = (0..seqs.len()).filter(|&i| !stop(seqs[i].next) && seqs[i].generated.len() < seqs[i].max_new).collect();
             if live.is_empty() {
-                return Ok(());
+                return Ok(false);
+            }
+            if abort.is_some_and(|a| a.fired()) {
+                return Ok(true);
             }
             for &i in &live {
                 let tok = seqs[i].next;
@@ -1444,8 +1447,8 @@ impl<B: Backend> Session for Qwen3Asr<B> {
         // Encode and prefill each clip, then decode the prefilled ones together.
         let prepared = audios.iter().map(|a| self.prepare(a, params).map(|p| (p.seq, (p.user_lang, p.dur, p.t0)))).collect();
         let (eos, im_end) = (self.hp.eos_token_id, self.chat.im_end);
-        decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos || t == im_end, params.abort.as_ref(), &self.dec_device)
-            .into_iter()
+        let (done, aborted) = decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos || t == im_end, params.abort.as_ref(), &self.dec_device);
+        done.into_iter()
             .map(|r| {
                 let (seq, (user_lang, dur, t0)) = r?;
                 let raw = self.tok.decode(&seq.generated);
@@ -1461,6 +1464,7 @@ impl<B: Backend> Session for Qwen3Asr<B> {
                 }
                 Ok(tr)
             })
+            .map(|r| transcribe_core::session::partial(r, aborted))
             .collect()
     }
 }

@@ -998,6 +998,9 @@ impl<B: Backend> Session for GraniteNar<B> {
             tr.decode_secs = t0.elapsed().as_secs_f64();
             return Ok(tr);
         };
+        if params.aborted() {
+            return Err(SessionError::aborted_empty());
+        }
         let n_text = logits.dims()[0];
         let row_ids_i64: Vec<i64> = logits.argmax(1).reshape([n_text]).to_data().to_vec().unwrap_or_default();
         let row_ids: Vec<i32> = row_ids_i64.into_iter().map(|v| v as i32).collect();

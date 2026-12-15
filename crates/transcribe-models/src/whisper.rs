@@ -1543,7 +1543,12 @@ impl<B: Backend> Session for Whisper<B> {
         let no_speech_token_id = self.hp.no_timestamps_token_id - 1;
 
         let mut seek = 0usize;
-        while seek < total_mel_frames {
+        let mut aborted = false;
+        while seek < total_mel_frames && !aborted {
+            if params.aborted() {
+                aborted = true;
+                break;
+            }
             let is_first_chunk = seek == 0;
             let time_offset_ms = (seek as i64) * 10;
             let seek_num_frames = (total_mel_frames - seek).min(n_mel_frames_per_chunk);
@@ -1714,6 +1719,10 @@ impl<B: Backend> Session for Whisper<B> {
                         tier_hit_eos = true;
                         break;
                     }
+                    if params.aborted() {
+                        aborted = true;
+                        break;
+                    }
                     generated_ids.push(next_id);
                     if next_id >= 0 && next_id < 50257 && next_id < timestamp_begin {
                         generated_text_ids.push(next_id);
@@ -1751,6 +1760,13 @@ impl<B: Backend> Session for Whisper<B> {
                     next_id = nid;
                     sum_logprob += lp as f64;
                     n_logprob += 1;
+                }
+                if aborted {
+                    // Keep what this pass decoded; no temperature fallback.
+                    accepted_generated_ids = generated_ids;
+                    accepted_generated_text_ids = generated_text_ids;
+                    accepted_t = tier_t;
+                    break;
                 }
 
                 let mut comp_tail = generated_ids.clone();
@@ -1838,13 +1854,16 @@ impl<B: Backend> Session for Whisper<B> {
         } else {
             0.0
         };
-        Ok(Transcript {
-            text,
-            segments: all_segments,
-            language: detected_language.or_else(|| params.language.clone()),
-            tokens_per_second,
-            decode_secs,
-        })
+        transcribe_core::session::partial(
+            Ok(Transcript {
+                text,
+                segments: all_segments,
+                language: detected_language.or_else(|| params.language.clone()),
+                tokens_per_second,
+                decode_secs,
+            }),
+            aborted,
+        )
     }
 }
 

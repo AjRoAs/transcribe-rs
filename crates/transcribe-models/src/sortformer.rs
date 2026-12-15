@@ -1054,7 +1054,7 @@ impl<B: Backend> Sortformer<B> {
         })
     }
 
-    fn run_streaming_mel(&self, mel_buf: &[f32], mel_n_frames: usize) -> (Vec<f32>, usize) {
+    fn run_streaming_mel(&self, mel_buf: &[f32], mel_n_frames: usize, abort: Option<&transcribe_core::session::AbortHook>) -> (Vec<f32>, usize, bool) {
         let p = SortformerStreamParams::from_hparams(&self.hp);
         let ed = self.hp.enc_d_model;
         let n_spk = self.hp.max_speakers;
@@ -1064,7 +1064,12 @@ impl<B: Backend> Sortformer<B> {
         let mut st = SortformerStreamState::new(ed);
         let mut stt = 0usize;
 
+        let mut aborted = false;
         while stt < mel_n_frames {
+            if abort.is_some_and(|h| h.fired()) {
+                aborted = true;
+                break;
+            }
             let left_offset = (p.chunk_left_context * sub).min(stt);
             let end = (stt + p.chunk_len * sub).min(mel_n_frames);
             let right_offset = (p.chunk_right_context * sub).min(mel_n_frames - end);
@@ -1132,7 +1137,7 @@ impl<B: Backend> Sortformer<B> {
         let n_frames = (mel_n_frames + sub - 1) / sub;
         let used_n = st.total_n.min(n_frames);
         st.total_preds.truncate(used_n * n_spk);
-        (st.total_preds, used_n)
+        (st.total_preds, used_n, aborted)
     }
 }
 
@@ -1145,15 +1150,15 @@ impl<B: Backend> Session for Sortformer<B> {
         matches!(feature, Feature::Diarization | Feature::Streaming | Feature::Timestamps)
     }
 
-    fn run(&mut self, audio: &[f32], _params: &RunParams) -> Result<Transcript, SessionError> {
+    fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
         if audio.is_empty() {
             return Ok(Transcript::new(String::new()));
         }
         let mel_res = self.mel.compute(audio, None);
         let frame_ms = 1000.0 * self.hp.frame_hop as f64 / self.hp.fe_sample_rate as f64;
         let n_spk = self.hp.max_speakers;
-        let (probs, used_n) = self.run_streaming_mel(&mel_res.mel, mel_res.n_frames);
-        stamp_result(
+        let (probs, used_n, aborted) = self.run_streaming_mel(&mel_res.mel, mel_res.n_frames, params.abort.as_ref());
+        let r = stamp_result(
             || {
                 let segments = probs_to_segments(&probs, used_n, n_spk, frame_ms);
                 let text = format_diar_text(&segments);
@@ -1166,7 +1171,8 @@ impl<B: Backend> Session for Sortformer<B> {
                 })
             },
             used_n,
-        )
+        );
+        transcribe_core::session::partial(r, aborted)
     }
 
     fn diarize(&mut self, audio: &[f32]) -> Result<Vec<Segment>, SessionError> {
@@ -1176,7 +1182,7 @@ impl<B: Backend> Session for Sortformer<B> {
         let mel_res = self.mel.compute(audio, None);
         let frame_ms = 1000.0 * self.hp.frame_hop as f64 / self.hp.fe_sample_rate as f64;
         let n_spk = self.hp.max_speakers;
-        let (probs, used_n) = self.run_streaming_mel(&mel_res.mel, mel_res.n_frames);
+        let (probs, used_n, _) = self.run_streaming_mel(&mel_res.mel, mel_res.n_frames, None);
         Ok(probs_to_segments(&probs, used_n, n_spk, frame_ms))
     }
 }

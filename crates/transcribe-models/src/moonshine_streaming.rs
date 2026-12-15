@@ -814,7 +814,8 @@ impl<B: Backend> MoonshineStreaming<B> {
         cross_k_cache: &[Tensor<B, 3>],
         cross_v_cache: &[Tensor<B, 3>],
         max_tokens_override: Option<usize>,
-    ) -> Result<Vec<i32>, SessionError> {
+        abort: Option<&transcribe_core::session::AbortHook>,
+    ) -> Result<(Vec<i32>, bool), SessionError> {
         let n_layers = self.hp.dec_n_layers;
         let d_model = self.hp.dec_d_model;
         let n_heads = self.hp.dec_n_heads;
@@ -842,8 +843,13 @@ impl<B: Backend> MoonshineStreaming<B> {
         let mut cur_token = self.hp.decoder_start_token_id;
         let mut generated_ids: Vec<i32> = Vec::new();
         let mut repeating = false;
+        let mut aborted = false;
 
         for pos in 0..max_pos {
+            if abort.is_some_and(|a| a.fired()) {
+                aborted = true;
+                break;
+            }
             let idx =
                 Tensor::<B, 1, Int>::from_data(TensorData::new(vec![cur_token], [1]), &self.device);
             let mut h = self.weights.token_embd_w.clone().select(0, idx);
@@ -920,10 +926,10 @@ impl<B: Backend> MoonshineStreaming<B> {
             }
         }
 
-        if !repeating && cur_token != eos {
+        if !repeating && !aborted && cur_token != eos {
             trim_repetition_at_budget_stop(&mut generated_ids);
         }
-        Ok(generated_ids)
+        Ok((generated_ids, aborted))
     }
 
     fn decode_tokens_to_text(&self, ids: &[i32]) -> String {
@@ -1147,7 +1153,7 @@ impl<B: Backend> Session for MoonshineStreaming<B> {
         };
         let adapted = self.apply_adapter(enc_slice, 0);
         let (cross_k, cross_v) = self.project_cross_kv(&adapted);
-        let ids = self.decode_from_cross_kv(&cross_k, &cross_v, params.max_tokens)?;
+        let (ids, aborted) = self.decode_from_cross_kv(&cross_k, &cross_v, params.max_tokens, params.abort.as_ref())?;
         let decode_secs = t0.elapsed().as_secs_f64();
         let full = self.decode_tokens_to_text(&ids);
         let mut tr = if full.is_empty() {
@@ -1168,7 +1174,7 @@ impl<B: Backend> Session for MoonshineStreaming<B> {
         if decode_secs > 0.0 {
             tr.tokens_per_second = ids.len() as f64 / decode_secs;
         }
-        Ok(tr)
+        transcribe_core::session::partial(Ok(tr), aborted)
     }
 }
 
@@ -1211,7 +1217,7 @@ impl<B: Backend> StreamSession for MoonshineStreaming<B> {
                     .iter()
                     .map(|opt| opt.clone().unwrap())
                     .collect();
-                let ids = self.decode_from_cross_kv(&cross_k, &cross_v, None)?;
+                let (ids, _) = self.decode_from_cross_kv(&cross_k, &cross_v, None, None)?;
                 self.stream.last_decoded_t = self.stream.t_emitted;
                 let text = self.decode_tokens_to_text(&ids);
                 if text != self.stream.last_text {
@@ -1271,7 +1277,7 @@ impl<B: Backend> StreamSession for MoonshineStreaming<B> {
                     .iter()
                     .map(|opt| opt.clone().unwrap())
                     .collect();
-                let ids = self.decode_from_cross_kv(&cross_k, &cross_v, None)?;
+                let (ids, _) = self.decode_from_cross_kv(&cross_k, &cross_v, None, None)?;
                 n_tokens = ids.len();
                 self.decode_tokens_to_text(&ids)
             } else {

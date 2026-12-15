@@ -85,6 +85,13 @@ impl std::fmt::Debug for AbortHook {
     }
 }
 
+impl RunParams {
+    /// Whether the abort callback asks to stop now.
+    pub fn aborted(&self) -> bool {
+        self.abort.as_ref().is_some_and(AbortHook::fired)
+    }
+}
+
 impl Default for RunParams {
     fn default() -> Self {
         RunParams {
@@ -206,8 +213,26 @@ pub enum SessionError {
     Unsupported(String),
     #[error("{0}")]
     Other(String),
+    /// The abort callback fired; carries what was decoded until then (the
+    /// C API keeps it readable, as transcribe.cpp does).
     #[error("aborted by callback")]
-    Aborted,
+    Aborted(Box<Transcript>),
+}
+
+impl SessionError {
+    /// Aborted before anything was decoded.
+    pub fn aborted_empty() -> Self {
+        SessionError::Aborted(Box::new(Transcript::new(String::new())))
+    }
+}
+
+/// A finished result, as [`SessionError::Aborted`] when the run was cut
+/// short by the abort callback.
+pub fn partial(r: Result<Transcript, SessionError>, aborted: bool) -> Result<Transcript, SessionError> {
+    match r {
+        Ok(tr) if aborted => Err(SessionError::Aborted(Box::new(tr))),
+        r => r,
+    }
 }
 
 /// Object-safe session trait: run transcription over 16 kHz mono audio.

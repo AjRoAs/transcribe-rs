@@ -994,7 +994,12 @@ impl<B: Backend> Session for Voxtral<B> {
         let eos_id = self.specials.eos;
         let mut cur_past = t_prompt;
         let mut step_x = Vec::with_capacity(self.hp.dec_hidden);
+        let mut aborted = false;
         while next_tok != eos_id && generated.len() < max_new {
+            if params.aborted() {
+                aborted = true;
+                break;
+            }
             step_x.clear();
             self.embed_tokens(&[next_tok], &mut step_x);
             let logits = self.decode_forward(step_x.clone(), cur_past, &mut kv);
@@ -1033,7 +1038,7 @@ impl<B: Backend> Session for Voxtral<B> {
                 speaker: None,
             });
         }
-        Ok(tr)
+        transcribe_core::session::partial(Ok(tr), aborted)
     }
 }
 

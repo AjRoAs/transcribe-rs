@@ -771,7 +771,8 @@ impl<B: Backend> VoxtralRealtime<B> {
         k: usize,
         max_steps: usize,
         generated: &mut Vec<i32>,
-    ) -> Result<(), SessionError> {
+        abort: Option<&transcribe_core::session::AbortHook>,
+    ) -> Result<bool, SessionError> {
         let (dh, vocab, eos) = (self.hp.dec_hidden, self.hp.dec_vocab_size, self.tok.eos_id);
         let [n_audio, _] = audio_embeds.dims();
         // Draft columns past the clip read zero audio; they are never committed.
@@ -782,7 +783,12 @@ impl<B: Backend> VoxtralRealtime<B> {
         let mut cur_pos = prompt_ids.len();
         let mut next_tok = *all_ids.last().unwrap_or(&eos);
         let (mut passes, mut accepted, t0) = (0usize, 0usize, std::time::Instant::now());
+        let mut aborted = false;
         while next_tok != eos && cur_pos < n_audio && generated.len() < max_steps {
+            if abort.is_some_and(|a| a.fired()) {
+                aborted = true;
+                break;
+            }
             passes += 1;
             let origin = last_pos.get(&next_tok).copied();
             let draft: Vec<i32> = (0..k)
@@ -826,7 +832,7 @@ impl<B: Backend> VoxtralRealtime<B> {
             let dt = t0.elapsed().as_secs_f64();
             eprintln!("voxtral_realtime spec k={k}: {passes} passes, {accepted} drafts accepted, {:.1} ms/pass", dt * 1e3 / passes.max(1) as f64);
         }
-        Ok(())
+        Ok(aborted)
     }
 
     /// The encoder blocks on host slices (CPU backend): the linears' integer
@@ -1114,8 +1120,13 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
 
         let mut cur_pos = t_prompt;
         let k_drafts = params.spec_drafts.unwrap_or(DEFAULT_SPEC_DRAFTS).min(MAX_SPEC_DRAFTS);
+        let mut aborted = false;
         if k_drafts == 0 {
             while next_tok != eos_id && generated.len() < max_steps && cur_pos < n_audio {
+                if params.aborted() {
+                    aborted = true;
+                    break;
+                }
                 let step_x = self.embed_tokens(&[next_tok])
                     + audio_embeds.clone().slice([cur_pos..cur_pos + 1, 0..self.hp.dec_hidden]);
                 next_tok = self.decode_forward(step_x, cur_pos, &ada_scales, &mut dec_kv)?;
@@ -1125,7 +1136,7 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
                 cur_pos += 1;
             }
         } else if next_tok != eos_id {
-            self.speculative_steps(&audio_embeds, &prompt_ids, &ada_scales, &mut dec_kv, k_drafts, max_steps, &mut generated)?;
+            aborted = self.speculative_steps(&audio_embeds, &prompt_ids, &ada_scales, &mut dec_kv, k_drafts, max_steps, &mut generated, params.abort.as_ref())?;
         }
         let n_generated = generated.len();
         let decode_secs = t0.elapsed().as_secs_f64();
@@ -1145,7 +1156,7 @@ impl<B: Backend> Session for VoxtralRealtime<B> {
                 speaker: None,
             });
         }
-        Ok(tr)
+        transcribe_core::session::partial(Ok(tr), aborted)
     }
 }
 

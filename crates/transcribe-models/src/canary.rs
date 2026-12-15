@@ -1353,6 +1353,7 @@ impl<B: Backend> Session for Canary<B> {
         }
 
         let mut n_generated = 0usize;
+        let mut aborted = false;
         let mut tr = stamp_result(
             || {
                 let enc_out = self.encoder.encode(&mel_buf, mel_res.n_mels, mel_frames, &self.device);
@@ -1369,6 +1370,10 @@ impl<B: Backend> Session for Canary<B> {
                 let mut generated = Vec::new();
                 let mut n_past = prompt_ids.len();
                 while next != self.hp.eos_token_id && generated.len() < max_new {
+                    if params.aborted() {
+                        aborted = true;
+                        break;
+                    }
                     generated.push(next);
                     if generated.len() >= max_new {
                         break;
@@ -1402,7 +1407,7 @@ impl<B: Backend> Session for Canary<B> {
         if tr.decode_secs > 0.0 {
             tr.tokens_per_second = n_generated as f64 / tr.decode_secs;
         }
-        Ok(tr)
+        transcribe_core::session::partial(Ok(tr), aborted)
     }
 }
 

@@ -838,6 +838,9 @@ impl<B: Backend> Session for Granite5Ctc<B> {
 
         let t0 = Instant::now();
         let logits_t = self.logits(audio)?;
+        if params.aborted() {
+            return Err(SessionError::aborted_empty());
+        }
         let [t_out, vocab] = logits_t.dims();
         let logits_vec: Vec<f32> = logits_t
             .to_data()

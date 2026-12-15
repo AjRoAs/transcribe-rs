@@ -397,11 +397,16 @@ impl<B: Backend> Session for Wav2Vec2<B> {
         // 320 samples per encoder frame.
         let secs_per_frame = 320.0 / self.hp.sample_rate as f64;
         let mut n_tokens = 0usize;
+        let mut aborted = false;
         let mut res = stamp_result(
             || {
                 let mut words: Vec<Word> = Vec::new();
                 let mut cur: Option<Word> = None;
                 for (ci, part) in audio.chunks(chunk).enumerate() {
+                    if params.aborted() {
+                        aborted = true;
+                        break;
+                    }
                     if part.len() < 400 {
                         continue;
                     }
@@ -451,7 +456,7 @@ impl<B: Backend> Session for Wav2Vec2<B> {
         if res.decode_secs > 0.0 {
             res.tokens_per_second = n_tokens as f64 / res.decode_secs;
         }
-        Ok(res)
+        transcribe_core::session::partial(Ok(res), aborted)
     }
 }
 

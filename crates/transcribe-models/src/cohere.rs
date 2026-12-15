@@ -1050,10 +1050,16 @@ impl<B: Backend> Session for Cohere<B> {
 
                 // 4. Autoregressive decode loop
                 let mut n_past = prompt_len;
+                let mut aborted = false;
                 for _ in 1..max_new {
                     if next_tok == eos_id || n_past + 1 > self.hp.dec_max_seq {
                         break;
                     }
+                    if params.aborted() {
+                        aborted = true;
+                        break;
+                    }
+
                     let logits = decoder_step(
                         &[next_tok],
                         n_past,
@@ -1094,7 +1100,7 @@ impl<B: Backend> Session for Cohere<B> {
                         speaker: None,
                     });
                 }
-                Ok(tr)
+                transcribe_core::session::partial(Ok(tr), aborted)
     }
 }
 

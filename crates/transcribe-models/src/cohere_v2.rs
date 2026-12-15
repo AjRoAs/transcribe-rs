@@ -2098,7 +2098,12 @@ impl<B: Backend> Session for CohereV2<B> {
         let mut segments = Vec::with_capacity(chunks.len());
         let mut piece_texts = Vec::with_capacity(chunks.len());
 
+        let mut aborted = false;
         for chunk in chunks {
+            if aborted || params.aborted() {
+                aborted = true;
+                break;
+            }
             let slice = &audio[chunk.start..chunk.end];
             let n_valid = slice.len() / self.hp.fe_hop_length;
             if n_valid == 0 {
@@ -2137,6 +2142,10 @@ impl<B: Backend> Session for CohereV2<B> {
             }
             let mut n_past = prompt.len();
             while n_past + 1 < cap && next_tok != self.hp.eos_id {
+                if params.aborted() {
+                    aborted = true;
+                    break;
+                }
                 let logits = decoder_step(
                     &[next_tok],
                     n_past,
@@ -2216,7 +2225,7 @@ impl<B: Backend> Session for CohereV2<B> {
         if tr.decode_secs > 0.0 {
             tr.tokens_per_second = total_gen as f64 / tr.decode_secs;
         }
-        Ok(tr)
+        transcribe_core::session::partial(Ok(tr), aborted)
     }
 }
 

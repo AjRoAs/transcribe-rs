@@ -816,7 +816,8 @@ impl<B: Backend> Moonshine<B> {
         &self,
         enc_out: Tensor<B, 2>,
         max_tokens_override: Option<usize>,
-    ) -> Result<Vec<i32>, SessionError> {
+        abort: Option<&transcribe_core::session::AbortHook>,
+    ) -> Result<(Vec<i32>, bool), SessionError> {
         let enc_out = crate::to_backend::<2, B, Cpu>(enc_out, &self.dec_device);
         let [t_enc, _] = enc_out.dims();
         let n_layers = self.hp.dec_n_layers;
@@ -856,8 +857,13 @@ impl<B: Backend> Moonshine<B> {
         let mut cur_token = self.hp.decoder_start_token_id;
         let mut generated_ids: Vec<i32> = Vec::new();
         let mut repeating = false;
+        let mut aborted = false;
 
         for pos in 0..max_pos {
+            if abort.is_some_and(|a| a.fired()) {
+                aborted = true;
+                break;
+            }
             let idx = Tensor::<Cpu, 1, Int>::from_data(TensorData::new(vec![cur_token], [1]), &self.dec_device);
             let mut h = self.weights.token_embd_w.clone().select(0, idx);
 
@@ -936,11 +942,11 @@ impl<B: Backend> Moonshine<B> {
             }
         }
 
-        if !repeating && cur_token != eos {
+        if !repeating && !aborted && cur_token != eos {
             trim_repetition_at_budget_stop(&mut generated_ids);
         }
 
-        Ok(generated_ids)
+        Ok((generated_ids, aborted))
     }
 }
 
@@ -1089,7 +1095,7 @@ impl<B: Backend> Session for Moonshine<B> {
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
         let t0 = std::time::Instant::now();
         let enc_out = self.encode(audio)?;
-        let ids = self.decode_greedy(enc_out, params.max_tokens)?;
+        let (ids, aborted) = self.decode_greedy(enc_out, params.max_tokens, params.abort.as_ref())?;
         let decode_secs = t0.elapsed().as_secs_f64();
         let mut tr = if ids.is_empty() {
             Transcript::new(String::new())
@@ -1113,7 +1119,7 @@ impl<B: Backend> Session for Moonshine<B> {
         if decode_secs > 0.0 {
             tr.tokens_per_second = ids.len() as f64 / decode_secs;
         }
-        Ok(tr)
+        transcribe_core::session::partial(Ok(tr), aborted)
     }
 }
 

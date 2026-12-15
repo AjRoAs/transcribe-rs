@@ -781,8 +781,8 @@ impl<B: Backend> Session for Granite<B> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let eos = self.eos_id;
         let mult = self.hparams.dec_embedding_multiplier;
-        crate::qwen3_asr::decode_prepared(&self.decoder, prepared, mult, &|t| t == eos, params.abort.as_ref(), &self.device)
-            .into_iter()
+        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.decoder, prepared, mult, &|t| t == eos, params.abort.as_ref(), &self.device);
+        done.into_iter()
             .map(|r| {
                 let (seq, (clip_secs, t0)) = r?;
                 let raw_text = self.tok.decode(&seq.generated).trim().to_string();
@@ -808,6 +808,7 @@ impl<B: Backend> Session for Granite<B> {
                 tr.tokens_per_second = if elapsed > 0.0 { seq.generated.len() as f64 / elapsed } else { 0.0 };
                 Ok(tr)
             })
+            .map(|r| transcribe_core::session::partial(r, aborted))
             .collect()
     }
 }
