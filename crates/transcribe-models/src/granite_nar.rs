@@ -724,48 +724,11 @@ impl<B: Backend> GraniteNar<B> {
     }
 }
 
-fn precompute_pos_rows(ctx: usize, max_pos: usize) -> Vec<i64> {
-    let n = 2 * ctx - 1;
-    let c = ctx as i64;
-    let mp = max_pos as i64;
-    (0..n).map(|i| (c - 1 - i as i64).clamp(-c, c) + mp).collect()
-}
-
-fn precompute_pad_mask(ctx: usize, t_len: usize) -> Vec<f32> {
-    let n_blocks = (t_len + ctx - 1) / ctx;
-    let per_blk = ctx * ctx;
-    let mut mask = vec![0.0f32; per_blk * n_blocks];
-    let rem = t_len % ctx;
-    if rem > 0 {
-        let base = (n_blocks - 1) * per_blk;
-        for q in 0..ctx {
-            for k in rem..ctx {
-                mask[base + q * ctx + k] = -1e30;
-            }
-        }
-    }
-    mask
-}
-
-impl<B: Backend> Session for GraniteNar<B> {
-    fn arch(&self) -> &'static str {
-        "granite_nar"
-    }
-
-    fn supports(&self, feature: Feature) -> bool {
-        let _ = feature;
-        false
-    }
-
-    fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
-        if matches!(params.timestamps, TimestampKind::Segment | TimestampKind::Word | TimestampKind::Token) {
-            return Err(SessionError::Unsupported("granite_nar does not support timestamps".into()));
-        }
-        if audio.is_empty() {
-            return Err(SessionError::Other("granite_nar: empty audio".into()));
-        }
-
-        let t0 = Instant::now();
+impl<B: Backend> GraniteNar<B> {
+    /// Editor logits `[n_slots, vocab]` over the slotted initial hypothesis
+    /// (`None` when the BPE-CTC head hypothesizes nothing). Greedy rows
+    /// collapse like CTC with EOS as the blank.
+    fn edit_logits(&self, audio: &[f32]) -> Result<Option<Tensor<B, 2>>, SessionError> {
         let hp = &self.hparams;
         let mel_res = self.mel.compute(audio, None);
         let n_mels = mel_res.n_mels;
@@ -858,11 +821,8 @@ impl<B: Backend> Session for GraniteNar<B> {
             hyp_ids = collapse_bpe_window_ids(&win_ids, &masses, hp.enc_bpe_blank_id);
         }
 
-        let clip_secs = audio.len() as f64 / hp.fe_sample_rate.max(1) as f64;
         if hyp_ids.is_empty() {
-            let mut tr = Transcript::new(String::new());
-            tr.decode_secs = t0.elapsed().as_secs_f64();
-            return Ok(tr);
+            return Ok(None);
         }
 
         // Projector
@@ -917,7 +877,128 @@ impl<B: Backend> Session for GraniteNar<B> {
         }
         let dx = self.dec_final_norm.forward(dx);
         let text_x = dx.slice([n_audio..t_total, 0..hp.dec_hidden]);
-        let logits = self.dec_lm.logits(text_x);
+        Ok(Some(self.dec_lm.logits(text_x)))
+    }
+
+    /// Every linear with its GGUF weight name (LoRA training).
+    fn linears_mut(&mut self) -> Vec<(String, &mut crate::fast_linear::FastLinear<B>)> {
+        let mut out = vec![("enc.input_linear.weight".to_string(), &mut self.enc_input_linear.w)];
+        for (i, b) in self.enc_blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("enc.blocks.{i}.{s}.weight");
+            out.push((p("ff1_up"), &mut b.ff1_up.w));
+            out.push((p("ff1_down"), &mut b.ff1_down.w));
+            out.push((p("attn_q"), &mut b.attn_q.w));
+            out.push((p("attn_kv"), &mut b.attn_kv.w));
+            out.push((p("attn_out"), &mut b.attn_out.w));
+            out.push((p("conv_pointwise1"), &mut b.conv_pw1.w));
+            out.push((p("conv_pointwise2"), &mut b.conv_pw2.w));
+            out.push((p("ff2_up"), &mut b.ff2_up.w));
+            out.push((p("ff2_down"), &mut b.ff2_down.w));
+        }
+        out.push(("prj.layer_projector.weight".to_string(), &mut self.prj_layer_proj.w));
+        for (i, b) in self.prj_blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("prj.blocks.{i}.{s}.weight");
+            out.push((p("cross_attn_q"), &mut b.cross_q.w));
+            out.push((p("cross_attn_k"), &mut b.cross_k.w));
+            out.push((p("cross_attn_v"), &mut b.cross_v.w));
+            out.push((p("cross_attn_o"), &mut b.cross_o.w));
+            out.push((p("ffn_fc1"), &mut b.ffn_fc1.w));
+            out.push((p("ffn_fc2"), &mut b.ffn_fc2.w));
+        }
+        out.push(("prj.out_linear.weight".to_string(), &mut self.prj_out_linear.w));
+        for (i, b) in self.dec_blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("dec.blocks.{i}.{s}.weight");
+            out.push((p("attn.q"), &mut b.attn_q.w));
+            out.push((p("attn.k"), &mut b.attn_k.w));
+            out.push((p("attn.v"), &mut b.attn_v.w));
+            out.push((p("attn.o"), &mut b.attn_o.w));
+            out.push((p("ffn.gate"), &mut b.ffn_gate.w));
+            out.push((p("ffn.up"), &mut b.ffn_up.w));
+            out.push((p("ffn.down"), &mut b.ffn_down.w));
+        }
+        out
+    }
+}
+
+/// LoRA training of the editor (and projector / encoder below it): CTC
+/// over the editor rows with EOS as the blank, as its greedy output
+/// collapses. The initial hypothesis (an argmax) is not differentiated.
+pub(crate) struct GraniteNarTrainer {
+    m: GraniteNar<crate::qlora::Ad>,
+}
+
+impl GraniteNarTrainer {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        Ok(GraniteNarTrainer { m: GraniteNar::load(gguf, &Default::default())? })
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for GraniteNarTrainer {
+    fn linears(&mut self) -> Vec<(String, &mut crate::fast_linear::FastLinear<crate::qlora::Ad>)> {
+        self.m.linears_mut()
+    }
+
+    fn loss(&self, audio: &[f32], text: &str, _language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        let m = &self.m;
+        let targets = m.tok.encode(text.trim())?;
+        if targets.is_empty() {
+            return Err(SessionError::Other("granite_nar: empty training transcript".into()));
+        }
+        let logits = m.edit_logits(audio)?.ok_or_else(|| SessionError::Other("granite_nar: the CTC head hypothesizes nothing for this clip".into()))?;
+        crate::lora_train::ctc_loss(logits, &targets, m.hparams.dec_eos_id, &m.device)
+    }
+}
+
+fn precompute_pos_rows(ctx: usize, max_pos: usize) -> Vec<i64> {
+    let n = 2 * ctx - 1;
+    let c = ctx as i64;
+    let mp = max_pos as i64;
+    (0..n).map(|i| (c - 1 - i as i64).clamp(-c, c) + mp).collect()
+}
+
+fn precompute_pad_mask(ctx: usize, t_len: usize) -> Vec<f32> {
+    let n_blocks = (t_len + ctx - 1) / ctx;
+    let per_blk = ctx * ctx;
+    let mut mask = vec![0.0f32; per_blk * n_blocks];
+    let rem = t_len % ctx;
+    if rem > 0 {
+        let base = (n_blocks - 1) * per_blk;
+        for q in 0..ctx {
+            for k in rem..ctx {
+                mask[base + q * ctx + k] = -1e30;
+            }
+        }
+    }
+    mask
+}
+
+impl<B: Backend> Session for GraniteNar<B> {
+    fn arch(&self) -> &'static str {
+        "granite_nar"
+    }
+
+    fn supports(&self, feature: Feature) -> bool {
+        let _ = feature;
+        false
+    }
+
+    fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
+        if matches!(params.timestamps, TimestampKind::Segment | TimestampKind::Word | TimestampKind::Token) {
+            return Err(SessionError::Unsupported("granite_nar does not support timestamps".into()));
+        }
+        if audio.is_empty() {
+            return Err(SessionError::Other("granite_nar: empty audio".into()));
+        }
+
+        let t0 = Instant::now();
+        let hp = &self.hparams;
+        let clip_secs = audio.len() as f64 / hp.fe_sample_rate.max(1) as f64;
+        let Some(logits) = self.edit_logits(audio)? else {
+            let mut tr = Transcript::new(String::new());
+            tr.decode_secs = t0.elapsed().as_secs_f64();
+            return Ok(tr);
+        };
+        let n_text = logits.dims()[0];
         let row_ids_i64: Vec<i64> = logits.argmax(1).reshape([n_text]).to_data().to_vec().unwrap_or_default();
         let row_ids: Vec<i32> = row_ids_i64.into_iter().map(|v| v as i32).collect();
         let final_ids = collapse_drop_eos(&row_ids, hp.dec_eos_id);
