@@ -7,13 +7,13 @@ All 20 ASR families run on CPU (`NdArray` + AVX2/AVX-512) and GPU (`wgpu` Vulkan
 | Family (`general.architecture`) | Architecture | Timestamps | Native stream | Language / Translate | Prompt / Vocab / Prefix / Instruct | Extras (PNC / ITN / Diar / Spec) | Lockstep batch | LoRA train |
 |---|---|---|:---:|---|---|---|:---:|:---:|
 | `whisper` | Mel + Enc-Dec Transformer | Segment*, Word (cross-attention DTW), Token | — | Multi (99) + Translate | Prompt, Vocab, Prefix | `--condition-on-prev`, family ext (`WhisperRunExt`, chunk traces) | Yes | Yes |
-| `parakeet` | FastConformer + TDT / RNN-T / CTC | Word, Token | Yes* (cache-aware, buffered sliding window) | Multi* | Vocab (phrase boost on TDT/RNN-T), Prompt* | PNC*, ITN* | — | Yes |
+| `parakeet` | FastConformer + TDT / RNN-T / CTC | Word, Token | Yes* (cache-aware, buffered sliding window) | Multi* | Vocab (phrase boost on TDT/RNN-T), Prompt* | PNC*, ITN*, Diar* (multitalker bundle: embedded Sortformer + per-speaker kernel passes) | — | Yes |
 | `canary` | FastConformer + AED Transformer | — | — | Multi + Translate | Prefix (`canary2` only) | PNC | Yes | Yes |
 | `canary_qwen` | FastConformer + Qwen3-1.7B LLM | — | — | Fixed | Vocab | Abort, Spec (opt-in) | Yes | Yes |
 | `qwen3_asr` | Conv2d + Transformer + Qwen3 LLM | — | — | Multi (`-l`) | Prompt, Vocab | Windowed/Full attn, Abort, Spec (opt-in) | Yes | Yes |
 | `cohere` (`cohere_asr`) | FastConformer + AR Transformer | — | — | Multi (`-l`) | — | PNC | Yes | Yes |
 | `cohere_v2` | Conformer (RoPE) + AR + CTC aligner | Word | — | Multi (`-l`) | — | PNC | Yes | Yes |
-| `granite` (`granite_speech`) | Conformer + LLM AR (4.0 / 4.1) | Word* | — | Translate (4.1-2b) | Vocab, Instruct | Diar*, Abort, Spec (opt-in) | Yes | Yes |
+| `granite` (`granite_speech`) | Conformer + LLM AR (4.0 / 4.1) | Word* | — | Translate (4.1-2b) | Vocab, Instruct, Prefix* (-plus) | Diar*, Abort, Spec (opt-in) | Yes | Yes |
 | `granite_nar` (`granite_speech_nar`) | Conformer + Q-Former + NAR/NLE | — | — | Fixed | — | — | — | Yes |
 | `granite5_ctc` (`granite_speech5_ctc`) | Conformer + TurboCTC | Word, Token | — | Fixed | Vocab (phrase boost) | — | — | Yes |
 | `moonshine` | Conv1d raw PCM + AED Transformer | — | — | Fixed | — | — | Yes | Yes |

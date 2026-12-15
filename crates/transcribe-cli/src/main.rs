@@ -121,7 +121,7 @@ struct Cli {
     #[arg(long, global = true, overrides_with = "itn")]
     no_itn: bool,
 
-    /// (moss, granite-plus) speaker attribution: segments carry speaker ids.
+    /// (moss, granite-plus, multitalker parakeet bundles) speaker attribution: segments carry speaker ids.
     #[arg(long, global = true, overrides_with = "no_diarize")]
     diarize: bool,
     /// No speaker attribution (the default).
@@ -596,8 +596,9 @@ fn main() {
                         out_lines.push('\n');
                         if !tr.segments.is_empty() {
                             for seg in &tr.segments {
+                                let who = seg.speaker.as_deref().map(|s| format!("{s}: ")).unwrap_or_default();
                                 eprintln!(
-                                    "  [{:07.2} → {:07.2}] {}",
+                                    "  [{:07.2} → {:07.2}] {who}{}",
                                     seg.start, seg.end, seg.text
                                 );
                             }

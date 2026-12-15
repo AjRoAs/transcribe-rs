@@ -12,8 +12,7 @@ All 25/25 `transcribe.cpp` families plus `wav2vec2` and `omniasr` (Rust-only) ar
 
 Found by the side-by-side audit in [COMPARISON.md](COMPARISON.md):
 
-- **`parakeet` multitalker diarization:** C++ `run_multitalker` (per-speaker runs driven by the embedded diarizer, `TRANSCRIBE_FEATURE_DIARIZATION`) is not ported.
-- **`granite` transcript prefix:** the *-plus* checkpoints' `prefix_text` (`stt.capability.transcript_prefix`) is not wired.
+- **`parakeet` multitalker:** only the offline replay is ported (C++ `TRANSCRIBE_MULTITALKER_OFFLINE=1`; verified word-for-word incl. times on `multitalker-2spk-mix.wav`). The C++ default streams the per-speaker passes chunk by chunk; that live path is not ported.
 - **Batched encoder:** `parakeet`, `gigaam`, `medasr`, `sensevoice`, `granite5_ctc`, `moonshine_streaming` and `voxtral_realtime` have a C++ `run_batch` hook; here `run_batch` runs their clips one by one (same results, lower throughput).
 
 ## C API

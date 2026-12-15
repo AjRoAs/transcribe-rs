@@ -627,6 +627,14 @@ pub struct SortformerStreamParams {
     pub weak_boost_rate: f32,
     pub min_pos_scores_rate: f32,
     pub max_index: i64,
+    /// External (ASR) chunk cadence, NeMo `CacheAwareStreamingAudioBuffer`
+    /// windows: the first chunk is `feat_first_chunk` mel frames; later
+    /// ones prepend `feat_cache` frames of real left context to
+    /// `chunk_len * sub` new frames and drop `drop_pre_encode` pre-encode
+    /// outputs. 0 = the standalone uniform windows (needs lc = rc = 0 otherwise).
+    pub feat_first_chunk: usize,
+    pub feat_cache: usize,
+    pub drop_pre_encode: usize,
 }
 
 impl Default for SortformerStreamParams {
@@ -646,6 +654,9 @@ impl Default for SortformerStreamParams {
             weak_boost_rate: 1.5,
             min_pos_scores_rate: 0.5,
             max_index: 99999,
+            feat_first_chunk: 0,
+            feat_cache: 0,
+            drop_pre_encode: 0,
         }
     }
 }
@@ -1081,6 +1092,22 @@ impl<B: Backend> Sortformer<B> {
 
     fn run_streaming_mel(&self, mel_buf: &[f32], mel_n_frames: usize, abort: Option<&transcribe_core::session::AbortHook>) -> (Vec<f32>, usize, bool) {
         let p = SortformerStreamParams::resolve(&self.hp, self.preset);
+        self.stream_probs(&p, mel_buf, mel_n_frames, abort)
+    }
+
+    pub(crate) fn hparams(&self) -> &SortformerHParams {
+        &self.hp
+    }
+
+    /// Per-frame speaker activity `[n, max_speakers]` (row-major) of `audio`
+    /// under the streaming params `p`, with `n` and whether `abort` fired.
+    pub(crate) fn activity(&self, audio: &[f32], p: &SortformerStreamParams, abort: Option<&transcribe_core::session::AbortHook>) -> (Vec<f32>, usize, bool) {
+        let mel_res = self.mel.compute(audio, None);
+        self.stream_probs(p, &mel_res.mel, mel_res.n_frames, abort)
+    }
+
+    fn stream_probs(&self, p: &SortformerStreamParams, mel_buf: &[f32], mel_n_frames: usize, abort: Option<&transcribe_core::session::AbortHook>) -> (Vec<f32>, usize, bool) {
+        let p = p.clone();
         let ed = self.hp.enc_d_model;
         let n_spk = self.hp.max_speakers;
         let sub = self.hp.enc_subsampling_factor;
@@ -1090,18 +1117,28 @@ impl<B: Backend> Sortformer<B> {
         let mut stt = 0usize;
 
         let mut aborted = false;
+        let mut chunk_idx = 0usize;
         while stt < mel_n_frames {
             if abort.is_some_and(|h| h.fired()) {
                 aborted = true;
                 break;
             }
-            let left_offset = (p.chunk_left_context * sub).min(stt);
-            let end = (stt + p.chunk_len * sub).min(mel_n_frames);
-            let right_offset = (p.chunk_right_context * sub).min(mel_n_frames - end);
-            let win_lo = stt - left_offset;
-            let win_hi = end + right_offset;
-            let lc = (left_offset + sub / 2) / sub;
-            let rc = (right_offset + sub - 1) / sub;
+            // (window, chunk end, diar-frame context, pre-encode rows to drop)
+            let (win_lo, win_hi, end, lc, rc, drop) = if p.feat_first_chunk > 0 {
+                if chunk_idx == 0 {
+                    let end = p.feat_first_chunk.min(mel_n_frames);
+                    (0, end, end, 0, 0, 0)
+                } else {
+                    let end = (stt + p.chunk_len * sub).min(mel_n_frames);
+                    (stt.saturating_sub(p.feat_cache), end, end, 0, 0, p.drop_pre_encode)
+                }
+            } else {
+                let left_offset = (p.chunk_left_context * sub).min(stt);
+                let end = (stt + p.chunk_len * sub).min(mel_n_frames);
+                let right_offset = (p.chunk_right_context * sub).min(mel_n_frames - end);
+                (stt - left_offset, end + right_offset, end, (left_offset + sub / 2) / sub, (right_offset + sub - 1) / sub, 0)
+            };
+            chunk_idx += 1;
             let m = win_hi - win_lo;
 
             let mut chunk_mel = vec![0.0f32; n_mels * m];
@@ -1119,8 +1156,18 @@ impl<B: Backend> Sortformer<B> {
                 self.hp.enc_subsampling_channels,
                 &self.device,
             );
-            let t_diar = embs_t.dims()[0];
-            let chunk_embs: Vec<f32> = embs_t.to_data().to_vec().unwrap();
+            let mut t_diar = embs_t.dims()[0];
+            let mut chunk_embs: Vec<f32> = embs_t.to_data().to_vec().unwrap();
+            // External cadence: discard the duplicated pre-encode outputs
+            // (NeMo drop_extra_pre_encoded, before the encoder).
+            if drop > 0 {
+                if t_diar <= drop {
+                    stt = end;
+                    continue;
+                }
+                chunk_embs.drain(..drop * ed);
+                t_diar -= drop;
+            }
 
             // Concat [spkcache | fifo | chunk_embs]
             let s = st.spkcache_n;

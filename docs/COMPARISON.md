@@ -67,13 +67,13 @@ Each cell is **C++ / Rust**.
 | Family | Max timestamps | Batch fast path | Vocabulary (hotwords / boost) | Prompt / Prefix / Instruct | Translate | PNC / ITN / Style | Diarization | Native stream | LoRA train (Rust) |
 |---|---|---|---|---|---|---|---|---|:---:|
 | `whisper` | Segment / **Word (DTW) + Token** | ✅ / ✅ | ✅ / ✅ | Prompt ✅/✅, Prefix ✅/✅ | ✅ / ✅ | — | — | — | ✅ |
-| `parakeet` | Token / Word + Token | ✅ / **❌** | ⚠️ TDT/RNN-T / ⚠️ TDT/RNN-T | Prompt ⚠️ / ⚠️ | — | not advertised / ⚠️ reported from the GGUF (output as trained, not toggleable) | ✅ multitalker / **❌** | ⚠️ / ⚠️ | ✅ |
+| `parakeet` | Token / Word + Token | ✅ / **❌** | ⚠️ TDT/RNN-T / ⚠️ TDT/RNN-T | Prompt ⚠️ / ⚠️ | — | not advertised / ⚠️ reported from the GGUF (output as trained, not toggleable) | ✅ multitalker / ✅ multitalker (bundle GGUF) | ⚠️ / ⚠️ | ✅ |
 | `canary` | — / — | ✅ / ✅ | — | Prefix ⚠️ (canary2) / ⚠️ | ✅ / ✅ | PNC ✅ / ✅ | — | — | ✅ |
 | `canary_qwen` | — / — | ✅ / ✅ | ❌ / **✅** | — | — | — | — | — | ✅ |
 | `qwen3_asr` | — / — | ✅ / ✅ | ✅ / ✅ | Context prompt ✅ / ✅ | — | — | — | — | ✅ |
 | `cohere` | — / — | ✅ / ✅ | — | — | — | PNC (fixed in prompt) / ✅ | — | — | ✅ |
 | `cohere_v2` | Word / Word | ✅ / ✅ | — | — | — | Style ✅ / ✅ | — | — | ✅ |
-| `granite` | Word ⚠️ / Word ⚠️ | ✅ / ✅ | ⚠️ / ✅ | Prefix ⚠️ (-plus) / **❌**; Instruct ❌ / **✅** | ⚠️ (4.1) / ⚠️ | — | ⚠️ / ⚠️ | — | ✅ |
+| `granite` | Word ⚠️ / Word ⚠️ | ✅ / ✅ | ⚠️ / ✅ | Prefix ⚠️ (-plus) / ⚠️; Instruct ❌ / **✅** | ⚠️ (4.1) / ⚠️ | — | ⚠️ / ⚠️ | — | ✅ |
 | `granite_nar` | — / — | ❌ / ❌ | — | — | — | — | — | — | ✅ |
 | `granite5_ctc` | — / **Word + Token** | ✅ / **❌** | ❌ / **✅ phrase boost** | — | — | — | — | — | ✅ |
 | `moonshine` | — / — | ✅ / ✅ | — | — | — | — | — | — | ✅ |
@@ -97,9 +97,7 @@ Notes:
 ## Gaps
 
 **transcribe-rs is missing (vs transcribe.cpp):**
-1. `parakeet` multitalker diarization (per-speaker runs driven by the embedded diarizer, C++ `run_multitalker`).
-2. `granite` transcript prefix (`stt.capability.transcript_prefix`, the *-plus* checkpoints' `prefix_text`).
-3. Batched encoder for the encoder-only / streaming families: `parakeet`, `gigaam`, `medasr`, `sensevoice`, `granite5_ctc`, `moonshine_streaming`, `voxtral_realtime` (throughput only; results are the same).
-4. CUDA / ROCm backends and the shipped language bindings (Python, Swift, TypeScript).
+1. Batched encoder for the encoder-only / streaming families: `parakeet`, `gigaam`, `medasr`, `sensevoice`, `granite5_ctc`, `moonshine_streaming`, `voxtral_realtime` (throughput only; results are the same).
+2. CUDA / ROCm backends and the shipped language bindings (Python, Swift, TypeScript).
 
 **transcribe.cpp is missing (vs transcribe-rs):** `wav2vec2` and `omniasr` families; Whisper word/token timestamps; word timestamps for `granite5_ctc` and `sensevoice`; phrase boost on the CTC families; vocabulary in `canary_qwen` and `voxtral`; granite instruct; temperature sampling outside Whisper; opt-in speculative decoding on the Qwen3 decoder; windowed streaming for non-streaming families; LoRA (inference and training).
