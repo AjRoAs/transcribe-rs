@@ -54,6 +54,7 @@ These cannot be enabled in code without changing the underlying model or adding 
 - **Translate / Instruct / Multi-language / PNC / ITN / Diarization:** Determined by the checkpoint's training objectives, special tokens, and output heads.
 - **Timestamps on pure LLM-ASR and unaligned AED models:** `qwen3_asr`, `funasr_nano`, `canary_qwen`, `voxtral`, `canary`, `cohere` (v1), and `moonshine` have no native timing tokens or CTC head; word timings require an external aligner (like `cohere_v2`'s CTC aligner) or cross-attention DTW with known alignment heads (as `whisper` does).
 - **Prefix (`--prefix`):** Only meaningful for autoregressive decoders trained to continue a partial transcript (`whisper`, `canary2`), not CTC or NAR models.
+- **`canary-180m-flash` and "ñ":** its Spanish sub-vocabulary has `▁añ`, `ño`, `ña`, `ñ`, and on most clips it writes "año". On some it emits `▁a` `▁o` instead (FLEURS es test `1139090966481665172.wav`: "del a o"), the same in Q8_0 and F32, with no `<unk>` and nothing dropped by the tokenizer: a model limit, not a decoding bug.
 
 ### Implementation gaps (technical debt)
 
