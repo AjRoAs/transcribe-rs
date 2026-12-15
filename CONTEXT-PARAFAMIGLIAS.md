@@ -62,12 +62,18 @@ Reglas:
   `src/phrase_boost.rs` (Aho-Corasick para decoders greedy): vocabulario y
   prompts compartidos entre familias.
 - `src/session.rs`: `RunParams` (task/language/prompt/timestamps/max_tokens/
-  temperature/suppress_blank/pad_to_seconds/
-  prefix/condition_on_prev/phrases), `Task{Transcribe,Translate,Instruct}`, `TimestampKind`, `Transcript{text,segments,language,
-  tokens_per_second,decode_secs}`, `Segment{start,end,text,words,speaker}`,
-  `Word{start,end,text}`, `SessionError{Gguf,UnknownArch,Unsupported,Other}`,
-  trait `Session{arch,run,supports,native_stream}`, trait
-  `StreamSession{feed,flush,append_only}`,
+  temperature/suppress_blank/pad_to_seconds/prefix/condition_on_prev/
+  phrases/spec_drafts/abort/pnc/itn/diarize/target_language/
+  keep_special_tags/transcript_style/whisper), `Task{Transcribe,Translate,
+  Instruct}`, `TimestampKind{None,Auto,Segment,Word,Token}`,
+  `Transcript{text,raw_text,segments,tokens,language,tokens_per_second,
+  decode_secs}`, `Token{id,text,start,end,p,seg_index,word_index}`,
+  `Segment{start,end,text,words,speaker}` (speaker 1-based: `S01`,
+  `Speaker 1`), `Word{start,end,text}`, `SessionError{Gguf,UnknownArch,
+  Unsupported,Aborted(partial),Other}`, trait `Session{arch,run,run_batch,
+  supports,native_stream,configure_stream,set_diarize_preset,
+  whisper_chunk_traces,...}`, trait `StreamSession{feed,flush,append_only}`,
+  `StreamExt` (knobs por familia),
   `Feature{Pnc,Itn,Diarization,Timestamps,Prompting,Streaming,Vocabulary,
   Instruct,Prefix}` (declara en `supports()` lo que tu familia honra: la CLI
   avisa o falla según eso),
@@ -79,6 +85,12 @@ Reglas:
 - `src/tokenizer.rs`: BPE byte-level, SentencePiece, charwise; pretokenizers
   con regex (qwen2, GPT-2...). Reutilízalos.
 - `src/audio.rs`: `Audio::load_16k_mono` (symphonia: wav/mp3/ogg/flac/aac/m4a).
+
+- `transcribe-models/src/lib.rs`: `SampleRng` + `sample_f32` (temperatura,
+  determinista; úsalo en todo decoder AR en vez de argmax) y `draft_ngram`
+  (drafting especulativo). Los decoders AR deben sondear `params.aborted()`
+  entre pasos y devolver resultados parciales con `partial(..)`; si la familia
+  es autoregresiva, implementa `run_batch` en lockstep.
 
 ## Pitfalls conocidos (burn 0.18 / wgpu / port)
 - `Backend` es `burn::tensor::backend::Backend` (no `burn::backend::Backend`).
