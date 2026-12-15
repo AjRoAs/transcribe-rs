@@ -4,6 +4,7 @@
 //! voxtral-small-24b-2507).
 
 use crate::fast_linear::{FastLinear, LinExt};
+use crate::qwen3_asr::{argmax_f32, decode_prepared, embed_prompt, BatchSeq, DecVariant, KvCache, PromptPiece, Qwen3DecConfig, Qwen3Decoder};
 use std::time::Instant;
 
 use crate::fast_ops::{attention, gelu};
@@ -302,21 +303,9 @@ struct EncBlock<B: Backend> {
     fc2: crate::fast_linear::FastLinear<B>,
 }
 
-struct DecBlock<B: Backend> {
-    norm_attn_w: Vec<f32>,
-    norm_ffn_w: Vec<f32>,
-    attn_q: crate::fast_linear::FastLinear<B>,
-    attn_k: crate::fast_linear::FastLinear<B>,
-    attn_v: crate::fast_linear::FastLinear<B>,
-    attn_o: crate::fast_linear::FastLinear<B>,
-    ffn_gate: crate::fast_linear::FastLinear<B>,
-    ffn_up: crate::fast_linear::FastLinear<B>,
-    ffn_down: crate::fast_linear::FastLinear<B>,
-}
-
-/// Encoder and projector weights live on `B`; the LLM decoder on `D` (the
-/// host backend in practice, see [`crate::to_backend`]).
-struct VoxtralWeights<B: Backend, D: Backend> {
+/// Encoder and projector weights (the LLM decoder is a shared
+/// [`Qwen3Decoder`] on the host backend).
+struct VoxtralWeights<B: Backend> {
     conv0_w: Tensor<B, 3>, // [d_model, n_mels, 3]
     conv0_b: Tensor<B, 1>,
     conv1_w: Tensor<B, 3>, // [d_model, d_model, 3]
@@ -328,11 +317,6 @@ struct VoxtralWeights<B: Backend, D: Backend> {
 
     proj_linear_1_w_t: FastLinear<B>, // [proj_in, dec_hidden]
     proj_linear_2_w_t: FastLinear<B>, // [dec_hidden, dec_hidden]
-
-    token_embd: crate::fast_linear::EmbeddingTable, // [vocab, dec_hidden], in the GGUF's precision
-    output: crate::fast_linear::FastLinear<D>, // dec_hidden -> vocab (UNTIED)
-    dec_blocks: Vec<DecBlock<D>>,
-    dec_norm_w: Vec<f32>,
 }
 
 fn load_1d<B: Backend>(
@@ -416,18 +400,6 @@ fn layer_norm_2d<B: Backend>(
     normed * w.clone().reshape([1, d]) + b.clone().reshape([1, d])
 }
 
-fn argmax_1d(data: &[f32]) -> i32 {
-    let mut best_i = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &v) in data.iter().enumerate() {
-        if v > best_v {
-            best_v = v;
-            best_i = i;
-        }
-    }
-    best_i as i32
-}
-
 // ---------------------------------------------------------------------------
 // Model struct & Session impl
 // ---------------------------------------------------------------------------
@@ -437,17 +409,11 @@ pub struct Voxtral<B: Backend> {
     tok: Tokenizer,
     specials: PromptSpecials,
     mel: MelFrontend,
-    w: VoxtralWeights<B, Cpu>,
+    w: VoxtralWeights<B>,
     device: B::Device,
-    /// RoPE inverse frequencies of the decoder, one per rotated pair.
-    rope_inv_freq: Vec<f64>,
-}
-
-/// Decoder KV cache of one layer: per KV head, `[seq, head_dim]` row-major,
-/// appended in place every step.
-struct HostKv {
-    k: Vec<Vec<f32>>,
-    v: Vec<Vec<f32>>,
+    /// Mistral LM (no qk-norm, untied `dec.output` head) on the host.
+    decoder: Qwen3Decoder<Cpu>,
+    dec_device: <Cpu as Backend>::Device,
 }
 
 /// `x / sqrt(mean(x^2) + eps) * w` per row of `dim`.
@@ -559,38 +525,23 @@ impl<B: Backend> Voxtral<B> {
         let proj_linear_2_w_t = load_linear_t(gguf, "proj.linear_2.weight", dh, dh, device)?;
 
         let dec_device = <Cpu as Backend>::Device::default();
-        let token_embd = crate::fast_linear::EmbeddingTable::load(gguf, "dec.token_embd.weight", dh, hp.dec_vocab_size)?;
-        let host_1d = |name: &str| -> Result<Vec<f32>, SessionError> {
-            let v = gguf.load_f32(name)?;
-            if v.len() != dh {
-                return Err(SessionError::Other(format!("voxtral: tensor {name} len {} != {dh}", v.len())));
-            }
-            Ok(v)
-        };
-        let rope_inv_freq: Vec<f64> = (0..hp.dec_head_dim / 2)
-            .map(|i| (hp.dec_rope_theta as f64).powf(-2.0 * (i as f64) / (hp.dec_head_dim as f64)))
-            .collect();
-        let output = crate::fast_linear::FastLinear::load(gguf, "dec.output.weight", None, dh, hp.dec_vocab_size, &dec_device)?;
-
-        let q_out = hp.dec_n_heads * hp.dec_head_dim;
-        let kv_out = hp.dec_n_kv_heads * hp.dec_head_dim;
-        let im = hp.dec_intermediate;
-
-        let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
-        for i in 0..hp.dec_n_layers {
-            dec_blocks.push(DecBlock {
-                norm_attn_w: host_1d(&format!("dec.blocks.{i}.norm_attn.weight"))?,
-                norm_ffn_w: host_1d(&format!("dec.blocks.{i}.norm_ffn.weight"))?,
-                attn_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.attn.q.weight"), None, dh, q_out, &dec_device)?,
-                attn_k: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.attn.k.weight"), None, dh, kv_out, &dec_device)?,
-                attn_v: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.attn.v.weight"), None, dh, kv_out, &dec_device)?,
-                attn_o: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.attn.o.weight"), None, q_out, dh, &dec_device)?,
-                ffn_gate: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.gate.weight"), None, dh, im, &dec_device)?,
-                ffn_up: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.up.weight"), None, dh, im, &dec_device)?,
-                ffn_down: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.down.weight"), None, im, dh, &dec_device)?,
-            });
-        }
-        let dec_norm_w = host_1d("dec.output_norm.weight")?;
+        let decoder = Qwen3Decoder::load(
+            gguf,
+            Qwen3DecConfig {
+                n_layers: hp.dec_n_layers,
+                hidden: dh,
+                intermediate: hp.dec_intermediate,
+                n_heads: hp.dec_n_heads,
+                n_kv_heads: hp.dec_n_kv_heads,
+                head_dim: hp.dec_head_dim,
+                vocab_size: hp.dec_vocab_size,
+                rms_norm_eps: hp.dec_rms_norm_eps,
+                rope_theta: hp.dec_rope_theta,
+                variant: DecVariant { qk_norm: false, head: Some("dec.output.weight"), ..Default::default() },
+            },
+            "dec.blocks",
+            &dec_device,
+        )?;
 
         Ok(Self {
             hp,
@@ -608,13 +559,10 @@ impl<B: Backend> Voxtral<B> {
                 enc_blocks,
                 proj_linear_1_w_t,
                 proj_linear_2_w_t,
-                token_embd,
-                output,
-                dec_blocks,
-                dec_norm_w,
             },
             device: device.clone(),
-            rope_inv_freq,
+            decoder,
+            dec_device,
         })
     }
 
@@ -654,149 +602,6 @@ impl<B: Backend> Voxtral<B> {
         let grouped = x.reshape([n_audio, self.hp.proj_in]);
         let p = gelu(grouped.lin(&self.w.proj_linear_1_w_t));
         p.lin(&self.w.proj_linear_2_w_t)
-    }
-
-    /// Embedding rows of `ids`, appended to `out`.
-    fn embed_tokens(&self, ids: &[i32], out: &mut Vec<f32>) {
-        for &id in ids {
-            self.w.token_embd.row_into(id as usize, out);
-        }
-    }
-
-    /// One decoder pass over `t` new positions starting at `pos_start`,
-    /// entirely on host slices; returns the logits of the last position.
-    ///
-    /// The per-token path used to go through tensors: re-concatenating the
-    /// KV cache, repeating it per query head and rebuilding RoPE tables cost
-    /// more than the 4-bit weight products themselves.
-    fn decode_forward(&self, mut x: Vec<f32>, pos_start: usize, kv: &mut [HostKv]) -> Vec<f32> {
-        use rayon::prelude::*;
-        let dh = self.hp.dec_hidden;
-        let t = x.len() / dh;
-        let n_heads = self.hp.dec_n_heads;
-        let n_kv = self.hp.dec_n_kv_heads;
-        let hd = self.hp.dec_head_dim;
-        let n_rep = n_heads / n_kv;
-        let scale = 1.0 / (hd as f32).sqrt();
-        let eps = self.hp.dec_rms_norm_eps;
-        let seq = pos_start + t;
-
-        // RoPE (NeoX halves) for the new positions.
-        let half = hd / 2;
-        let mut cos = Vec::with_capacity(t * half);
-        let mut sin = Vec::with_capacity(t * half);
-        for p in 0..t {
-            let pos = (pos_start + p) as f64;
-            for inv in &self.rope_inv_freq {
-                let angle = pos * inv;
-                cos.push(angle.cos() as f32);
-                sin.push(angle.sin() as f32);
-            }
-        }
-        let rope = |v: &mut [f32], heads: usize| {
-            for (p, row) in v.chunks_exact_mut(heads * hd).enumerate() {
-                let (c, s) = (&cos[p * half..(p + 1) * half], &sin[p * half..(p + 1) * half]);
-                for h in row.chunks_exact_mut(hd) {
-                    let (x0, x1) = h.split_at_mut(half);
-                    for i in 0..half {
-                        let (a, b) = (x0[i], x1[i]);
-                        x0[i] = a * c[i] - b * s[i];
-                        x1[i] = a * s[i] + b * c[i];
-                    }
-                }
-            }
-        };
-
-        for (b, cache) in self.w.dec_blocks.iter().zip(kv.iter_mut()) {
-            let y = rms_norm_rows(&x, dh, &b.norm_attn_w, eps);
-            let mut q = b.attn_q.forward_host(&y, t);
-            let mut k = b.attn_k.forward_host(&y, t);
-            let v = b.attn_v.forward_host(&y, t);
-            rope(&mut q, n_heads);
-            rope(&mut k, n_kv);
-            for g in 0..n_kv {
-                for p in 0..t {
-                    let o = (p * n_kv + g) * hd;
-                    cache.k[g].extend_from_slice(&k[o..o + hd]);
-                    cache.v[g].extend_from_slice(&v[o..o + hd]);
-                }
-            }
-
-            let mut attn = vec![0.0f32; t * n_heads * hd];
-            if t == 1 {
-                // The `n_rep` query heads of a KV head share its keys and values.
-                let mut scratch = vec![0.0f32; 2 * n_rep * seq];
-                for g in 0..n_kv {
-                    let span = g * n_rep * hd..(g + 1) * n_rep * hd;
-                    crate::fast_ops::attend_shared_kv(
-                        &q[span.clone()],
-                        &cache.k[g],
-                        &cache.v[g],
-                        hd,
-                        scale,
-                        &mut scratch,
-                        &mut attn[span],
-                    );
-                }
-            } else {
-                // Prefill: per head, scores = Q_h K_g^T and out = P V_g as GEMMs.
-                let heads: Vec<Vec<f32>> = (0..n_heads)
-                    .into_par_iter()
-                    .map(|h| {
-                        let (kg, vg) = (&cache.k[h / n_rep], &cache.v[h / n_rep]);
-                        let mut qh = Vec::with_capacity(t * hd);
-                        for p in 0..t {
-                            let o = (p * n_heads + h) * hd;
-                            qh.extend_from_slice(&q[o..o + hd]);
-                        }
-                        let mut scores =
-                            crate::fast_linear::matmul_f32_f32_cpu(&qh, t, hd, kg, seq, None);
-                        for (p, row) in scores.chunks_exact_mut(seq).enumerate() {
-                            let visible = pos_start + p + 1;
-                            for sc in &mut row[..visible] {
-                                *sc *= scale;
-                            }
-                            softmax_row(&mut row[..visible]);
-                            row[visible..].fill(0.0);
-                        }
-                        let mut vt = vec![0.0f32; hd * seq];
-                        for (j, vr) in vg.chunks_exact(hd).enumerate() {
-                            for (d, &vv) in vr.iter().enumerate() {
-                                vt[d * seq + j] = vv;
-                            }
-                        }
-                        crate::fast_linear::matmul_f32_f32_cpu(&scores, t, seq, &vt, hd, None)
-                    })
-                    .collect();
-                for (h, oh) in heads.iter().enumerate() {
-                    for p in 0..t {
-                        let o = (p * n_heads + h) * hd;
-                        attn[o..o + hd].copy_from_slice(&oh[p * hd..(p + 1) * hd]);
-                    }
-                }
-            }
-            let o = b.attn_o.forward_host(&attn, t);
-            for (xv, ov) in x.iter_mut().zip(&o) {
-                *xv += ov;
-            }
-
-            let y = rms_norm_rows(&x, dh, &b.norm_ffn_w, eps);
-            let mut gate = b.ffn_gate.forward_host(&y, t);
-            let up = b.ffn_up.forward_host(&y, t);
-            let act = |(g, &u): (&mut f32, &f32)| *g = *g / (1.0 + (-*g).exp()) * u;
-            if gate.len() >= (1 << 16) {
-                gate.par_iter_mut().zip(up.par_iter()).for_each(act);
-            } else {
-                gate.iter_mut().zip(up.iter()).for_each(act);
-            }
-            let ffn = b.ffn_down.forward_host(&gate, t);
-            for (xv, fv) in x.iter_mut().zip(&ffn) {
-                *xv += fv;
-            }
-        }
-
-        let normed = rms_norm_rows(&x[(t - 1) * dh..], dh, &self.w.dec_norm_w, eps);
-        self.w.output.forward_host(&normed, 1)
     }
 
     /// Projected audio embeddings `[n_audio, dec_hidden]` (row-major) of a
@@ -876,62 +681,70 @@ impl<B: Backend> Voxtral<B> {
     }
 }
 
+impl<B: Backend> Voxtral<B> {
+    /// Prompt of one clip: template ids around the projected audio rows,
+    /// and the prompt length.
+    fn prompt_pieces(&self, audio: &[f32], params: &RunParams) -> Result<(Vec<PromptPiece>, usize), SessionError> {
+        let rows = self.audio_rows(audio)?;
+        let n_audio = rows.len() / self.hp.dec_hidden;
+        let (ids, prefix_len, _) = self.build_prompt(n_audio, params)?;
+        let t_prompt = ids.len();
+        let pieces = vec![
+            PromptPiece::Ids(ids[..prefix_len].to_vec()),
+            PromptPiece::Rows(rows),
+            PromptPiece::Ids(ids[prefix_len + n_audio..].to_vec()),
+        ];
+        Ok((pieces, t_prompt))
+    }
+
+    /// Encode and prefill one clip: the sequence to decode, its duration
+    /// and start time.
+    fn prepare(&self, audio: &[f32], params: &RunParams) -> Result<(BatchSeq<Cpu>, (f64, Instant)), SessionError> {
+        let t0 = Instant::now();
+        let (pieces, t_prompt) = self.prompt_pieces(audio, params)?;
+        let model_max = self.hp.dec_max_position_embeddings;
+        if t_prompt + K_DECODE_BUDGET_MIN > model_max {
+            return Err(SessionError::Other(format!("voxtral: input too long ({t_prompt} + {K_DECODE_BUDGET_MIN} > {model_max})")));
+        }
+        let n_audio_rows = pieces.iter().map(|p| if let PromptPiece::Rows(r) = p { r.len() / self.hp.dec_hidden } else { 0 }).sum::<usize>();
+        let default_budget = (n_audio_rows * 2).max(K_DECODE_BUDGET_MIN).min(model_max - t_prompt);
+        let max_new = params.max_tokens.unwrap_or(default_budget).min(model_max - t_prompt);
+        let x = embed_prompt(&self.decoder, &pieces, 1.0, &self.dec_device);
+        let mut kv = KvCache::new(self.hp.dec_n_layers);
+        let next = argmax_f32(&self.decoder.forward_last_logits(x, 0, &mut kv, &self.dec_device)?);
+        if std::env::var_os("TRANSCRIBE_TIMINGS").is_some() {
+            eprintln!("voxtral timings: mel+encode+prefill={:.0} ms ({t_prompt} tokens)", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let seq = BatchSeq { kv, pos: t_prompt, next, generated: Vec::new(), max_new };
+        Ok((seq, (audio.len() as f64 / self.hp.fe_sample_rate as f64, t0)))
+    }
+}
+
 /// LoRA training of the decoder: the inference model builds the prompt
 /// (encoder on its path), a [`crate::qwen3_asr::Qwen3Decoder`] loaded from
 /// the same GGUF (Mistral layout: no qk-norm, untied head) scores the
 /// answer.
 pub(crate) struct VoxtralFamily {
     m: Voxtral<Cpu>,
-    dec: crate::qwen3_asr::Qwen3Decoder<Cpu>,
 }
 
 impl VoxtralFamily {
     pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
-        let mut m = Voxtral::<Cpu>::load(gguf, &Default::default())?;
-        // Training scores answers with `dec` below and never runs the host
-        // decoder: drop its blocks instead of holding the weights twice.
-        m.w.dec_blocks = Vec::new();
-        let hp = &m.hp;
-        let dec = crate::qwen3_asr::Qwen3Decoder::load(
-            gguf,
-            crate::qwen3_asr::Qwen3DecConfig {
-                n_layers: hp.dec_n_layers,
-                hidden: hp.dec_hidden,
-                intermediate: hp.dec_intermediate,
-                n_heads: hp.dec_n_heads,
-                n_kv_heads: hp.dec_n_kv_heads,
-                head_dim: hp.dec_head_dim,
-                vocab_size: hp.dec_vocab_size,
-                rms_norm_eps: hp.dec_rms_norm_eps,
-                rope_theta: hp.dec_rope_theta,
-                variant: crate::qwen3_asr::DecVariant { qk_norm: false, head: Some("dec.output.weight"), ..Default::default() },
-            },
-            "dec.blocks",
-            &Default::default(),
-        )?;
-        Ok(VoxtralFamily { m, dec })
+        Ok(VoxtralFamily { m: Voxtral::<Cpu>::load(gguf, &Default::default())? })
     }
 }
 
 impl crate::lora_train::PromptFamily for VoxtralFamily {
     fn decoder(&self) -> &crate::qwen3_asr::Qwen3Decoder<Cpu> {
-        &self.dec
+        &self.m.decoder
     }
 
     /// The transcription prompt (`lang:` when the sample names one) and
     /// the transcript + EOS.
     fn train_example(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<(Vec<crate::qwen3_asr::PromptPiece>, Vec<i32>), SessionError> {
-        use crate::qwen3_asr::PromptPiece;
         let m = &self.m;
-        let rows = m.audio_rows(audio)?;
-        let n_audio = rows.len() / m.hp.dec_hidden;
         let params = RunParams { language: language.map(str::to_string), ..Default::default() };
-        let (ids, prefix_len, _) = m.build_prompt(n_audio, &params)?;
-        let pieces = vec![
-            PromptPiece::Ids(ids[..prefix_len].to_vec()),
-            PromptPiece::Rows(rows),
-            PromptPiece::Ids(ids[prefix_len + n_audio..].to_vec()),
-        ];
+        let (pieces, _) = m.prompt_pieces(audio, &params)?;
         let mut targets = m.tok.encode(text.trim())?;
         targets.push(m.specials.eos);
         Ok((pieces, targets))
@@ -948,97 +761,39 @@ impl<B: Backend> Session for Voxtral<B> {
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
-        let run_start = Instant::now();
-        if audio.is_empty() {
-            return Ok(Transcript::new(String::new()));
-        }
+        self.run_batch(&[audio], params).pop().expect("one result per clip")
+    }
 
-        let audio_embeds = self.audio_rows(audio)?;
-        let encode_secs = run_start.elapsed().as_secs_f64();
-        let n_audio_total = audio_embeds.len() / self.hp.dec_hidden;
-
-        let (prompt_ids, prefix_len, suffix_len) = self.build_prompt(n_audio_total, params)?;
-        let t_prompt = prompt_ids.len();
-        let model_max = self.hp.dec_max_position_embeddings;
-        if t_prompt + K_DECODE_BUDGET_MIN > model_max {
-            return Err(SessionError::Other(format!(
-                "voxtral: input too long ({t_prompt} + {K_DECODE_BUDGET_MIN} > {model_max})"
-            )));
-        }
-        let default_budget = (n_audio_total * 2).max(K_DECODE_BUDGET_MIN).min(model_max - t_prompt);
-        let max_new = params
-            .max_tokens
-            .unwrap_or(default_budget)
-            .min(model_max - t_prompt);
-
-        let t0 = Instant::now();
-        let mut prefill_x = Vec::with_capacity(t_prompt * self.hp.dec_hidden);
-        self.embed_tokens(&prompt_ids[..prefix_len], &mut prefill_x);
-        prefill_x.extend_from_slice(&audio_embeds);
-        self.embed_tokens(&prompt_ids[prefix_len + n_audio_total..], &mut prefill_x);
-        debug_assert_eq!(suffix_len, t_prompt - prefix_len - n_audio_total);
-
-        let mut kv: Vec<HostKv> = (0..self.hp.dec_n_layers)
-            .map(|_| HostKv {
-                k: vec![Vec::new(); self.hp.dec_n_kv_heads],
-                v: vec![Vec::new(); self.hp.dec_n_kv_heads],
-            })
+    /// Clips encoded and prefilled one by one, then decoded in lockstep
+    /// (transcribe.cpp's batched voxtral decode).
+    fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
+        let prepared = audios
+            .iter()
+            .map(|a| if a.is_empty() { Err(SessionError::Other(String::new())) } else { self.prepare(a, params) })
             .collect();
-
-        let logits = self.decode_forward(prefill_x, 0, &mut kv);
-        let prefill_secs = t0.elapsed().as_secs_f64();
-        let mut next_tok = argmax_1d(&logits);
-        let mut generated = Vec::new();
-        generated.push(next_tok);
-
-        let eos_id = self.specials.eos;
-        let mut cur_past = t_prompt;
-        let mut step_x = Vec::with_capacity(self.hp.dec_hidden);
-        let mut aborted = false;
-        while next_tok != eos_id && generated.len() < max_new {
-            if params.aborted() {
-                aborted = true;
-                break;
-            }
-            step_x.clear();
-            self.embed_tokens(&[next_tok], &mut step_x);
-            let logits = self.decode_forward(step_x.clone(), cur_past, &mut kv);
-            next_tok = argmax_1d(&logits);
-            generated.push(next_tok);
-            cur_past += 1;
-        }
-        if std::env::var_os("TRANSCRIBE_TIMINGS").is_some() {
-            eprintln!(
-                "voxtral timings: mel+encode={:.0} ms  prefill={:.0} ms ({t_prompt} tokens)  steps={:.0} ms ({})",
-                encode_secs * 1e3,
-                prefill_secs * 1e3,
-                (t0.elapsed().as_secs_f64() - prefill_secs) * 1e3,
-                generated.len() - 1
-            );
-        }
-        if generated.last() == Some(&eos_id) {
-            generated.pop();
-        }
-        let n_generated = generated.len();
-        let decode_secs = t0.elapsed().as_secs_f64();
-        let text = self.tok.decode(&generated).trim().to_string();
-        let duration = audio.len() as f64 / self.hp.fe_sample_rate as f64;
-        let mut tr = Transcript::new(text.clone());
-        tr.language = params.language.clone();
-        tr.decode_secs = decode_secs;
-        if decode_secs > 0.0 {
-            tr.tokens_per_second = n_generated as f64 / decode_secs;
-        }
-        if !text.is_empty() {
-            tr.segments.push(Segment {
-                start: 0.0,
-                end: duration,
-                text,
-                words: Vec::new(),
-                speaker: None,
-            });
-        }
-        transcribe_core::session::partial(Ok(tr), aborted)
+        let eos = self.specials.eos;
+        let (done, aborted) = decode_prepared(&self.decoder, prepared, 1.0, &|t| t == eos, params.abort.as_ref(), &self.dec_device);
+        done.into_iter()
+            .zip(audios)
+            .map(|(r, a)| {
+                if a.is_empty() {
+                    return Ok(Transcript::new(String::new()));
+                }
+                let (seq, (duration, t0)) = r?;
+                let text = self.tok.decode(&seq.generated).trim().to_string();
+                let mut tr = Transcript::new(text.clone());
+                tr.language = params.language.clone();
+                tr.decode_secs = t0.elapsed().as_secs_f64();
+                if tr.decode_secs > 0.0 {
+                    tr.tokens_per_second = seq.generated.len() as f64 / tr.decode_secs;
+                }
+                if !text.is_empty() {
+                    tr.segments.push(Segment { start: 0.0, end: duration, text, words: Vec::new(), speaker: None });
+                }
+                Ok(tr)
+            })
+            .map(|r| transcribe_core::session::partial(r, aborted))
+            .collect()
     }
 }
 
@@ -1062,7 +817,6 @@ mod tests {
         let mut p = [1.0f32, 2.0, 3.0];
         softmax_row(&mut p);
         assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-6 && p[2] > p[1] && p[1] > p[0]);
-        assert_eq!(argmax_1d(&p), 2);
     }
 
     #[test]
