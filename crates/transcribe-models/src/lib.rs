@@ -23,6 +23,7 @@ mod qlora;
 pub mod medasr;
 pub mod moonshine;
 pub mod moonshine_streaming;
+pub mod limits;
 pub mod moss;
 pub mod nemotron3_diar;
 pub mod omniasr;
