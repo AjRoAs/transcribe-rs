@@ -631,11 +631,12 @@ fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 
 /// Architectures [`train_lora`] can fine-tune.
 /// Default `--targets`: the query and value projections of every attention
-/// (plus fused qkv / kv projections, which carry them), across the
+/// (plus the fused qkv / kv / qk_in / vg_in projections carrying them),
+/// across the
 /// families' naming schemes.
-pub const DEFAULT_TARGETS: &str = r"attn[._](linear_)?(q|v|qkv|kv)\.weight$";
+pub const DEFAULT_TARGETS: &str = r"attn[._](linear_)?(q|v|qkv|kv|qk_in|vg_in)\.weight$";
 
-pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite", "canary", "cohere_asr", "cohere_v2", "moonshine", "moonshine_streaming", "wav2vec2", "medasr", "sensevoice", "granite_speech5_ctc", "parakeet"];
+pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite", "canary", "cohere_asr", "cohere_v2", "moonshine", "moonshine_streaming", "wav2vec2", "medasr", "sensevoice", "granite_speech5_ctc", "parakeet", "gigaam"];
 
 /// Fine-tune the model at `model` on `samples`. `resume` continues from an
 /// adapter (same rank and layers); `on_step` is called after every sample.
@@ -672,6 +673,7 @@ pub fn train_lora(
         "medasr" => train(&mut crate::medasr::MedAsrTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         "sensevoice" => train(&mut crate::sensevoice::SenseVoiceTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         "granite5_ctc" | "granite_speech5_ctc" => train(&mut crate::granite5_ctc::Granite5CtcTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
+        "gigaam" => train(&mut crate::gigaam::GigaamTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         "parakeet" => train(&mut crate::parakeet::ParakeetTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         "wav2vec2" => train(&mut crate::wav2vec2::Wav2Vec2Trainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         "moonshine_streaming" => train(&mut crate::moonshine_streaming::MoonshineStreamingTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
@@ -838,6 +840,7 @@ mod tests {
             "enc.encoders.4.attn.qkv.weight",
             "enc.blocks.2.attn.kv.weight",
             "enc.blocks.0.attn.linear_v.weight",
+            "enc.stages.1.layers.0.attn.vg_in.weight",
             "dec.layer.5.self_attn.q.weight",
         ] {
             assert!(re.is_match(hit).unwrap(), "{hit}");

@@ -1112,12 +1112,19 @@ impl<B: Backend> Gigaam<B> {
         })
     }
 
-    /// One encoder pass over a mel slice.
-    fn encode_mel_slice(&self, mel: Vec<f32>, n_frames: usize, language: Option<&str>) -> (Vec<f32>, usize) {
+    /// One encoder pass over a mel slice, `[t_enc, d_model]`.
+    fn encode_mel_tensor(&self, mel: Vec<f32>, n_frames: usize, language: Option<&str>) -> Tensor<B, 2> {
         match &self.encoder {
             Encoder::Conformer(c) => self.encode_conformer(c, mel, n_frames),
             Encoder::Zapformer(z) => self.encode_zapformer(z, mel, n_frames, language),
         }
+    }
+
+    /// One encoder pass over a mel slice, on the host.
+    fn encode_mel_slice(&self, mel: Vec<f32>, n_frames: usize, language: Option<&str>) -> (Vec<f32>, usize) {
+        let x = self.encode_mel_tensor(mel, n_frames, language);
+        let t_enc = x.dims()[0];
+        (x.to_data().to_vec().unwrap(), t_enc)
     }
 
     /// Encode `mel` (`[n_mels, n_frames]`), in windows when it is longer than
@@ -1165,7 +1172,7 @@ impl<B: Backend> Gigaam<B> {
         (stitched, t_total)
     }
 
-    fn encode_conformer(&self, enc: &ConformerEncoder<B>, mel: Vec<f32>, n_frames: usize) -> (Vec<f32>, usize) {
+    fn encode_conformer(&self, enc: &ConformerEncoder<B>, mel: Vec<f32>, n_frames: usize) -> Tensor<B, 2> {
         let d = self.hp.enc_d_model;
         let n_heads = self.hp.enc_n_heads;
         let hd = d / n_heads;
@@ -1234,8 +1241,7 @@ impl<B: Backend> Gigaam<B> {
 
             x = layer_norm(x, &b.norm_out_w, &b.norm_out_b, CONFORMER_LN_EPS);
         }
-
-        (x.to_data().to_vec().unwrap(), t_enc)
+        x
     }
 
     fn encode_zapformer(
@@ -1244,7 +1250,7 @@ impl<B: Backend> Gigaam<B> {
         mel: Vec<f32>,
         n_frames: usize,
         language: Option<&str>,
-    ) -> (Vec<f32>, usize) {
+    ) -> Tensor<B, 2> {
         let swish = self.hp.zap_swish;
         let d = self.hp.enc_d_model;
         // mel is [n_mels, n_frames] -> transpose to [1, 1, H=n_frames, W=n_mels]
@@ -1413,7 +1419,156 @@ impl<B: Backend> Gigaam<B> {
             x = x + y;
         }
 
-        (x.to_data().to_vec().unwrap(), t_orig)
+        debug_assert_eq!(x.dims()[0], t_orig);
+        x
+    }
+}
+
+impl<B: Backend> Encoder<B> {
+    /// Encoder linears with their GGUF weight names (LoRA training).
+    fn linears_mut(&mut self) -> Vec<(String, &mut FastLinear<B>)> {
+        let mut out = Vec::new();
+        match self {
+            Encoder::Conformer(c) => {
+                for (i, b) in c.blocks.iter_mut().enumerate() {
+                    let p = |s: &str| format!("enc.blocks.{i}.{s}.weight");
+                    out.push((p("ff1.linear1"), &mut b.ff1_lin1_t));
+                    out.push((p("ff1.linear2"), &mut b.ff1_lin2_t));
+                    out.push((p("attn.linear_q"), &mut b.attn_q_t));
+                    out.push((p("attn.linear_k"), &mut b.attn_k_t));
+                    out.push((p("attn.linear_v"), &mut b.attn_v_t));
+                    out.push((p("attn.linear_out"), &mut b.attn_out_t));
+                    out.push((p("conv.pointwise1"), &mut b.conv_pw1_t));
+                    out.push((p("conv.pointwise2"), &mut b.conv_pw2_t));
+                    out.push((p("ff2.linear1"), &mut b.ff2_lin1_t));
+                    out.push((p("ff2.linear2"), &mut b.ff2_lin2_t));
+                }
+            }
+            Encoder::Zapformer(z) => {
+                out.push(("enc.frontend.out.weight".to_string(), &mut z.fe.out_w_t));
+                for (si, st) in z.stages.iter_mut().enumerate() {
+                    out.push((format!("enc.stages.{si}.proj.weight"), &mut st.proj_w_t));
+                    out.push((format!("enc.stages.{si}.proj_out.weight"), &mut st.proj_out_w_t));
+                    for (li, l) in st.layers.iter_mut().enumerate() {
+                        let p = |s: &str| format!("enc.stages.{si}.layers.{li}.{s}.weight");
+                        out.push((p("ff1.in"), &mut l.ff1_in_w_t));
+                        out.push((p("ff1.out"), &mut l.ff1_out_w_t));
+                        out.push((p("attn.qk_in"), &mut l.attn_qk_in_w_t));
+                        out.push((p("attn.vg_in"), &mut l.attn_vg_in_w_t));
+                        out.push((p("attn.out"), &mut l.attn_out_w_t));
+                        if let Some(c) = l.conv.as_mut() {
+                            out.push((p("conv_in"), &mut c.in_w_t));
+                            out.push((p("conv_out"), &mut c.out_w_t));
+                            out.push((p("ff2.in"), &mut c.ff2_in_w_t));
+                            out.push((p("ff2.out"), &mut c.ff2_out_w_t));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// LoRA training of the encoder through the frozen host decoder (RNN-T
+/// lattice or CTC head on the host; gradient into the graph as a
+/// surrogate). One encoder window per clip (at most 25 s).
+pub(crate) struct GigaamTrainer {
+    m: Gigaam<crate::qlora::Ad>,
+}
+
+impl GigaamTrainer {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        Ok(GigaamTrainer { m: Gigaam::load(gguf, &Default::default())? })
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for GigaamTrainer {
+    fn linears(&mut self) -> Vec<(String, &mut FastLinear<crate::qlora::Ad>)> {
+        self.m.encoder.linears_mut()
+    }
+
+    fn loss(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        use crate::lora_train::{transducer_enc_grad, HostJointRef, Transducer};
+        let m = &self.m;
+        let hp = &m.hp;
+        let labels = m.tok.encode_sentencepiece_bpe(text.trim(), 0, -1, true);
+        if labels.is_empty() {
+            return Err(SessionError::Other("gigaam: empty training transcript".into()));
+        }
+        let (mel, n_frames) = m.mel.compute(audio);
+        if n_frames == 0 {
+            return Err(SessionError::Other("gigaam: training clip too short".into()));
+        }
+        if ((n_frames - 1) / 2) / 2 + 1 > WINDOW_FRAMES {
+            return Err(SessionError::Other("gigaam: training clips must fit one 25 s encoder window".into()));
+        }
+        let enc = m.encode_mel_tensor(mel, n_frames, language);
+        let [t_enc, d] = enc.dims();
+        let enc_host = crate::host_vec(&enc);
+        if std::env::var_os("TRANSCRIBE_LORA_CHECK").is_some() {
+            let ids = match &m.decoder {
+                Decoder::Rnnt(r) => decode_rnnt_greedy(r, hp, &enc_host, t_enc).0,
+                Decoder::Ctc(c) => decode_ctc_greedy_gigaam(&c.ctc_w, &c.ctc_b, d, hp.head_n_classes, &enc_host, t_enc).0,
+            };
+            let at = ids.iter().zip(&labels).position(|(a, b)| a != b).or((ids.len() != labels.len()).then(|| ids.len().min(labels.len())));
+            match at {
+                None => eprintln!("  check: greedy decode matches the {} targets", labels.len()),
+                Some(i) => eprintln!("  check: greedy decode ({} ids) differs from the {} targets at #{i}: {:?} vs {:?}", ids.len(), labels.len(), &ids[i.saturating_sub(2)..(i + 3).min(ids.len())], &labels[i.saturating_sub(2)..(i + 3).min(labels.len())]),
+            }
+        }
+        let (loss, grad) = match &m.decoder {
+            Decoder::Ctc(c) => {
+                let n = hp.head_n_classes;
+                let mut logits = vec![0f32; t_enc * n];
+                for t in 0..t_enc {
+                    matvec_add(&c.ctc_w, Some(&c.ctc_b), &enc_host[t * d..(t + 1) * d], n, d, &mut logits[t * n..(t + 1) * n]);
+                }
+                let (nll, dz) = crate::lora_train::ctc_nll_grad(&logits, t_enc, n, &labels, (n - 1) as i32)?;
+                let norm = labels.len() as f32;
+                let mut grad = vec![0f32; t_enc * d];
+                for t in 0..t_enc {
+                    for k in 0..n {
+                        let g = dz[t * n + k] / norm;
+                        if g != 0.0 {
+                            grad[t * d..(t + 1) * d].iter_mut().zip(&c.ctc_w[k * d..(k + 1) * d]).for_each(|(o, &w)| *o += g * w);
+                        }
+                    }
+                }
+                (nll / norm as f64, grad)
+            }
+            Decoder::Rnnt(r) => {
+                // Teacher forcing: one LSTM step per label prefix (zeros first).
+                let (h_dim, jh) = (hp.pred_hidden, hp.joint_hidden);
+                let mut pred_proj = vec![0f32; (labels.len() + 1) * jh];
+                let (mut h, mut c) = (vec![0f32; h_dim], vec![0f32; h_dim]);
+                let (mut h2, mut c2, mut gates) = (vec![0f32; h_dim], vec![0f32; h_dim], vec![0f32; 4 * h_dim]);
+                let mut x = vec![0f32; h_dim];
+                for u in 0..=labels.len() {
+                    if u > 0 {
+                        let prev = labels[u - 1] as usize;
+                        x.copy_from_slice(&r.pred_embed[prev * h_dim..(prev + 1) * h_dim]);
+                    }
+                    lstm_step(&x, &h, &c, &r.lstm_wx[0], &r.lstm_wh[0], &r.lstm_b[0], h_dim, &mut h2, &mut c2, &mut gates);
+                    matvec_add(&r.joint_pred_w, Some(&r.joint_pred_b), &h2, jh, h_dim, &mut pred_proj[u * jh..(u + 1) * jh]);
+                    std::mem::swap(&mut h, &mut h2);
+                    std::mem::swap(&mut c, &mut c2);
+                }
+                let n_class = hp.joint_n_classes;
+                let joint = HostJointRef {
+                    enc_w: &r.joint_enc_w,
+                    enc_b: &r.joint_enc_b,
+                    out_w: &r.joint_out_w,
+                    out_b: &r.joint_out_b,
+                    d_enc: d,
+                    hidden: jh,
+                    n_out: n_class,
+                    activation: "relu",
+                };
+                transducer_enc_grad(&enc_host, t_enc, &joint, &pred_proj, &labels, n_class - 1, n_class, Transducer::Rnnt)?
+            }
+        };
+        Ok(crate::lora_train::host_loss_surrogate(enc, &enc_host, grad, loss, &m.device))
     }
 }
 
@@ -1512,10 +1667,12 @@ mod tests {
         let audio = transcribe_core::audio::Audio::load_16k_mono(std::path::Path::new(&wav)).unwrap();
         let (mel_buf, n_frames) = s.mel.compute(&audio.samples);
         println!("mel: n_frames={n_frames} len={} first5={:?}", mel_buf.len(), &mel_buf[..5.min(mel_buf.len())]);
-        let (encoded, t_enc) = match &s.encoder {
+        let x = match &s.encoder {
             Encoder::Zapformer(z) => s.encode_zapformer(z, mel_buf, n_frames, None),
             _ => panic!("expected zapformer"),
         };
+        let t_enc = x.dims()[0];
+        let encoded: Vec<f32> = crate::host_vec(&x);
         let norm: f32 = encoded.iter().map(|v| v * v).sum::<f32>().sqrt();
         println!("encoded: t_enc={t_enc} len={} norm={norm:.4} first6={:?}", encoded.len(), &encoded[..6.min(encoded.len())]);
         let (tokens, frames) = match &s.decoder {

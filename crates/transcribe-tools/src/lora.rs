@@ -61,7 +61,7 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         batch: usize,
         /// Regex over tensor names choosing the layers to adapt.
-        #[arg(long, default_value = r"attn[._](linear_)?(q|v|qkv|kv)\.weight$")]
+        #[arg(long, default_value = r"attn[._](linear_)?(q|v|qkv|kv|qk_in|vg_in)\.weight$")]
         targets: String,
         #[arg(long, default_value_t = 0.0)]
         weight_decay: f32,
@@ -122,7 +122,7 @@ enum Command {
         rank: usize,
         #[arg(long)]
         alpha: Option<f32>,
-        #[arg(long, default_value = r"attn[._](linear_)?(q|v|qkv|kv)\.weight$")]
+        #[arg(long, default_value = r"attn[._](linear_)?(q|v|qkv|kv|qk_in|vg_in)\.weight$")]
         targets: String,
         #[arg(short, long)]
         output: PathBuf,
