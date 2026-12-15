@@ -993,6 +993,131 @@ impl<B: Backend> MoonshineStreaming<B> {
     }
 }
 
+impl<B: Backend> MoonshineStreaming<B> {
+    /// Decoder logits `[n, vocab]` for every position of `ids` (teacher
+    /// forcing from position 0), over cross K/V from [`Self::project_cross_kv`].
+    /// Same ops as the greedy step loop.
+    fn decode_all(&self, ids: &[i32], cross_k: &[Tensor<B, 3>], cross_v: &[Tensor<B, 3>]) -> Tensor<B, 2> {
+        let n = ids.len();
+        let d_model = self.hp.dec_d_model;
+        let n_heads = self.hp.dec_n_heads;
+        let head_dim = self.hp.dec_head_dim;
+        let rot_dim = self.hp.dec_head_dim_rot();
+        let ffn_dim = self.hp.dec_ffn_dim;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let dev = &self.device;
+        let mut mask = vec![0.0f32; n * n];
+        for i in 0..n {
+            for j in i + 1..n {
+                mask[i * n + j] = f32::NEG_INFINITY;
+            }
+        }
+        let mask = Tensor::<B, 3>::from_data(TensorData::new(mask, [1, n, n]), dev);
+        let heads = |x: Tensor<B, 2>| x.reshape([n, n_heads, head_dim]).swap_dims(0, 1);
+        let idx = Tensor::<B, 1, Int>::from_data(TensorData::new(ids.to_vec(), [n]), dev);
+        let mut h = self.weights.token_embd_w.clone().select(0, idx);
+        for (il, blk) in self.weights.dec_blocks.iter().enumerate() {
+            let y = layer_norm_no_bias(h.clone(), &blk.norm_self_w, 1e-5);
+            let q = apply_partial_rope(heads(blk.self_q.forward(y.clone())), 0, rot_dim, self.hp.rope_theta, dev);
+            let k = apply_partial_rope(heads(blk.self_k.forward(y.clone())), 0, rot_dim, self.hp.rope_theta, dev);
+            let v = heads(blk.self_v.forward(y));
+            let attn = softmax(q.mm_scaled(k.swap_dims(1, 2), scale) + mask.clone(), 2);
+            h = h + blk.self_out.forward(attn.mm(v).swap_dims(0, 1).reshape([n, d_model]));
+
+            let y = layer_norm_no_bias(h.clone(), &blk.norm_cross_w, 1e-5);
+            let q = heads(blk.cross_q.forward(y));
+            let attn = softmax(q.mm_scaled(cross_k[il].clone().swap_dims(1, 2), scale), 2);
+            h = h + blk.cross_out.forward(attn.mm(cross_v[il].clone()).swap_dims(0, 1).reshape([n, d_model]));
+
+            let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
+            let fc1 = blk.ffn_fc1.forward(y);
+            let x_proj = fc1.clone().slice([0..n, 0..ffn_dim]);
+            let gate = fc1.slice([0..n, ffn_dim..2 * ffn_dim]);
+            h = h + blk.ffn_fc2.forward(silu(gate) * x_proj);
+        }
+        let h = layer_norm_no_bias(h, &self.weights.dec_final_norm_w, 1e-5);
+        self.weights.lm_head.forward(h)
+    }
+}
+
+impl<B: Backend> MoonshineStreamingWeights<B> {
+    /// Every linear with its GGUF weight name (LoRA training).
+    fn linears_mut(&mut self) -> Vec<(String, &mut FastLinear<B>)> {
+        let mut out = vec![("enc.embedder.linear.weight".to_string(), &mut self.embedder.linear_t)];
+        for (i, b) in self.enc_blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("enc.blocks.{i}.{s}.weight");
+            out.push((p("attn.q"), &mut b.attn_q_t));
+            out.push((p("attn.k"), &mut b.attn_k_t));
+            out.push((p("attn.v"), &mut b.attn_v_t));
+            out.push((p("attn.out"), &mut b.attn_out_t));
+            out.push((p("ffn.fc1"), &mut b.ffn_fc1_t));
+            out.push((p("ffn.fc2"), &mut b.ffn_fc2_t));
+        }
+        if let Some(proj) = self.adapter_proj_t.as_mut() {
+            out.push(("adapter.proj.weight".to_string(), proj));
+        }
+        for (i, b) in self.dec_blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("dec.blocks.{i}.{s}.weight");
+            out.push((p("self_attn.q"), &mut b.self_q));
+            out.push((p("self_attn.k"), &mut b.self_k));
+            out.push((p("self_attn.v"), &mut b.self_v));
+            out.push((p("self_attn.out"), &mut b.self_out));
+            out.push((p("cross_attn.q"), &mut b.cross_q));
+            out.push((p("cross_attn.k"), &mut b.cross_k_t));
+            out.push((p("cross_attn.v"), &mut b.cross_v_t));
+            out.push((p("cross_attn.out"), &mut b.cross_out));
+            out.push((p("ffn.fc1"), &mut b.ffn_fc1));
+            out.push((p("ffn.fc2"), &mut b.ffn_fc2));
+        }
+        out.push(("dec.lm_head.weight".to_string(), &mut self.lm_head));
+        out
+    }
+}
+
+/// LoRA training on the whole-clip path (`run`): encoder, adapter and
+/// decoder in the CPU autodiff graph, weights in their GGUF storage. The
+/// adapter applies to streaming too (same weights).
+pub(crate) struct MoonshineStreamingTrainer {
+    m: MoonshineStreaming<crate::qlora::Ad>,
+}
+
+impl MoonshineStreamingTrainer {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        Ok(MoonshineStreamingTrainer { m: MoonshineStreaming::load(gguf, &Default::default())? })
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for MoonshineStreamingTrainer {
+    fn linears(&mut self) -> Vec<(String, &mut FastLinear<crate::qlora::Ad>)> {
+        self.m.weights.linears_mut()
+    }
+
+    /// Cross-entropy of `text` + EOS after the start token (English only).
+    fn loss(&self, audio: &[f32], text: &str, _language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        let m = &self.m;
+        let mut seq = vec![m.hp.decoder_start_token_id];
+        // SentencePiece BPE: the dummy-prefix ▁ is the leading space the
+        // transcript decodes with (dropped on output).
+        let text_ids = m.tok.encode_sentencepiece_bpe(text.trim(), 0, -1, true);
+        if text_ids.is_empty() {
+            return Err(SessionError::Other("moonshine_streaming: empty training transcript".into()));
+        }
+        seq.extend(text_ids);
+        seq.push(m.hp.eos_token_id);
+        if seq.len() > m.hp.dec_max_position_embeddings {
+            return Err(SessionError::Other(format!("moonshine_streaming: transcript of {} tokens exceeds {}", seq.len(), m.hp.dec_max_position_embeddings)));
+        }
+        let enc_out = m.encode_padded(&m.right_pad_pcm(audio))?;
+        let [t_enc, enc_h] = enc_out.dims();
+        let t_use = t_enc.min(m.hp.dec_max_position_embeddings);
+        let adapted = m.apply_adapter(enc_out.slice([0..t_use, 0..enc_h]), 0);
+        let (ck, cv) = m.project_cross_kv(&adapted);
+        let n_in = seq.len() - 1;
+        let logits = m.decode_all(&seq[..n_in], &ck, &cv);
+        Ok(crate::lora_train::target_xent(logits, 0, &seq[1..], &m.device))
+    }
+}
+
 impl<B: Backend> Session for MoonshineStreaming<B> {
     fn arch(&self) -> &'static str {
         "moonshine_streaming"

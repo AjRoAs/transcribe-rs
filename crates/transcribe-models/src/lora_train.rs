@@ -191,7 +191,7 @@ fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 }
 
 /// Architectures [`train_lora`] can fine-tune.
-pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite", "canary", "cohere_asr", "cohere_v2"];
+pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite", "canary", "cohere_asr", "cohere_v2", "moonshine", "moonshine_streaming"];
 
 /// Fine-tune the model at `model` on `samples`. `resume` continues from an
 /// adapter (same rank and layers); `on_step` is called after every sample.
@@ -224,6 +224,8 @@ pub fn train_lora(
         "canary" => train(&mut crate::canary::CanaryTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         "cohere" | "cohere_asr" => train(&mut crate::cohere::CohereTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         "cohere_v2" => train(&mut crate::cohere_v2::CohereV2Trainer::load(&gguf)?, samples, cfg, resume, on_step)?,
+        "moonshine" => train(&mut crate::moonshine::MoonshineTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
+        "moonshine_streaming" => train(&mut crate::moonshine_streaming::MoonshineStreamingTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         other => {
             return Err(SessionError::Unsupported(format!(
                 "LoRA training is not implemented for {other}; trainable: {}",

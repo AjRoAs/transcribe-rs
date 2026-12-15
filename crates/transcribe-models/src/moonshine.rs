@@ -690,6 +690,101 @@ pub(crate) fn trim_repetition_at_budget_stop(ids: &mut Vec<i32>) {
 // Moonshine session
 // ---------------------------------------------------------------------------
 
+/// Encoder output `[t_enc, d_model]` of one clip.
+fn encode_audio<B: Backend, D: Backend>(
+    hp: &MoonshineHParams,
+    w: &MoonshineWeights<B, D>,
+    audio: &[f32],
+    device: &B::Device,
+) -> Result<Tensor<B, 2>, SessionError> {
+    let n_samples = audio.len();
+    let t_enc = encoder_t_enc(&hp, n_samples);
+    if t_enc == 0 {
+        return Err(SessionError::Other(format!(
+            "moonshine encoder: input too short (n_samples={n_samples} produces T_enc=0)"
+        )));
+    }
+
+    let x = Tensor::<B, 3>::from_data(
+        TensorData::new(audio.to_vec(), [1, 1, n_samples]),
+        device,
+    );
+
+    // Conv0: k=127, s=64, no bias -> tanh -> GroupNorm(1)
+    let x = conv1d(
+        x,
+        w.enc_stem.conv0_w.clone(),
+        None,
+        ConvOptions::new([hp.conv_strides[0]], [0], [1], 1),
+    );
+    let x = x.tanh();
+    let x = group_norm_1(
+        x,
+        &w.enc_stem.gn_w,
+        &w.enc_stem.gn_b,
+        hp.conv_groupnorm_eps,
+    );
+
+    // Conv1: k=7, s=3, bias -> gelu
+    let x = conv1d(
+        x,
+        w.enc_stem.conv1_w.clone(),
+        Some(w.enc_stem.conv1_b.clone()),
+        ConvOptions::new([hp.conv_strides[1]], [0], [1], 1),
+    );
+    let x = gelu(x);
+
+    // Conv2: k=3, s=2, bias -> gelu
+    let x = conv1d(
+        x,
+        w.enc_stem.conv2_w.clone(),
+        Some(w.enc_stem.conv2_b.clone()),
+        ConvOptions::new([hp.conv_strides[2]], [0], [1], 1),
+    );
+    let x = gelu(x);
+
+    let [_, d_model, t] = x.dims();
+    let mut h = x.reshape([d_model, t]).transpose();
+
+    let n_heads = hp.enc_n_heads;
+    let head_dim = hp.enc_head_dim();
+    let rot_dim = hp.enc_head_dim_rot();
+    let scale = 1.0 / (head_dim as f32).sqrt();
+
+    for blk in &w.enc_blocks {
+        let y = layer_norm_no_bias(h.clone(), &blk.norm_attn_w, 1e-5);
+        let q = y
+            .clone()
+            .lin(&blk.attn_q_t)
+            .reshape([t, n_heads, head_dim])
+            .swap_dims(0, 1);
+        let k = y
+            .clone()
+            .lin(&blk.attn_k_t)
+            .reshape([t, n_heads, head_dim])
+            .swap_dims(0, 1);
+        let v = y
+            .lin(&blk.attn_v_t)
+            .reshape([t, n_heads, head_dim])
+            .swap_dims(0, 1);
+
+        let q = apply_partial_rope(q, 0, rot_dim, hp.rope_theta, device);
+        let k = apply_partial_rope(k, 0, rot_dim, hp.rope_theta, device);
+
+        let ctx = crate::fast_ops::attention_heads(q, k, v, scale)
+            .lin(&blk.attn_out_t);
+        h = h + ctx;
+
+        let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
+        let ff = gelu(y.lin(&blk.ffn_fc1_t) + blk.ffn_fc1_b.clone().unsqueeze_dim(0))
+            .lin(&blk.ffn_fc2_t)
+            + blk.ffn_fc2_b.clone().unsqueeze_dim(0);
+        h = h + ff;
+    }
+
+    Ok(layer_norm_no_bias(h, &w.enc_final_norm_w, 1e-5))
+}
+
 pub struct Moonshine<B: Backend> {
     hp: MoonshineHParams,
     weights: MoonshineWeights<B, Cpu>,
@@ -714,92 +809,7 @@ impl<B: Backend> Moonshine<B> {
     }
 
     fn encode(&self, audio: &[f32]) -> Result<Tensor<B, 2>, SessionError> {
-        let n_samples = audio.len();
-        let t_enc = encoder_t_enc(&self.hp, n_samples);
-        if t_enc == 0 {
-            return Err(SessionError::Other(format!(
-                "moonshine encoder: input too short (n_samples={n_samples} produces T_enc=0)"
-            )));
-        }
-
-        let x = Tensor::<B, 3>::from_data(
-            TensorData::new(audio.to_vec(), [1, 1, n_samples]),
-            &self.device,
-        );
-
-        // Conv0: k=127, s=64, no bias -> tanh -> GroupNorm(1)
-        let x = conv1d(
-            x,
-            self.weights.enc_stem.conv0_w.clone(),
-            None,
-            ConvOptions::new([self.hp.conv_strides[0]], [0], [1], 1),
-        );
-        let x = x.tanh();
-        let x = group_norm_1(
-            x,
-            &self.weights.enc_stem.gn_w,
-            &self.weights.enc_stem.gn_b,
-            self.hp.conv_groupnorm_eps,
-        );
-
-        // Conv1: k=7, s=3, bias -> gelu
-        let x = conv1d(
-            x,
-            self.weights.enc_stem.conv1_w.clone(),
-            Some(self.weights.enc_stem.conv1_b.clone()),
-            ConvOptions::new([self.hp.conv_strides[1]], [0], [1], 1),
-        );
-        let x = gelu(x);
-
-        // Conv2: k=3, s=2, bias -> gelu
-        let x = conv1d(
-            x,
-            self.weights.enc_stem.conv2_w.clone(),
-            Some(self.weights.enc_stem.conv2_b.clone()),
-            ConvOptions::new([self.hp.conv_strides[2]], [0], [1], 1),
-        );
-        let x = gelu(x);
-
-        let [_, d_model, t] = x.dims();
-        let mut h = x.reshape([d_model, t]).transpose();
-
-        let n_heads = self.hp.enc_n_heads;
-        let head_dim = self.hp.enc_head_dim();
-        let rot_dim = self.hp.enc_head_dim_rot();
-        let scale = 1.0 / (head_dim as f32).sqrt();
-
-        for blk in &self.weights.enc_blocks {
-            let y = layer_norm_no_bias(h.clone(), &blk.norm_attn_w, 1e-5);
-            let q = y
-                .clone()
-                .lin(&blk.attn_q_t)
-                .reshape([t, n_heads, head_dim])
-                .swap_dims(0, 1);
-            let k = y
-                .clone()
-                .lin(&blk.attn_k_t)
-                .reshape([t, n_heads, head_dim])
-                .swap_dims(0, 1);
-            let v = y
-                .lin(&blk.attn_v_t)
-                .reshape([t, n_heads, head_dim])
-                .swap_dims(0, 1);
-
-            let q = apply_partial_rope(q, 0, rot_dim, self.hp.rope_theta, &self.device);
-            let k = apply_partial_rope(k, 0, rot_dim, self.hp.rope_theta, &self.device);
-
-            let ctx = crate::fast_ops::attention_heads(q, k, v, scale)
-                .lin(&blk.attn_out_t);
-            h = h + ctx;
-
-            let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
-            let ff = gelu(y.lin(&blk.ffn_fc1_t) + blk.ffn_fc1_b.clone().unsqueeze_dim(0))
-                .lin(&blk.ffn_fc2_t)
-                + blk.ffn_fc2_b.clone().unsqueeze_dim(0);
-            h = h + ff;
-        }
-
-        Ok(layer_norm_no_bias(h, &self.weights.enc_final_norm_w, 1e-5))
+        encode_audio(&self.hp, &self.weights, audio, &self.device)
     }
 
     fn decode_greedy(
@@ -931,6 +941,139 @@ impl<B: Backend> Moonshine<B> {
         }
 
         Ok(generated_ids)
+    }
+}
+
+impl<B: Backend, D: Backend> MoonshineWeights<B, D> {
+    /// Encoder and decoder linears with their GGUF weight names (LoRA
+    /// training; the tied embedding/head is not offered).
+    fn linears_mut(&mut self) -> (Vec<(String, &mut FastLinear<B>)>, Vec<(String, &mut FastLinear<D>)>) {
+        let mut enc = Vec::new();
+        for (i, b) in self.enc_blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("enc.blocks.{i}.{s}.weight");
+            enc.push((p("attn.q"), &mut b.attn_q_t));
+            enc.push((p("attn.k"), &mut b.attn_k_t));
+            enc.push((p("attn.v"), &mut b.attn_v_t));
+            enc.push((p("attn.out"), &mut b.attn_out_t));
+            enc.push((p("ffn.fc1"), &mut b.ffn_fc1_t));
+            enc.push((p("ffn.fc2"), &mut b.ffn_fc2_t));
+        }
+        let mut dec = Vec::new();
+        for (i, b) in self.dec_blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("dec.blocks.{i}.{s}.weight");
+            dec.push((p("self_attn.q"), &mut b.self_q));
+            dec.push((p("self_attn.k"), &mut b.self_k));
+            dec.push((p("self_attn.v"), &mut b.self_v));
+            dec.push((p("self_attn.out"), &mut b.self_out));
+            dec.push((p("cross_attn.q"), &mut b.cross_q));
+            dec.push((p("cross_attn.k"), &mut b.cross_k_t));
+            dec.push((p("cross_attn.v"), &mut b.cross_v_t));
+            dec.push((p("cross_attn.out"), &mut b.cross_out));
+            dec.push((p("ffn.fc1"), &mut b.ffn_fc1));
+            dec.push((p("ffn.fc2"), &mut b.ffn_fc2));
+        }
+        (enc, dec)
+    }
+}
+
+/// Decoder logits `[n, vocab]` for every position of `ids` (teacher
+/// forcing from position 0: causal self-attention over the whole sequence).
+/// Same ops as the greedy step loop.
+fn decode_all<D: Backend>(
+    hp: &MoonshineHParams,
+    w: &MoonshineWeights<D, D>,
+    ids: &[i32],
+    enc_out: Tensor<D, 2>,
+    device: &D::Device,
+) -> Tensor<D, 2> {
+    let n = ids.len();
+    let [t_enc, _] = enc_out.dims();
+    let d_model = hp.dec_d_model;
+    let n_heads = hp.dec_n_heads;
+    let head_dim = hp.dec_head_dim();
+    let rot_dim = hp.dec_head_dim_rot();
+    let ffn_dim = hp.dec_ffn_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut mask = vec![0.0f32; n * n];
+    for i in 0..n {
+        for j in i + 1..n {
+            mask[i * n + j] = f32::NEG_INFINITY;
+        }
+    }
+    let mask = Tensor::<D, 3>::from_data(TensorData::new(mask, [1, n, n]), device);
+    let heads = |x: Tensor<D, 2>, t: usize| x.reshape([t, n_heads, head_dim]).swap_dims(0, 1);
+    let idx = Tensor::<D, 1, Int>::from_data(TensorData::new(ids.to_vec(), [n]), device);
+    let mut h = w.token_embd_w.clone().select(0, idx);
+    for blk in &w.dec_blocks {
+        let y = layer_norm_no_bias(h.clone(), &blk.norm_self_w, 1e-5);
+        let q = apply_partial_rope(heads(blk.self_q.forward(y.clone()), n), 0, rot_dim, hp.rope_theta, device);
+        let k = apply_partial_rope(heads(blk.self_k.forward(y.clone()), n), 0, rot_dim, hp.rope_theta, device);
+        let v = heads(blk.self_v.forward(y), n);
+        let attn = softmax(q.mm_scaled(k.swap_dims(1, 2), scale) + mask.clone(), 2);
+        h = h + blk.self_out.forward(attn.mm(v).swap_dims(0, 1).reshape([n, d_model]));
+
+        let y = layer_norm_no_bias(h.clone(), &blk.norm_cross_w, 1e-5);
+        let q = heads(blk.cross_q.forward(y), n);
+        let ck = heads(enc_out.clone().lin(&blk.cross_k_t), t_enc);
+        let cv = heads(enc_out.clone().lin(&blk.cross_v_t), t_enc);
+        let attn = softmax(q.mm_scaled(ck.swap_dims(1, 2), scale), 2);
+        h = h + blk.cross_out.forward(attn.mm(cv).swap_dims(0, 1).reshape([n, d_model]));
+
+        let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
+        let fc1 = blk.ffn_fc1.forward(y);
+        let x_proj = fc1.clone().slice([0..n, 0..ffn_dim]);
+        let gate = fc1.slice([0..n, ffn_dim..2 * ffn_dim]);
+        h = h + blk.ffn_fc2.forward(silu(gate) * x_proj);
+    }
+    let h = layer_norm_no_bias(h, &w.dec_final_norm_w, 1e-5);
+    w.lm_head_t.forward(h)
+}
+
+/// LoRA training: encoder and decoder in the CPU autodiff graph, weights in
+/// their GGUF storage.
+pub(crate) struct MoonshineTrainer {
+    hp: MoonshineHParams,
+    weights: MoonshineWeights<crate::qlora::Ad, crate::qlora::Ad>,
+    tok: Tokenizer,
+}
+
+impl MoonshineTrainer {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        let hp = MoonshineHParams::from_gguf(gguf)?;
+        let dev = Default::default();
+        let weights = MoonshineWeights::load(gguf, &hp, &dev, &dev)?;
+        let tok = Tokenizer::from_gguf(gguf)?;
+        Ok(MoonshineTrainer { hp, weights, tok })
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for MoonshineTrainer {
+    fn linears(&mut self) -> Vec<(String, &mut FastLinear<crate::qlora::Ad>)> {
+        let (mut enc, dec) = self.weights.linears_mut();
+        enc.extend(dec);
+        enc
+    }
+
+    /// Cross-entropy of `text` + EOS after the start token (English only:
+    /// the model takes no language).
+    fn loss(&self, audio: &[f32], text: &str, _language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        let mut seq = vec![self.hp.decoder_start_token_id];
+        // SentencePiece BPE: the dummy-prefix ▁ is the leading space the
+        // transcript decodes with (dropped on output).
+        let text_ids = self.tok.encode_sentencepiece_bpe(text.trim(), 0, -1, true);
+        if text_ids.is_empty() {
+            return Err(SessionError::Other("moonshine: empty training transcript".into()));
+        }
+        seq.extend(text_ids);
+        seq.push(self.hp.eos_token_id);
+        if seq.len() > self.hp.dec_max_position_embeddings {
+            return Err(SessionError::Other(format!("moonshine: transcript of {} tokens exceeds {}", seq.len(), self.hp.dec_max_position_embeddings)));
+        }
+        let dev = Default::default();
+        let enc = encode_audio(&self.hp, &self.weights, audio, &dev)?;
+        let n_in = seq.len() - 1;
+        let logits = decode_all(&self.hp, &self.weights, &seq[..n_in], enc, &dev);
+        Ok(crate::lora_train::target_xent(logits, 0, &seq[1..], &dev))
     }
 }
 
