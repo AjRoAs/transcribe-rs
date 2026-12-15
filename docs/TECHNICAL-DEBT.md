@@ -8,6 +8,14 @@ All 25/25 `transcribe.cpp` families plus `wav2vec2` and `omniasr` (Rust-only) ar
 
 - **`omniasr` timestamps:** segment level per 30 s chunk only (an LLM decoder emits no frame alignment; word times would need a CTC/forced-alignment pass).
 
+## Behind transcribe.cpp
+
+Found by the side-by-side audit in [COMPARISON.md](COMPARISON.md):
+
+- **`parakeet` multitalker diarization:** C++ `run_multitalker` (per-speaker runs driven by the embedded diarizer, `TRANSCRIBE_FEATURE_DIARIZATION`) is not ported.
+- **`granite` transcript prefix:** the *-plus* checkpoints' `prefix_text` (`stt.capability.transcript_prefix`) is not wired.
+- **Batched encoder:** `parakeet`, `gigaam`, `medasr`, `sensevoice`, `granite5_ctc`, `moonshine_streaming` and `voxtral_realtime` have a C++ `run_batch` hook; here `run_batch` runs their clips one by one (same results, lower throughput).
+
 ## C API
 
 - **`transcribe_session_get_limits`:** reports `effective_n_ctx` from the GGUF decoder context; `effective_max_audio_ms` and `max_kv_bytes` are left 0 (not derived per family), which the header reads as "no limit / no KV cache".
