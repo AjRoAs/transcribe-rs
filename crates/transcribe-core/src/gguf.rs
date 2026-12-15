@@ -924,7 +924,8 @@ impl Q8Blocks {
     }
 }
 
-fn q8_blocks_from_bytes(bytes: &[u8]) -> Q8Blocks {
+/// Q8_0 bytes (34 per block) in the integer kernels' layout.
+pub fn q8_blocks_from_bytes(bytes: &[u8]) -> Q8Blocks {
     let nb = bytes.len() / 34;
     let mut qs = Vec::with_capacity(nb * 32);
     let mut scale = Vec::with_capacity(nb);

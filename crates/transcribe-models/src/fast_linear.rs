@@ -23,6 +23,19 @@ pub(crate) fn is_cpu_backend<B: Backend>() -> bool {
     TypeId::of::<B>() == TypeId::of::<Cpu>()
 }
 
+/// The CPU autodiff backend (LoRA training): linears keep the host
+/// storage and run as [`crate::qlora::frozen_linear`].
+#[inline]
+pub(crate) fn is_ad_cpu_backend<B: Backend>() -> bool {
+    TypeId::of::<B>() == TypeId::of::<crate::qlora::Ad>()
+}
+
+/// Backends whose linears live in host memory ([`FastLinear::Cpu`]).
+#[inline]
+pub(crate) fn is_host_backend<B: Backend>() -> bool {
+    is_cpu_backend::<B>() || is_ad_cpu_backend::<B>()
+}
+
 #[inline]
 pub(crate) fn is_gpu_backend<B: Backend>() -> bool {
     TypeId::of::<B>() == TypeId::of::<Gpu>()
@@ -1228,7 +1241,7 @@ pub(crate) enum HostW {
 
 impl HostW {
     /// Row `r` of this `[_, k]` weight, dequantized, appended to `out`.
-    fn row_into(&self, r: usize, k: usize, out: &mut Vec<f32>) {
+    pub(crate) fn row_into(&self, r: usize, k: usize, out: &mut Vec<f32>) {
         let start = out.len();
         match self {
             HostW::F16(w) => out.extend(w[r * k..(r + 1) * k].iter().map(|v| v.to_f32())),
@@ -1249,7 +1262,7 @@ impl HostW {
     }
 
     /// `x @ W^T + bias` for `x: [m, k]` and this `[n, k]` weight.
-    fn matmul(&self, x: &[f32], m: usize, k: usize, n: usize, bias: Option<&[f32]>) -> Vec<f32> {
+    pub(crate) fn matmul(&self, x: &[f32], m: usize, k: usize, n: usize, bias: Option<&[f32]>) -> Vec<f32> {
         match self {
             HostW::F16(w) => matmul_f32_f16_cpu(x, m, k, w, n, bias),
             HostW::F32(w) => matmul_f32_f32_cpu(x, m, k, w, n, bias),
@@ -1339,6 +1352,9 @@ pub(crate) enum FastLinear<B: Backend> {
         /// LoRA adapters kept beside a quantized/half weight instead of
         /// merged into it (the integer kernels keep running on `w`).
         lora: Option<Arc<HostLora>>,
+        /// Trainable branch (CPU autodiff backend, QLoRA): the weight stays
+        /// frozen in its host storage.
+        train: Option<LoraBranch<B>>,
     },
     Device {
         w_t: Tensor<B, 2>,
@@ -1506,7 +1522,7 @@ impl<B: Backend> FastLinear<B> {
         device: &B::Device,
         quantized_source: bool,
     ) -> Self {
-        if is_cpu_backend::<B>() {
+        if is_host_backend::<B>() {
             let half = quantized_source || w.par_iter().all(|&v| f16::from_f32(v).to_f32() == v);
             let w = if half {
                 HostW::F16(w.par_iter().map(|&v| f16::from_f32(v)).collect())
@@ -1519,6 +1535,7 @@ impl<B: Backend> FastLinear<B> {
                 in_dim,
                 out_dim,
                 lora: None,
+                train: None,
             }
         } else if is_gpu_backend::<B>()
             && crate::gpu_mm::use_f16_weights()
@@ -1574,7 +1591,7 @@ impl<B: Backend> FastLinear<B> {
     pub(crate) fn set_lora(&mut self, branch: LoraBranch<B>) {
         match self {
             Self::Device { lora, .. } | Self::DeviceF16 { lora, .. } => *lora = Some(branch),
-            Self::Cpu { .. } => panic!("set_lora: host-storage linear"),
+            Self::Cpu { train, .. } => *train = Some(branch),
         }
     }
 
@@ -1611,10 +1628,10 @@ impl<B: Backend> FastLinear<B> {
         // exact toggle aside: the integer kernels perturb embeddings by a few
         // percent, which only matters on degenerate input such as digital
         // silence), F16 weights load without an f32 detour.
-        if is_cpu_backend::<B>() {
+        if is_host_backend::<B>() {
             if let Some(w) = HostW::load_native(gguf, w_name, in_dim, out_dim, true)? {
                 let lora = HostLora::from_pending(gguf, w_name, in_dim, out_dim)?.map(Arc::new);
-                return Ok(Self::Cpu { w: Arc::new(w), bias: bias.map(Arc::from), in_dim, out_dim, lora });
+                return Ok(Self::Cpu { w: Arc::new(w), bias: bias.map(Arc::from), in_dim, out_dim, lora, train: None });
             }
         }
         let w = gguf.load_f32(w_name)?;
@@ -1645,7 +1662,7 @@ impl<B: Backend> FastLinear<B> {
     /// result `[m, out_dim]`. Skips the tensor round trip of a decoder step.
     pub(crate) fn forward_host(&self, x: &[f32], m: usize) -> Vec<f32> {
         match self {
-            Self::Cpu { w, bias, in_dim, out_dim, lora } => {
+            Self::Cpu { w, bias, in_dim, out_dim, lora, .. } => {
                 debug_assert_eq!(x.len(), m * in_dim);
                 let mut y = w.matmul(x, m, *in_dim, *out_dim, bias.as_deref());
                 if let Some(l) = lora {
@@ -1669,7 +1686,23 @@ impl<B: Backend> FastLinear<B> {
     /// Forward `x: [m, in_dim]` -> `[m, out_dim]`.
     pub(crate) fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
         match self {
-            Self::Cpu { w, bias, in_dim, out_dim, lora } => {
+            Self::Cpu { w, bias, in_dim, out_dim, lora, train } if is_ad_cpu_backend::<B>() => {
+                debug_assert!(lora.is_none(), "unmerged inference adapters are not part of a training graph");
+                let any: Box<dyn Any> = Box::new(x);
+                let x = *any.downcast::<Tensor<crate::qlora::Ad, 2>>().expect("autodiff CPU tensor");
+                let y = crate::qlora::frozen_linear(x.clone(), w, bias.as_deref(), *in_dim, *out_dim);
+                let y: Box<dyn Any> = Box::new(y);
+                let y = *y.downcast::<Tensor<B, 2>>().expect("same backend");
+                match train {
+                    Some(l) => {
+                        let x: Box<dyn Any> = Box::new(x);
+                        let x = *x.downcast::<Tensor<B, 2>>().expect("same backend");
+                        y + x.matmul(l.a_t.clone()).matmul(l.b_t.clone()) * l.scale
+                    }
+                    None => y,
+                }
+            }
+            Self::Cpu { w, bias, in_dim, out_dim, lora, .. } => {
                 let [m, k] = x.dims();
                 debug_assert_eq!(k, *in_dim);
                 let device = x.device();
