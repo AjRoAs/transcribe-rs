@@ -305,6 +305,33 @@ struct DecBlock<B: Backend> {
     ffn_fc2: Linear<B>,
 }
 
+/// The decoder's token table: in place from an F16 GGUF on the host, else
+/// a dequantized tensor.
+pub(crate) enum TokenEmbd<D: Backend> {
+    Host(crate::fast_linear::EmbeddingTable),
+    Tensor(Tensor<D, 2>),
+}
+
+impl<D: Backend> TokenEmbd<D> {
+    /// Rows `ids` as `[ids.len(), d_model]` (exact: f16 widens to f32 exactly).
+    fn lookup(&self, ids: &[i32], device: &D::Device) -> Tensor<D, 2> {
+        match self {
+            Self::Host(t) => {
+                let mut rows = Vec::new();
+                for &id in ids {
+                    t.row_into(id as usize, &mut rows);
+                }
+                let d = rows.len() / ids.len().max(1);
+                Tensor::from_data(TensorData::new(rows, [ids.len(), d]), device)
+            }
+            Self::Tensor(t) => {
+                let idx = Tensor::<D, 1, Int>::from_data(TensorData::new(ids.to_vec(), [ids.len()]), device);
+                t.clone().select(0, idx)
+            }
+        }
+    }
+}
+
 /// Encoder weights live on `B`; decoder weights on `D` (the host backend in
 /// practice, see [`crate::to_backend`]).
 struct WhisperWeights<B: Backend, D: Backend> {
@@ -318,7 +345,7 @@ struct WhisperWeights<B: Backend, D: Backend> {
     enc_blocks: Vec<EncBlock<B>>,
     enc_final_norm: LayerNormW<B>,
     // Decoder top + blocks
-    dec_token_embd: Tensor<D, 2>,   // [vocab_size, d_model]
+    dec_token_embd: TokenEmbd<D>,   // [vocab_size, d_model]
     dec_token_embd_t: crate::fast_linear::FastLinear<D>, // [d_model, vocab_size] (tied lm_head)
     dec_pos_emb: Tensor<D, 2>,      // [max_target_positions, d_model]
     dec_blocks: Vec<DecBlock<D>>,
@@ -498,15 +525,26 @@ impl<B: Backend, D: Backend> WhisperWeights<B, D> {
             });
         }
 
-        let emb_raw = gguf.load_f32("dec.token_embd.weight")?;
-        if emb_raw.len() != vocab * d {
-            return Err(SessionError::Other(format!(
-                "whisper: tensor dec.token_embd.weight len {} != expected {vocab}x{d}",
-                emb_raw.len()
-            )));
-        }
-        let dec_token_embd_t = crate::fast_linear::FastLinear::from_row_major(&emb_raw, None, d, vocab, dec_device);
-        let dec_token_embd = Tensor::from_data(TensorData::new(emb_raw, [vocab, d]), dec_device);
+        // An F16 table is read in place for both the lookup and the tied
+        // head (no f32 copy of vocab x d, no re-encoding to f16); other
+        // storage types keep the dequantized path and its numerics.
+        let f16_embd = gguf.tensor("dec.token_embd.weight").is_some_and(|t| t.dtype == transcribe_core::gguf::GgmlType::F16);
+        let (dec_token_embd, dec_token_embd_t) = if f16_embd && crate::fast_linear::is_cpu_backend::<D>() {
+            (
+                TokenEmbd::Host(crate::fast_linear::EmbeddingTable::load(gguf, "dec.token_embd.weight", d, vocab)?),
+                crate::fast_linear::FastLinear::load(gguf, "dec.token_embd.weight", None, d, vocab, dec_device)?,
+            )
+        } else {
+            let emb_raw = gguf.load_f32("dec.token_embd.weight")?;
+            if emb_raw.len() != vocab * d {
+                return Err(SessionError::Other(format!(
+                    "whisper: tensor dec.token_embd.weight len {} != expected {vocab}x{d}",
+                    emb_raw.len()
+                )));
+            }
+            let head = crate::fast_linear::FastLinear::from_row_major(&emb_raw, None, d, vocab, dec_device);
+            (TokenEmbd::Tensor(Tensor::from_data(TensorData::new(emb_raw, [vocab, d]), dec_device)), head)
+        };
         let dec_pos_emb = load_2d::<D>(gguf, "dec.pos_emb.weight", tgt_pos, d, dec_device)?;
         let dec_final_norm = load_ln::<D>(gguf, "dec.final_norm.weight", "dec.final_norm.bias", d, dec_device)?;
 
@@ -771,9 +809,7 @@ fn decode_step<B: Backend, D: Backend>(
     let n_heads = hp.dec_n_heads;
     let head_dim = d_model / n_heads;
 
-    let idx_data: Vec<i32> = token_ids.to_vec();
-    let idx = Tensor::<D, 1, Int>::from_data(TensorData::new(idx_data, [n_tokens]), device);
-    let tok_emb = w.dec_token_embd.clone().select(0, idx);
+    let tok_emb = w.dec_token_embd.lookup(token_ids, device);
     let pos_emb = w
         .dec_pos_emb
         .clone()
@@ -849,10 +885,9 @@ fn decode_step_batch<B: Backend, D: Backend>(
     let n_heads = hp.dec_n_heads;
     let head_dim = d_model / n_heads;
 
-    let idx = Tensor::<D, 1, Int>::from_data(TensorData::new(token_ids.to_vec(), [b_act]), device);
     let pos_ids: Vec<i32> = live.iter().map(|&s| self_kvs[s].n_past as i32).collect();
     let pos_idx = Tensor::<D, 1, Int>::from_data(TensorData::new(pos_ids, [b_act]), device);
-    let tok_emb = w.dec_token_embd.clone().select(0, idx);
+    let tok_emb = w.dec_token_embd.lookup(token_ids, device);
     let pos_emb = w.dec_pos_emb.clone().select(0, pos_idx);
     let mut x = tok_emb + pos_emb;
 
@@ -987,8 +1022,7 @@ fn collect_cross_attn_weights<B: Backend, D: Backend>(
     let head_dim = d_model / n_heads;
     let scale = (head_dim as f32).powf(-0.5);
 
-    let idx = Tensor::<D, 1, Int>::from_data(TensorData::new(full_ids, [n_tokens]), device);
-    let tok_emb = w.dec_token_embd.clone().select(0, idx);
+    let tok_emb = w.dec_token_embd.lookup(&full_ids, device);
     let pos_emb = w.dec_pos_emb.clone().slice([0..n_tokens, 0..d_model]);
     let mut x = tok_emb + pos_emb;
     let mask = if n_tokens > 1 {
