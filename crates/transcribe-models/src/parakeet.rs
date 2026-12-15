@@ -1907,16 +1907,18 @@ impl<B: Backend> Parakeet<B> {
         Some(out.to_data().to_vec::<f32>().unwrap())
     }
 
-    fn encode_offline(&self, pcm: &[f32], language: Option<&str>) -> Result<(Vec<f32>, usize), SessionError> {
+    /// Encoder output `[t_enc, d_model]` of a whole clip (`None` when it
+    /// yields no frames).
+    fn encode_tensor(&self, pcm: &[f32], language: Option<&str>) -> Result<Option<Tensor<B, 2>>, SessionError> {
         let mel_res = self.mel.compute(pcm, None);
         if mel_res.n_frames == 0 {
-            return Ok((Vec::new(), 0));
+            return Ok(None);
         }
         let mut x = self.run_pre_encode(&mel_res.mel, mel_res.n_mels, mel_res.n_frames);
         x = self.apply_spk_kernels(x);
         let [t_enc, d_model] = x.dims();
         if t_enc == 0 {
-            return Ok((Vec::new(), 0));
+            return Ok(None);
         }
 
         let mut hp_run = self.hp.clone();
@@ -1950,9 +1952,38 @@ impl<B: Backend> Parakeet<B> {
             );
         }
 
-        x = self.apply_prompt_mlp(x, language);
-        let enc_vec = x.to_data().to_vec::<f32>().unwrap();
-        Ok((enc_vec, t_enc))
+        Ok(Some(self.apply_prompt_mlp(x, language)))
+    }
+
+    fn encode_offline(&self, pcm: &[f32], language: Option<&str>) -> Result<(Vec<f32>, usize), SessionError> {
+        Ok(match self.encode_tensor(pcm, language)? {
+            Some(x) => {
+                let t_enc = x.dims()[0];
+                (x.to_data().to_vec::<f32>().unwrap(), t_enc)
+            }
+            None => (Vec::new(), 0),
+        })
+    }
+
+    /// Encoder linears with their GGUF weight names (LoRA training; the
+    /// host decoder is frozen).
+    fn linears_mut(&mut self) -> Vec<(String, &mut FastLinear<B>)> {
+        let mut out = vec![("enc.pre_encode.out.weight".to_string(), &mut self.pre_encode.out_w_t)];
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("enc.blocks.{i}.{s}.weight");
+            out.push((p("ff1.linear1"), &mut b.ff1_lin1_w_t));
+            out.push((p("ff1.linear2"), &mut b.ff1_lin2_w_t));
+            out.push((p("attn.linear_q"), &mut b.attn_q_w_t));
+            out.push((p("attn.linear_k"), &mut b.attn_k_w_t));
+            out.push((p("attn.linear_v"), &mut b.attn_v_w_t));
+            out.push((p("attn.linear_out"), &mut b.attn_out_w_t));
+            out.push((p("attn.linear_pos"), &mut b.attn_pos_w_t));
+            out.push((p("conv.pointwise1"), &mut b.conv_pw1_w_t));
+            out.push((p("conv.pointwise2"), &mut b.conv_pw2_w_t));
+            out.push((p("ff2.linear1"), &mut b.ff2_lin1_w_t));
+            out.push((p("ff2.linear2"), &mut b.ff2_lin2_w_t));
+        }
+        out
     }
 
     /// The phrase-boost automaton for a run's vocabulary, or `None` when it
@@ -2192,6 +2223,100 @@ impl<B: Backend> Parakeet<B> {
         let new_ids: Vec<i32> = st.emitted_tokens[prev_len..].iter().map(|t| t.id).filter(|&id| self.is_public(id)).collect();
         self.stream = Some(st);
         Ok(self.tok.decode(&new_ids))
+    }
+}
+
+/// LoRA training of the encoder through the frozen host decoder: the
+/// transducer (TDT / RNN-T) or CTC loss and its gradient w.r.t. the encoder
+/// output are computed on the host and enter the graph as a surrogate.
+pub(crate) struct ParakeetTrainer {
+    m: Parakeet<crate::qlora::Ad>,
+}
+
+impl ParakeetTrainer {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        Ok(ParakeetTrainer { m: Parakeet::load(gguf, &Default::default())? })
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for ParakeetTrainer {
+    fn linears(&mut self) -> Vec<(String, &mut FastLinear<crate::qlora::Ad>)> {
+        self.m.linears_mut()
+    }
+
+    fn loss(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        use crate::lora_train::{transducer_enc_grad, HostJointRef, Transducer};
+        let m = &self.m;
+        let labels = m.tok.encode_sentencepiece_bpe(text.trim(), 0, -1, true);
+        if labels.is_empty() {
+            return Err(SessionError::Other("parakeet: empty training transcript".into()));
+        }
+        let enc = m.encode_tensor(audio, language)?.ok_or_else(|| SessionError::Other("parakeet: training clip too short".into()))?;
+        let [t_enc, d_enc] = enc.dims();
+        let enc_host = crate::host_vec(&enc);
+        if std::env::var_os("TRANSCRIBE_LORA_CHECK").is_some() {
+            let ids: Vec<i32> = m.decode_encoder_out(&enc_host, t_enc, None)?.iter().map(|t| t.id).collect();
+            let at = ids.iter().zip(&labels).position(|(a, b)| a != b).or((ids.len() != labels.len()).then(|| ids.len().min(labels.len())));
+            match at {
+                None => eprintln!("  check: greedy decode matches the {} targets", labels.len()),
+                Some(i) => eprintln!("  check: greedy decode ({} ids) differs from the {} targets at #{i}: {:?} vs {:?}", ids.len(), labels.len(), &ids[i.saturating_sub(2)..(i + 3).min(ids.len())], &labels[i.saturating_sub(2)..(i + 3).min(labels.len())]),
+            }
+        }
+        let w = &m.decoder;
+        let (loss, grad) = match w.head_kind {
+            HeadKind::Ctc => {
+                let ctc = w.ctc_head.as_ref().ok_or_else(|| SessionError::Other("parakeet: missing ctc_head".into()))?;
+                let mut logits = vec![0f32; t_enc * ctc.n_classes];
+                for t in 0..t_enc {
+                    matvec_add(&ctc.weight, &enc_host[t * d_enc..(t + 1) * d_enc], &ctc.bias, ctc.n_classes, d_enc, &mut logits[t * ctc.n_classes..(t + 1) * ctc.n_classes]);
+                }
+                let (nll, dz) = crate::lora_train::ctc_nll_grad(&logits, t_enc, ctc.n_classes, &labels, ctc.blank_id as i32)?;
+                let norm = labels.len() as f32;
+                let mut grad = vec![0f32; t_enc * d_enc];
+                for t in 0..t_enc {
+                    for k in 0..ctc.n_classes {
+                        let g = dz[t * ctc.n_classes + k] / norm;
+                        if g != 0.0 {
+                            let row = &ctc.weight[k * d_enc..(k + 1) * d_enc];
+                            grad[t * d_enc..(t + 1) * d_enc].iter_mut().zip(row).for_each(|(d, &w)| *d += g * w);
+                        }
+                    }
+                }
+                (nll / norm as f64, grad)
+            }
+            HeadKind::Tdt | HeadKind::Rnnt => {
+                let pred = w.predictor.as_ref().ok_or_else(|| SessionError::Other("parakeet: missing predictor".into()))?;
+                let joint = w.joint.as_ref().ok_or_else(|| SessionError::Other("parakeet: missing joint".into()))?;
+                // Teacher forcing: the predictor after each label prefix.
+                let jh = joint.joint_h;
+                let mut pred_proj = vec![0f32; (labels.len() + 1) * jh];
+                let mut state = LstmState::new(pred.lstm.len(), pred.pred_hidden);
+                let mut next = state.clone();
+                let mut last = -1i32;
+                for u in 0..=labels.len() {
+                    let g = predictor_step(pred, last, &state, &mut next);
+                    matvec_add(&joint.pred_w, &g, &joint.pred_b, jh, joint.pred_hidden, &mut pred_proj[u * jh..(u + 1) * jh]);
+                    std::mem::swap(&mut state, &mut next);
+                    if u < labels.len() {
+                        last = labels[u];
+                    }
+                }
+                let durations: Vec<usize> = w.tdt_durations.iter().map(|&d| d.max(0) as usize).collect();
+                let kind = if w.head_kind == HeadKind::Tdt { Transducer::Tdt(&durations) } else { Transducer::Rnnt };
+                let jref = HostJointRef {
+                    enc_w: &joint.enc_w,
+                    enc_b: &joint.enc_b,
+                    out_w: &joint.out_w,
+                    out_b: &joint.out_b,
+                    d_enc: joint.d_enc,
+                    hidden: jh,
+                    n_out: joint.joint_n,
+                    activation: &joint.activation,
+                };
+                transducer_enc_grad(&enc_host, t_enc, &jref, &pred_proj, &labels, w.blank_id, pred.pred_vocab, kind)?
+            }
+        };
+        Ok(crate::lora_train::host_loss_surrogate(enc, &enc_host, grad, loss, &m.device))
     }
 }
 
