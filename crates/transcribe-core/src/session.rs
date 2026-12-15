@@ -47,9 +47,6 @@ pub struct RunParams {
     pub timestamps: TimestampKind,
     pub max_tokens: Option<usize>,
     pub temperature: f32,
-    /// Greedy unless > 1 (beam width).
-    pub beam_width: usize,
-    pub repetition_penalty: f32,
     /// Suppress blanks/non-speech tokens (CTC families).
     pub suppress_blank: bool,
     /// Log-mel padding: pad audio to this many seconds (whisper: 30).
@@ -103,8 +100,6 @@ impl Default for RunParams {
             timestamps: TimestampKind::Auto,
             max_tokens: None,
             temperature: 0.0,
-            beam_width: 1,
-            repetition_penalty: 1.0,
             suppress_blank: true,
             pad_to_seconds: None,
             phrases: Vec::new(),

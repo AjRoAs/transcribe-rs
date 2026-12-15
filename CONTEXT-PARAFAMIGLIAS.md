@@ -62,7 +62,7 @@ Reglas:
   `src/phrase_boost.rs` (Aho-Corasick para decoders greedy): vocabulario y
   prompts compartidos entre familias.
 - `src/session.rs`: `RunParams` (task/language/prompt/timestamps/max_tokens/
-  temperature/beam_width/repetition_penalty/suppress_blank/pad_to_seconds/
+  temperature/suppress_blank/pad_to_seconds/
   prefix/condition_on_prev/phrases), `Task{Transcribe,Translate,Instruct}`, `TimestampKind`, `Transcript{text,segments,language,
   tokens_per_second,decode_secs}`, `Segment{start,end,text,words,speaker}`,
   `Word{start,end,text}`, `SessionError{Gguf,UnknownArch,Unsupported,Other}`,

@@ -57,17 +57,9 @@ struct Cli {
     #[arg(long, global = true)]
     max_tokens: Option<usize>,
 
-    /// Sampling temperature (0.0 = greedy).
+    /// Sampling temperature (0.0 = greedy; whisper only, as transcribe.cpp).
     #[arg(long, global = true, default_value_t = 0.0)]
     temperature: f32,
-
-    /// Beam width (1 = greedy).
-    #[arg(long, global = true, default_value_t = 1)]
-    beam_width: usize,
-
-    /// Repetition penalty (1.0 = disabled).
-    #[arg(long, global = true, default_value_t = 1.0)]
-    repetition_penalty: f32,
 
     /// Repeat inference N times for steady-state timing.
     #[arg(long, global = true, default_value_t = 1)]
@@ -472,8 +464,6 @@ fn main() {
         },
         max_tokens: cli.max_tokens,
         temperature: cli.temperature,
-        beam_width: cli.beam_width,
-        repetition_penalty: cli.repetition_penalty,
         ..Default::default()
     };
     let repeat = cli.repeat.max(1);
