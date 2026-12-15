@@ -167,13 +167,25 @@ A request the model cannot honor is an error where it would change the meaning o
 # Use an adapter (GGUF, or PEFT adapter_model.safetensors for whisper); PATH[:STRENGTH], repeatable
 ./target/release/transcribe -m models/whisper-tiny-F16.gguf --lora my-adapter.gguf:0.8 audio.wav
 
-# Fine-tune (whisper): manifest lines are `audio<TAB>text[<TAB>language]` or JSONL
+# Fine-tune: manifest lines are `audio<TAB>text[<TAB>language]` or JSONL
 ./target/release/transcribe-lora train -m models/whisper-tiny-F16.gguf --data train.tsv -o my-adapter.gguf --rank 8 --epochs 3
+# Check the targets first: teacher forcing the model's own transcripts must match its greedy output
+TRANSCRIBE_LORA_CHECK=1 ./target/release/transcribe-lora train -m MODEL.gguf --data own.tsv --epochs 1 --lr 1e-9 -o check.gguf
 ./target/release/transcribe-lora info my-adapter.gguf
-./target/release/transcribe-lora merge -m MODEL.gguf --lora my-adapter.gguf -o merged.gguf
+./target/release/transcribe-lora merge -m MODEL.gguf --lora my-adapter.gguf -o merged.gguf   # --quantize keep|f32|f16|q8_0|...
 ./target/release/transcribe-lora extract --base base.gguf --tuned finetuned.gguf --rank 16 -o delta.gguf
 ./target/release/transcribe-lora convert adapter_model.safetensors --arch whisper -o adapter.gguf
 ./target/release/transcribe-lora new -m MODEL.gguf --rank 8 -o fresh.gguf
 ```
 
-Adapters use the llama.cpp layout (`<tensor>.lora_a`, `<tensor>.lora_b`, `adapter.lora.alpha`). Loading merges `W + strength * alpha/rank * B A` into the weights in memory, on any model family and backend, so inference costs nothing extra (quantized targets are widened to F32 for the merge; `transcribe-lora merge` + `transcribe-quantize` bakes it into a new file). Training runs on the CPU autodiff backend, with Adam, on the linears selected by `--targets` (default `attn\.(q|v)\.weight$`); trainable families: `whisper`, `qwen3_asr`, `funasr_nano`, `canary_qwen`, `moss`, and `granite`.
+Adapters use the llama.cpp layout (`<tensor>.lora_a`, `<tensor>.lora_b`, `adapter.lora.alpha`) and load on every family and backend. F32 targets are merged (`W + strength * alpha/rank * B A`); quantized and half targets keep their storage and integer kernels and run the low-rank branch next to them (QLoRA-style), so an adapter never widens Q8/Q4/F16 weights. `transcribe-lora merge` re-quantizes merged tensors to their original type by default.
+
+Training runs on the CPU autodiff backend with Adam, on the linears selected by `--targets` (default: the attention query/value projections, `attn[._](linear_)?(q|v|qkv|kv|qk_in|vg_in)\.weight$`); quantized bases stay quantized. The loss follows each family's decoding:
+
+| Loss | Families |
+|---|---|
+| Teacher-forced cross-entropy (decoder) | `whisper`, `qwen3_asr`, `funasr_nano`, `canary_qwen`, `moss`, `granite`, `voxtral`, `canary`, `cohere_asr`, `cohere_v2`, `moonshine`, `moonshine_streaming` |
+| CTC | `wav2vec2`, `medasr`, `sensevoice`, `granite_speech5_ctc`, `granite_speech_nar` (over the editor, EOS as blank), `parakeet`/`gigaam` CTC heads |
+| Transducer (TDT / RNN-T), host decoder frozen, encoder trained | `parakeet`, `gigaam` |
+
+Not trainable: `voxtral_realtime` (its targets are frame-aligned token streams), the VAD / turn / language-ID / diarization models (they need frame or speaker labels, or have no `FastLinear` layers); adapters still load on all of them.

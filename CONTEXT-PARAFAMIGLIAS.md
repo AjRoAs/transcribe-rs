@@ -46,7 +46,16 @@ Reglas:
   empaquetados para los kernels enteros), `override_tensor_f32` (sustituye un
   tensor en memoria; lo usa LoRA) y `GgufWriter` (escribe GGUF v3).
 - `src/lora.rs`: `LoraAdapter` (lee GGUF y PEFT safetensors, `save`),
-  `LoraPair::{delta, from_delta}` (SVD aleatorizada), `GgufFile::apply_lora`.
+  `LoraPair::{delta, from_delta}` (SVD aleatorizada), `GgufFile::apply_lora`
+  (F32: fusiona) y `apply_lora_unmerged` (cuantizados/half: pares pendientes;
+  `FastLinear::Cpu` los ejecuta como `HostLora` junto al kernel entero).
+- `transcribe-models/src/lora_train.rs`: `train_lora` (despacho por arch,
+  `TRAINABLE`), `LoraModel` (linears + loss), `PromptFamily` (familias sobre
+  `Qwen3Decoder`: piezas de prompt + targets), `target_xent` (CE),
+  `ctc_loss`/`ctc_nll_grad` (alfa-beta en host, sustituto `sum(logits*G)+c`),
+  `transducer_enc_grad` (TDT/RNNT sobre joint host congelado) y
+  `host_loss_surrogate`. `TRANSCRIBE_LORA_CHECK=1` compara targets con la
+  salida greedy del modelo (sus propias transcripciones deben dar 0 fallos).
 - `src/stream.rs`: `Streamer` (texto confirmado + tentativo) para cualquier
   `Session`; usa `Session::native_stream()` si el modelo hace streaming propio.
 - `src/prompting.rs` (`terms`, `fit_terms_and_context`, `check_plain_text`) y
