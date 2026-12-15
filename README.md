@@ -5,7 +5,7 @@ Pure-Rust port of [transcribe.cpp](https://github.com/handy-computer/transcribe.
 ## Workspace
 
 - `crates/transcribe-core` — GGUF reader & dequantizer (F32/F16/BF16, Q4–Q6_K), audio decoding (`symphonia`), mel/Kaldi frontends, tokenizers, CPU/GPU backend selection, `Session` / `StreamSession` traits.
-- `crates/transcribe-models` — All 25 model families plus `wav2vec2` (Hugging Face `Wav2Vec2ForCTC`; convert with `scripts/convert-wav2vec2.py`): (`whisper`, `parakeet`, `moonshine`, `moonshine_streaming`, `voxtral`, `voxtral_realtime`, `canary`, `canary_qwen`, `qwen3_asr`, `cohere`, `cohere_v2`, `granite`, `granite_nar`, `granite5_ctc`, `sensevoice`, `funasr_nano`, `gigaam`, `medasr`, `sava`, `sortformer`, `moss`, `nemotron3_diar`, `ecapa_tdnn`, `silero_vad`, `smart_turn`). See [docs/ASR-FAMILIES.md](docs/ASR-FAMILIES.md) for the full capability matrix and [docs/TECHNICAL-DEBT.md](docs/TECHNICAL-DEBT.md) for tracked implementation gaps.
+- `crates/transcribe-models` — All 25 model families plus `wav2vec2` (Hugging Face `Wav2Vec2ForCTC`; convert with `scripts/convert-wav2vec2.py`) and `omniasr` (Meta omniASR-LLM; `scripts/convert-omniasr.py`): (`whisper`, `parakeet`, `moonshine`, `moonshine_streaming`, `voxtral`, `voxtral_realtime`, `canary`, `canary_qwen`, `qwen3_asr`, `cohere`, `cohere_v2`, `granite`, `granite_nar`, `granite5_ctc`, `sensevoice`, `funasr_nano`, `gigaam`, `medasr`, `sava`, `sortformer`, `moss`, `nemotron3_diar`, `ecapa_tdnn`, `silero_vad`, `smart_turn`). See [docs/ASR-FAMILIES.md](docs/ASR-FAMILIES.md) for the full capability matrix and [docs/TECHNICAL-DEBT.md](docs/TECHNICAL-DEBT.md) for tracked implementation gaps.
 - `crates/transcribe-cli` — `transcribe` binary (`asr`, `stream`, `vad`, `diarize`, `langid`, `turn`, `devices`).
 - `crates/transcribe-tools` — `transcribe-bench`, `transcribe-quantize` (reference per-tensor policy) and `transcribe-lora` (create, inspect, convert, merge, train adapters).
 
@@ -43,7 +43,16 @@ python scripts/convert-wav2vec2.py path/to/hf-checkpoint-dir models/wav2vec2-bas
 
 Both layouts are covered and match PyTorch (`transformers`) on the tested clips: `facebook/wav2vec2-base-960h` (group-norm front end, post-LN) and `facebook/wav2vec2-large-960h-lv60-self` (layer-norm front end, pre-LN).
 
-**Meta omniASR CTC** (1,600+ languages) runs through the same family from its `Wav2Vec2ForCTC` conversions (e.g. `aadel4/omniASR-CTC-300M-v2`, `-1B`): character vocabulary with a space word delimiter, which the converter reads from `tokenizer_config.json`. `omniASR-CTC-300M-v2` matches `transformers` EXACT on 11 clips in 10 languages (`scripts/verify/oracle.py w2v`). Audio is processed in 30 s chunks. The converter folds the weight-normalized positional conv; it needs `numpy safetensors gguf` (and `torch` for `.bin` checkpoints).
+**Meta omniASR** (1,600+ languages), every size from the official `transformers` checkpoints (`hf-audio/omniasr-{ctc,llm}-{300m,1b,3b,7b}-v2`):
+
+```bash
+python scripts/convert-omniasr.py path/to/omniasr-llm-300m-v2 models/omniASR-LLM-300M-v2-F16.gguf --f16
+./target/release/transcribe asr -m models/omniASR-LLM-300M-v2-F16.gguf -l es audio.wav   # -l: ISO 639-1 (es) or omniASR code (spa_Latn); none = auto
+```
+
+- **CTC** (`omniasr-ctc-*`) converts to the `wav2vec2` family; so do the community `Wav2Vec2ForCTC` conversions (`aadel4/omniASR-CTC-*`, via `convert-wav2vec2.py`, which reads the space word delimiter from `tokenizer_config.json`). 300M-v2 matches `transformers` EXACT on 11 clips in 10 languages (`scripts/verify/oracle.py w2v`).
+- **LLM** (`omniasr-llm-*`) is the `omniasr` family: the same wav2vec2 encoder, a linear projector and a Llama decoder (the shared `Qwen3Decoder`), prompted `[audio] <extra_id_0> <|lang:xxx|> <s>`; per-character output, 30 s chunks decoded in lockstep, `--batch`, `--temperature`, LoRA training. `omniASR-LLM-300M-v2` matches `transformers` EXACT on the same 11 clips in 10 languages, language-agnostic prompt (`scripts/verify/oracle.py omni`).
+- Audio is processed in 30 s chunks. The converters need `numpy safetensors gguf` (and `torch` for `.bin` checkpoints).
 
 ## Newer open ASR models (Open ASR Leaderboard)
 

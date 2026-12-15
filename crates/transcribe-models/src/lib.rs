@@ -25,6 +25,7 @@ pub mod moonshine;
 pub mod moonshine_streaming;
 pub mod moss;
 pub mod nemotron3_diar;
+pub mod omniasr;
 pub mod parakeet;
 pub mod qwen3_asr;
 pub mod sava;
@@ -320,6 +321,7 @@ fn load_arch<B: Backend>(gguf: &GgufFile, arch: &str) -> Result<Box<dyn Session>
         "gigaam" => Ok(Box::new(gigaam::Gigaam::<B>::load(gguf, &device)?)),
         "medasr" => Ok(Box::new(medasr::MedAsr::<B>::load(gguf, &device)?)),
         "wav2vec2" => Ok(Box::new(wav2vec2::Wav2Vec2::<B>::load(gguf, &device)?)),
+        "omniasr" => Ok(Box::new(omniasr::OmniAsr::<B>::load(gguf, &device)?)),
         "sava" => Ok(Box::new(sava::Sava::<B>::load(gguf, &device)?)),
         "sortformer" => Ok(Box::new(sortformer::Sortformer::<B>::load(gguf, &device)?)),
         "moss" => Ok(Box::new(moss::Moss::<B>::load(gguf, &device)?)),

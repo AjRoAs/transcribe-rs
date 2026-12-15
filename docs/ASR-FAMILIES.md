@@ -26,6 +26,7 @@ All 20 ASR families run on CPU (`NdArray` + AVX2/AVX-512) and GPU (`wgpu` Vulkan
 | `medasr` | LASR-CTC Conformer (medical) | Word, Token | — | Fixed (EN) | Vocab (phrase boost) | — | — | Yes |
 | `moss` | Whisper-Med + VQAdaptor + LLM | Segment | — | Fixed | Prompt, Vocab* | Joint diarization, Abort, Spec (opt-in) | Yes | Yes |
 | `wav2vec2` *(Rust-only)* | CNN raw PCM + Transformer CTC (HF; also omniASR CTC) | Word, Token | — | Multi* (`-l`) | Vocab (phrase boost) | — | — | Yes |
+| `omniasr` *(Rust-only)* | wav2vec2 encoder + Llama decoder (omniASR-LLM) | Segment (30 s chunks) | — | 1,600+ (`-l` ISO 639-1 / `xxx_Xxxx`, auto) | — | — | Yes | Yes |
 
 `*` Depends on model-variant capability flags stored in the GGUF metadata.
 

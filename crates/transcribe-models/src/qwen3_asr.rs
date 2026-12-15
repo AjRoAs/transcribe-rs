@@ -73,11 +73,14 @@ pub(crate) struct DecVariant {
     pub head: Option<&'static str>,
     /// Sliding attention window (Mistral): a query at `p` sees keys `p-W+1..=p`.
     pub sliding_window: Option<usize>,
+    /// Ids `>= n` are never sampled (omniASR's language / control tokens,
+    /// which its generation config suppresses); `None` = the whole vocabulary.
+    pub sample_vocab: Option<usize>,
 }
 
 impl Default for DecVariant {
     fn default() -> Self {
-        Self { qk_norm: true, attn_scale: None, residual_mult: 1.0, logits_div: 1.0, head: None, sliding_window: None }
+        Self { qk_norm: true, attn_scale: None, residual_mult: 1.0, logits_div: 1.0, head: None, sliding_window: None, sample_vocab: None }
     }
 }
 
@@ -484,6 +487,11 @@ impl<B: Backend> Qwen3Decoder<B> {
         })
     }
 
+    /// Sampled vocabulary prefix ([`DecVariant::sample_vocab`]).
+    pub(crate) fn sample_vocab(&self) -> usize {
+        self.cfg.variant.sample_vocab.unwrap_or(self.cfg.vocab_size).min(self.cfg.vocab_size)
+    }
+
     /// Every linear of the blocks with its GGUF weight name (LoRA training).
     pub(crate) fn linears_mut(&mut self) -> Vec<(String, &mut crate::fast_linear::FastLinear<B>)> {
         let p = &self.layer_prefix;
@@ -772,6 +780,7 @@ impl<B: Backend> Qwen3Decoder<B> {
         device: &B::Device,
     ) -> Result<bool, SessionError> {
         let vocab = self.cfg.vocab_size;
+        let sv = self.sample_vocab();
         let k_spec = if temperature <= 0.0 && seqs.len() == 1 {
             spec_drafts.unwrap_or(0).min(16)
         } else {
@@ -799,11 +808,11 @@ impl<B: Backend> Qwen3Decoder<B> {
                 drafted += draft.len();
                 if draft.is_empty() {
                     let logits = self.forward_last_logits(x, s.pos, &mut s.kv, device)?;
-                    s.next = argmax_f32(&logits);
+                    s.next = argmax_f32(&logits[..sv]);
                     s.pos += 1;
                 } else {
                     let logits = self.forward_all_logits_scaled(x, s.pos, &mut s.kv, device, None)?;
-                    let predicted: Vec<i32> = logits.chunks_exact(vocab).map(argmax_f32).collect();
+                    let predicted: Vec<i32> = logits.chunks_exact(vocab).map(|r| argmax_f32(&r[..sv])).collect();
                     let mut n_accept = 0;
                     while n_accept < draft.len()
                         && predicted[n_accept] == draft[n_accept]
@@ -859,7 +868,7 @@ impl<B: Backend> Qwen3Decoder<B> {
                     let logits = self.forward_host_spans(host, &xs, &mut spans, None, false);
                     drop(spans);
                     for (j, &i) in live.iter().enumerate() {
-                        seqs[i].next = crate::sample_f32(&logits[j * vocab..(j + 1) * vocab], temperature, &mut rng);
+                        seqs[i].next = crate::sample_f32(&logits[j * vocab..j * vocab + sv], temperature, &mut rng);
                         seqs[i].pos += 1;
                     }
                 }
@@ -867,7 +876,7 @@ impl<B: Backend> Qwen3Decoder<B> {
                     for (j, &i) in live.iter().enumerate() {
                         let row = x.clone().slice([j..j + 1, 0..self.cfg.hidden]);
                         let s = &mut seqs[i];
-                        s.next = crate::sample_f32(&self.forward_last_logits(row, s.pos, &mut s.kv, device)?, temperature, &mut rng);
+                        s.next = crate::sample_f32(&self.forward_last_logits(row, s.pos, &mut s.kv, device)?[..sv], temperature, &mut rng);
                         s.pos += 1;
                     }
                 }

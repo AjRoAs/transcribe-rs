@@ -46,6 +46,9 @@ struct HParams {
     do_normalize: bool,
     sample_rate: usize,
     blank_id: i32,
+    /// Waveform normalization: `(x - mean) / sqrt(var + eps)`; 1e-7 for
+    /// `Wav2Vec2FeatureExtractor`, 1e-5 for omniASR's.
+    normalize_eps: f32,
     /// CTC word-separator piece: `|` (fairseq letter targets, the 960h
     /// checkpoints) or `" "` (omniASR's character vocabulary).
     word_delimiter: String,
@@ -77,6 +80,7 @@ impl HParams {
             do_normalize: g.get_bool("stt.wav2vec2.do_normalize").unwrap_or(true),
             sample_rate: u("stt.frontend.sample_rate")?,
             blank_id: req(g.get_i32("stt.wav2vec2.blank_id").or_else(|| g.get_u32("stt.wav2vec2.blank_id").map(|v| v as i32)), "blank_id")?,
+            normalize_eps: g.get_f32("stt.wav2vec2.normalize_eps").unwrap_or(NORMALIZE_EPS),
             word_delimiter: g.get_str("stt.wav2vec2.word_delimiter").filter(|s| !s.is_empty()).unwrap_or("|").to_string(),
         };
         let n = hp.conv_dim.len();
@@ -143,12 +147,22 @@ pub struct Wav2Vec2<B: Backend> {
     pos_b: Vec<Tensor<B, 1>>,
     enc_norm: Norm<B>,
     blocks: Vec<Block<B>>,
-    head: FastLinear<B>,
+    /// CTC head (`None` for an encoder feeding another model, e.g. omniASR-LLM).
+    head: Option<FastLinear<B>>,
     device: B::Device,
 }
 
 impl<B: Backend> Wav2Vec2<B> {
     pub fn load(g: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
+        let m = Self::load_encoder(g, device)?;
+        if m.head.is_none() {
+            return Err(SessionError::Other("wav2vec2: missing CTC head (head.weight)".into()));
+        }
+        Ok(m)
+    }
+
+    /// The encoder, plus the CTC head when the GGUF has one.
+    pub(crate) fn load_encoder(g: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
         let hp = HParams::from_gguf(g)?;
         let tokens: Vec<String> = req(g.get_string_array("tokenizer.ggml.tokens"), "tokenizer.ggml.tokens")?.into_iter().map(str::to_string).collect();
         let d = hp.hidden;
@@ -213,7 +227,7 @@ impl<B: Backend> Wav2Vec2<B> {
             pos_w,
             pos_b,
             enc_norm: Norm::load(g, "enc.norm", d, device)?,
-            head: lin("head", d, tokens.len())?,
+            head: if g.tensor("head.weight").is_some() { Some(lin("head", d, tokens.len())?) } else { None },
             blocks,
             conv,
             tokens,
@@ -224,13 +238,20 @@ impl<B: Backend> Wav2Vec2<B> {
 
     /// CTC logits `[T, vocab]` for up to `CHUNK_SECS` of audio.
     fn logits(&self, audio: &[f32]) -> Tensor<B, 2> {
+        let h = self.encode(audio);
+        self.head.as_ref().expect("wav2vec2: CTC head checked at load").forward(h)
+    }
+
+    /// Encoder output `[T, hidden]` (after the final layer norm) for up to
+    /// `CHUNK_SECS` of audio; 20 ms per frame.
+    pub(crate) fn encode(&self, audio: &[f32]) -> Tensor<B, 2> {
         let hp = &self.hp;
         let mut pcm = audio.to_vec();
         if hp.do_normalize && !pcm.is_empty() {
             let n = pcm.len() as f64;
             let mean = pcm.iter().map(|&v| v as f64).sum::<f64>() / n;
             let var = pcm.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
-            let inv = 1.0 / (var as f32 + NORMALIZE_EPS).sqrt();
+            let inv = 1.0 / (var as f32 + hp.normalize_eps).sqrt();
             pcm.iter_mut().for_each(|v| *v = (*v - mean as f32) * inv);
         }
         let len = pcm.len();
@@ -295,7 +316,12 @@ impl<B: Backend> Wav2Vec2<B> {
                 h = b.norm_ffn.layer(h + f, eps);
             }
         }
-        self.head.forward(h)
+        h
+    }
+
+    /// Encoder hidden size.
+    pub(crate) fn hidden(&self) -> usize {
+        self.hp.hidden
     }
 }
 
@@ -354,7 +380,9 @@ impl<B: Backend> Wav2Vec2<B> {
             out.push((p("ffn.fc1"), &mut b.fc1));
             out.push((p("ffn.fc2"), &mut b.fc2));
         }
-        out.push(("head.weight".to_string(), &mut self.head));
+        if let Some(h) = self.head.as_mut() {
+            out.push(("head.weight".to_string(), h));
+        }
         out
     }
 
