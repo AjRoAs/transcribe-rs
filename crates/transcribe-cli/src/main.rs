@@ -15,7 +15,7 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use transcribe_core::audio::Audio;
 use transcribe_core::backend::{self, BackendKind};
-use transcribe_core::session::{Feature, RunParams, Session, Task, TimestampKind, VadParams};
+use transcribe_core::session::{Feature, RunParams, Session, Task, TimestampKind, Toggle, TranscriptStyle, VadParams};
 use transcribe_core::stream::{StreamConfig, Streamer};
 use transcribe_models::{load_model_with, LoadOptions};
 
@@ -97,6 +97,41 @@ struct Cli {
     /// transcribe, translate or instruct (`--prompt` is then the instruction).
     #[arg(long, global = true, default_value = "transcribe")]
     task: String,
+
+    /// Output language of `--task translate` (canary, granite, voxtral).
+    #[arg(long, global = true)]
+    target_language: Option<String>,
+
+    /// (canary) punctuation and capitalization (the default).
+    #[arg(long, global = true, overrides_with = "no_pnc")]
+    pnc: bool,
+    /// (canary) lowercase, unpunctuated text.
+    #[arg(long, global = true, overrides_with = "pnc")]
+    no_pnc: bool,
+
+    /// (sensevoice, funasr-nano) inverse text normalization (default: on,
+    /// except fun-asr-nano).
+    #[arg(long, global = true, overrides_with = "no_itn")]
+    itn: bool,
+    /// (sensevoice, funasr-nano) spoken-form text.
+    #[arg(long, global = true, overrides_with = "itn")]
+    no_itn: bool,
+
+    /// (moss, granite-plus) speaker attribution: segments carry speaker ids.
+    #[arg(long, global = true, overrides_with = "no_diarize")]
+    diarize: bool,
+    /// No speaker attribution (the default).
+    #[arg(long, global = true, overrides_with = "diarize")]
+    no_diarize: bool,
+
+    /// (cohere_v2) transcript style: verbatim keeps fillers and repetitions,
+    /// clean removes them.
+    #[arg(long, global = true, value_parser = ["verbatim", "clean"])]
+    style: Option<String>,
+
+    /// Keep control tokens (language tags, <unk>, <|...|>) in the text.
+    #[arg(long, global = true)]
+    raw_tokens: bool,
 
     /// Long-form whisper: condition each window on the previous text.
     #[arg(long, global = true)]
@@ -464,6 +499,16 @@ fn main() {
         },
         max_tokens: cli.max_tokens,
         temperature: cli.temperature,
+        target_language: cli.target_language.clone(),
+        pnc: toggle(cli.pnc, cli.no_pnc),
+        itn: toggle(cli.itn, cli.no_itn),
+        diarize: toggle(cli.diarize, cli.no_diarize),
+        transcript_style: match cli.style.as_deref() {
+            Some("verbatim") => TranscriptStyle::Verbatim,
+            Some("clean") => TranscriptStyle::Clean,
+            _ => TranscriptStyle::Default,
+        },
+        keep_special_tags: cli.raw_tokens,
         ..Default::default()
     };
     let repeat = cli.repeat.max(1);
@@ -674,5 +719,14 @@ fn main() {
     }
     if n_fail > 0 {
         std::process::exit(1);
+    }
+}
+
+/// A `--x` / `--no-x` pair (the later one wins) as a run toggle.
+fn toggle(on: bool, off: bool) -> Toggle {
+    match (on, off) {
+        (true, _) => Toggle::On,
+        (_, true) => Toggle::Off,
+        _ => Toggle::Default,
     }
 }

@@ -31,6 +31,37 @@ pub enum TimestampKind {
     Token,
 }
 
+/// A per-run switch whose default is the model's (`transcribe_pnc_mode`,
+/// `transcribe_itn_mode`, `transcribe_diarize_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Toggle {
+    #[default]
+    Default,
+    Off,
+    On,
+}
+
+impl Toggle {
+    /// On/off, `default` when the caller left it to the model.
+    pub fn resolve(self, default: bool) -> bool {
+        match self {
+            Toggle::Default => default,
+            Toggle::Off => false,
+            Toggle::On => true,
+        }
+    }
+}
+
+/// Transcript style (`transcribe_transcript_style`), for models that take
+/// one (cohere_v2): verbatim keeps fillers and repetitions, clean drops them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TranscriptStyle {
+    #[default]
+    Default,
+    Verbatim,
+    Clean,
+}
+
 /// Per-run decoding options (mirrors `transcribe_run_params`).
 #[derive(Debug, Clone)]
 pub struct RunParams {
@@ -64,6 +95,19 @@ pub struct RunParams {
     /// Polled between decoder steps by families that support cancellation;
     /// returning true ends the run with [`SessionError::Aborted`].
     pub abort: Option<AbortHook>,
+    /// Punctuation and capitalization (canary).
+    pub pnc: Toggle,
+    /// Inverse text normalization (sensevoice, funasr_nano).
+    pub itn: Toggle,
+    /// Speaker attribution (moss, granite -plus). Off unless `On`, as the
+    /// library contract.
+    pub diarize: Toggle,
+    /// Output language of [`Task::Translate`] (canary, granite, voxtral).
+    pub target_language: Option<String>,
+    /// Keep control tokens (language tags, `<unk>`, sensevoice's
+    /// `<|...|>` tags) in the text instead of stripping them.
+    pub keep_special_tags: bool,
+    pub transcript_style: TranscriptStyle,
 }
 
 /// A cancellation callback (`transcribe_abort_callback`).
@@ -105,6 +149,12 @@ impl Default for RunParams {
             phrases: Vec::new(),
             spec_drafts: None,
             abort: None,
+            pnc: Toggle::Default,
+            itn: Toggle::Default,
+            diarize: Toggle::Default,
+            target_language: None,
+            keep_special_tags: false,
+            transcript_style: TranscriptStyle::Default,
         }
     }
 }
@@ -206,6 +256,9 @@ pub enum SessionError {
     UnknownArch(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
+    /// A run parameter the model cannot take as given.
+    #[error("invalid argument: {0}")]
+    InvalidArg(String),
     #[error("{0}")]
     Other(String),
     /// The abort callback fired; carries what was decoded until then (the

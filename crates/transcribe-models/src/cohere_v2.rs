@@ -1922,12 +1922,17 @@ impl<B: Backend> CohereV2<B> {
 /// Decoder prompt for `params` and the language it names (`auto` when none).
 fn build_prompt(hp: &HParams, params: &RunParams) -> Result<(Vec<i32>, String), SessionError> {
     let mut prompt = hp.prompt_prefix_ids.clone();
+    let style = match params.transcript_style {
+        transcribe_core::session::TranscriptStyle::Verbatim => "verbatim",
+        transcribe_core::session::TranscriptStyle::Clean => "clean",
+        transcribe_core::session::TranscriptStyle::Default => hp.prompt_default_style.as_str(),
+    };
     let style_id = hp
         .prompt_styles
         .iter()
-        .position(|s| s == &hp.prompt_default_style)
+        .position(|s| s == style)
         .map(|i| hp.prompt_style_ids[i])
-        .ok_or_else(|| SessionError::Other("cohere_v2: default style not found".into()))?;
+        .ok_or_else(|| SessionError::InvalidArg(format!("cohere_v2: transcript style \"{style}\" is not in the model's prompt")))?;
     prompt.push(style_id);
 
     let lang = match params.language.as_deref() {

@@ -804,6 +804,14 @@ impl<B: Backend> Session for Moss<B> {
                 let raw = self.tok.decode(&seq.generated);
                 let mut tr = match parse_diarized_transcript(&raw, audio_ms) {
                     Some((mut segments, full_text)) => {
+                        // The inline speaker tags are always parsed (for clean
+                        // text); attribution is kept only on request, as
+                        // transcribe.cpp apply_result_policy.
+                        if params.diarize != transcribe_core::session::Toggle::On {
+                            for s in &mut segments {
+                                s.speaker = None;
+                            }
+                        }
                         if matches!(params.timestamps, TimestampKind::None) {
                             for s in &mut segments {
                                 s.start = 0.0;

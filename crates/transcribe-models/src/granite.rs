@@ -18,7 +18,7 @@ use burn::tensor::{Int, Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
-    Feature, RunParams, Segment, Session, SessionError, Task, TimestampKind, Transcript, Word,
+    Feature, RunParams, Segment, Session, SessionError, Task, TimestampKind, Toggle, Transcript, Word,
 };
 use transcribe_core::tokenizer::Tokenizer;
 
@@ -460,6 +460,22 @@ fn precompute_pad_mask(ctx: usize, t_len: usize) -> Vec<f32> {
     mask
 }
 
+/// English name of a translation target as the 4.1 prompts spell it
+/// (transcribe.cpp granite_target_language_name); `None` when not offered.
+fn granite_target_language_name(code_or_name: &str) -> Option<&'static str> {
+    Some(match code_or_name.to_lowercase().as_str() {
+        "de" | "ger" | "deu" | "german" => "German",
+        "fr" | "fra" | "fre" | "french" => "French",
+        "es" | "spa" | "spanish" => "Spanish",
+        "pt" | "por" | "portuguese" => "Portuguese",
+        "ja" | "jpn" | "japanese" => "Japanese",
+        "it" | "ita" | "italian" => "Italian",
+        "zh" | "zh-cn" | "cmn" | "mandarin" | "chinese" => "Mandarin",
+        "en" | "eng" | "english" => "English",
+        _ => return None,
+    })
+}
+
 /// Parse `-plus` inline `[Speaker N]:` speaker attribution turns.
 pub fn split_speaker_turns(raw: &str) -> Option<(Vec<Segment>, String)> {
     let mut turns: Vec<(Option<String>, String)> = vec![(None, String::new())];
@@ -689,12 +705,28 @@ impl<B: Backend> Granite<B> {
         // Per-variant default instructions, verbatim from transcribe.cpp
         // (build_granite_affixes): 4.1-2b was trained on the punctuated form
         // and answers the generic one in lowercase without punctuation.
+        let word_ts = matches!(params.timestamps, TimestampKind::Word) && self.hparams.cap_word_timestamps;
+        // -plus speaker attribution (transcribe.cpp diarize_requested).
+        let diarize = self.hparams.cap_diarization && params.diarize == Toggle::On;
         let instruction = if let Some(ref p) = params.prompt {
             format!(" {p}")
         } else if params.task == Task::Translate {
-            "translate the speech to English.".to_string()
-        } else if matches!(params.timestamps, TimestampKind::Word) && self.hparams.cap_word_timestamps {
+            let target = params.target_language.as_deref().filter(|t| !t.is_empty()).ok_or_else(|| {
+                SessionError::InvalidArg("granite: translate task requires a target language".into())
+            })?;
+            let name = granite_target_language_name(target).ok_or_else(|| {
+                SessionError::InvalidArg(format!("granite: target_language '{target}' is not advertised"))
+            })?;
+            format!("translate the speech to {name}.")
+        } else if word_ts {
+            if diarize {
+                return Err(SessionError::InvalidArg(
+                    "granite: diarize=ON and timestamps=word are mutually exclusive tasks; request one or the other".into(),
+                ));
+            }
             " can you transcribe the speech into a written format with word-level timestamps?".to_string()
+        } else if diarize {
+            " Speaker attribution: Transcribe and denote who is speaking by adding [Speaker 1]: and [Speaker 2]: tags before speaker turns.".to_string()
         } else if self.hparams.variant == "granite-speech-4.1-2b" {
             "transcribe the speech with proper punctuation and capitalization.".to_string()
         } else if is_plus {
@@ -705,7 +737,7 @@ impl<B: Backend> Granite<B> {
         // Vocabulary as IBM's keyword-list biasing: " Keywords: a, b" after
         // the instruction, for plain transcription (and translation on 4.1).
         let terms = transcribe_core::prompting::terms(&params.phrases);
-        let plain_asr = params.prompt.is_none() && params.task != Task::Translate && !matches!(params.timestamps, TimestampKind::Word);
+        let plain_asr = params.prompt.is_none() && params.task != Task::Translate && !word_ts && !diarize;
         let translate_ok = params.prompt.is_none() && params.task == Task::Translate && self.hparams.variant == "granite-speech-4.1-2b";
         let instruction = if terms.is_empty() {
             instruction

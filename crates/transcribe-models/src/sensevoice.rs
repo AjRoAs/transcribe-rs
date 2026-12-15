@@ -497,7 +497,7 @@ impl<B: Backend> SenseVoice<B> {
 
     /// CTC logits `[4 + T_lfr, vocab]`: the language / event+emotion / ITN
     /// prefix rows, then the audio frames.
-    fn logits(&self, audio: &[f32], language: Option<&str>) -> Result<Tensor<B, 2>, SessionError> {
+    fn logits(&self, audio: &[f32], language: Option<&str>, itn: bool) -> Result<Tensor<B, 2>, SessionError> {
         let (feats, t_lfr) = self.frontend.compute(audio);
         if t_lfr == 0 {
             return Err(SessionError::Other("sensevoice: input too short for kaldi fbank".into()));
@@ -506,9 +506,8 @@ impl<B: Backend> SenseVoice<B> {
         let d_model = self.hp.enc_d_model;
         let t_full = t_lfr + 4;
         let lid_idx = self.resolve_lid_idx(language);
-        // Default ITN ON (matches C++ `TRANSCRIBE_ITN_MODE_DEFAULT -> true`).
-        let textnorm_idx = self.hp.prefix_withitn;
-        let _ = self.hp.prefix_woitn;
+        // ITN defaults to on (transcribe.cpp `TRANSCRIBE_ITN_MODE_DEFAULT -> true`).
+        let textnorm_idx = if itn { self.hp.prefix_withitn } else { self.hp.prefix_woitn };
 
         // Prepend [lid(1), event_emo(2: rows 1, 2), textnorm(1)] to features.
         let mut input = Vec::with_capacity(t_full * d_in);
@@ -581,7 +580,7 @@ impl crate::lora_train::LoraModel<crate::qlora::Ad> for SenseVoiceTrainer {
 
     fn loss(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
         let m = &self.m;
-        let logits = m.logits(audio, language)?;
+        let logits = m.logits(audio, language, true)?;
         let [t, vocab] = logits.dims();
         let path = greedy_ctc_collapse(&crate::host_vec(&logits), t, vocab);
         let mut targets: Vec<i32> = path.iter().copied().take_while(|&id| m.tok.is_control(id)).collect();
@@ -711,7 +710,7 @@ impl<B: Backend> Session for SenseVoice<B> {
             return Err(SessionError::Other("sensevoice: empty audio".into()));
         }
         let t0 = Instant::now();
-        let logits = self.logits(audio, params.language.as_deref())?;
+        let logits = self.logits(audio, params.language.as_deref(), params.itn.resolve(true))?;
         if params.aborted() {
             return Err(SessionError::aborted_empty());
         }
@@ -750,7 +749,8 @@ impl<B: Backend> Session for SenseVoice<B> {
                     .copied()
                     .filter(|&(id, _)| !self.tok.is_control(id))
                     .collect();
-                let text_ids: Vec<i32> = text_frames.iter().map(|&(id, _)| id).collect();
+                // keep_special_tags: the text keeps the <|lang|><|emo|>... tags.
+                let text_ids: Vec<i32> = if params.keep_special_tags { token_frames.iter() } else { text_frames.iter() }.map(|&(id, _)| id).collect();
                 let raw = if text_ids.is_empty() {
                     String::new()
                 } else {

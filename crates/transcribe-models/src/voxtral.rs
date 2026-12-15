@@ -658,7 +658,7 @@ impl<B: Backend> Voxtral<B> {
         let instruction = match params.task {
             Task::Translate => Some(format!(
                 "Translate this to {}.",
-                lang_name_for(params.language.as_deref())
+                lang_name_for(params.target_language.as_deref())
             )),
             Task::Instruct => params.prompt.clone(),
             Task::Transcribe => None,

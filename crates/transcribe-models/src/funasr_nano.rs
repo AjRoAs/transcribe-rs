@@ -179,6 +179,11 @@ pub struct FunasrNano<B: Backend> {
     tp_norm_b: Tensor<B, 1>,
     adaptor: Adaptor<B>,
     decoder: Qwen3Decoder<B>,
+    /// ITN when the run leaves it to the model: on for the MLT variant
+    /// (with it off it emits lowercase unpunctuated text), off for Nano
+    /// (already cased and punctuated; ITN on can render English all caps),
+    /// as transcribe.cpp resolve_use_itn.
+    default_itn: bool,
 }
 
 impl<B: Backend> FunasrNano<B> {
@@ -337,6 +342,7 @@ impl<B: Backend> FunasrNano<B> {
         let decoder = Qwen3Decoder::load(gguf, dec_cfg, "dec.layers", device)?;
 
         Ok(FunasrNano {
+            default_itn: gguf.get_str("stt.variant") == Some("fun-asr-mlt-nano-2512"),
             device: device.clone(),
             hp,
             tok,
@@ -490,7 +496,7 @@ impl<B: Backend> FunasrNano<B> {
                 let audio_emb = adaptor_out.slice([0..fake_len, 0..self.hp.adaptor_llm_dim]);
 
                 let prompt_text =
-                    build_funasr_prompt_text(&params.phrases, params.language.as_deref(), true);
+                    build_funasr_prompt_text(&params.phrases, params.language.as_deref(), params.itn.resolve(self.default_itn));
                 let seg_a = format!(
                     "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n{prompt_text}"
                 );

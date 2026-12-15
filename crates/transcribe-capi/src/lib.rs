@@ -186,6 +186,7 @@ fn status_of(e: &SessionError) -> transcribe_status {
         SessionError::Aborted(_) => TRANSCRIBE_ERR_ABORTED,
         SessionError::Gguf(_) => TRANSCRIBE_ERR_GGUF,
         SessionError::UnknownArch(_) => TRANSCRIBE_ERR_UNSUPPORTED_ARCH,
+        SessionError::InvalidArg(_) => TRANSCRIBE_ERR_INVALID_ARG,
         SessionError::Unsupported(m) => {
             let m = m.to_ascii_lowercase();
             if m.contains("language") {

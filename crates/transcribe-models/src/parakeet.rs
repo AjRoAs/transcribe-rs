@@ -2061,9 +2061,11 @@ impl<B: Backend> Parakeet<B> {
 
     fn build_transcript(&self, tokens: &[TdtToken], params: &RunParams, time_offset_s: f64) -> Transcript {
         let frame_s = self.hp.frame_seconds();
-        let tokens: Vec<&TdtToken> = tokens.iter().filter(|t| self.is_public(t.id)).collect();
+        // keep_special_tags: language tags and <unk> stay in the result.
+        let keep = params.keep_special_tags;
+        let tokens: Vec<&TdtToken> = tokens.iter().filter(|t| keep || self.is_public(t.id)).collect();
         let ids: Vec<i32> = tokens.iter().map(|t| t.id).collect();
-        let text = self.public_text(&ids);
+        let text = if keep { self.tok.decode(&ids).trim().to_string() } else { self.public_text(&ids) };
 
         let mut words = Vec::new();
         if !matches!(params.timestamps, TimestampKind::None) {
@@ -2336,7 +2338,9 @@ impl<B: Backend> Session for Parakeet<B> {
             Feature::Timestamps => true,
             Feature::Prompting => self.hp.has_prompt,
             Feature::Streaming => self.hp.cap_streaming,
-            Feature::Diarization => self.hp.has_spk_kernel || self.hp.cap_diarizer_embedded,
+            // Multitalker decoding (per-speaker runs driven by the embedded
+            // diarizer, transcribe.cpp run_multitalker) is not ported.
+            Feature::Diarization => false,
             Feature::Pnc => self.hp.cap_pnc,
             Feature::Itn => self.hp.cap_itn,
             Feature::Vocabulary => self.decoder.head_kind != HeadKind::Ctc,

@@ -1223,7 +1223,12 @@ impl<B: Backend> Canary<B> {
     fn build_prompt(&self, params: &RunParams) -> Result<Vec<i32>, SessionError> {
         let src_lang = params.language.as_deref().unwrap_or("en");
         let is_translate = params.task == Task::Translate;
-        let tgt_lang = src_lang;
+        // transcribe.cpp canary_target_language: the target language only
+        // under translation, otherwise the source.
+        let tgt_lang = match params.target_language.as_deref() {
+            Some(t) if is_translate => t,
+            _ => src_lang,
+        };
         let src_id = self.find_lang_id(src_lang).ok_or_else(|| {
             SessionError::Unsupported(format!("canary: unsupported language '{src_lang}'"))
         })?;
@@ -1238,7 +1243,7 @@ impl<B: Backend> Canary<B> {
                 )));
             }
         }
-        let pnc = true;
+        let pnc = params.pnc.resolve(true);
         if self.hp.prompt_format == "canary2" {
             let emo_id = self
                 .tok
@@ -1446,7 +1451,7 @@ impl<B: Backend> Session for Canary<B> {
 
                 let clean_ids: Vec<i32> = generated
                     .into_iter()
-                    .filter(|&id| !self.tok.is_strippable_special(id))
+                    .filter(|&id| params.keep_special_tags || !self.tok.is_strippable_special(id))
                     .collect();
                 let text = self.tok.decode(&clean_ids).trim().to_string();
                 let duration = audio.len() as f64 / self.hp.fe_sample_rate as f64;
@@ -1576,7 +1581,7 @@ impl<B: Backend> Session for Canary<B> {
                     return r.expect("error kept for a failed clip");
                 }
                 let s = seqs.next().expect("one sequence per prepared clip");
-                let clean: Vec<i32> = s.generated.iter().copied().filter(|&id| !self.tok.is_strippable_special(id)).collect();
+                let clean: Vec<i32> = s.generated.iter().copied().filter(|&id| params.keep_special_tags || !self.tok.is_strippable_special(id)).collect();
                 let text = self.tok.decode(&clean).trim().to_string();
                 let mut tr = Transcript::new(text.clone());
                 tr.language = Some(params.language.clone().unwrap_or_else(|| "en".into()));
