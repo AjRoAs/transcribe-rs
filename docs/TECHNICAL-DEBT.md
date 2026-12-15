@@ -13,6 +13,7 @@ All 25/25 `transcribe.cpp` families plus `wav2vec2` and `omniasr` (Rust-only) ar
 Found by the side-by-side audit in [COMPARISON.md](COMPARISON.md):
 
 - **`parakeet` multitalker:** only the offline replay is ported (C++ `TRANSCRIBE_MULTITALKER_OFFLINE=1`; verified word-for-word incl. times on `multitalker-2spk-mix.wav`). The C++ default streams the per-speaker passes chunk by chunk; that live path is not ported.
+- **`granite` -plus diarization parity:** on `multitalker-2spk-mix.wav` (F16 and Q8_0) every turn matches transcribe.cpp except the casing/comma of the first one (`and so my fellow americans` vs `And so my fellow Americans,`): greedy step 5 is a near-tie (logit 23.67 vs 23.28), so the difference is F16 accumulation noise rather than prompt or logic. Plain transcription and the transcript prefix match exactly.
 - **Batched encoder:** `parakeet`, `gigaam`, `medasr`, `sensevoice`, `granite5_ctc`, `moonshine_streaming` and `voxtral_realtime` have a C++ `run_batch` hook; here `run_batch` runs their clips one by one (same results, lower throughput).
 
 ## C API
