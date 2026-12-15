@@ -13,7 +13,8 @@ use crate::fast_linear::FastLinear;
 use crate::fast_ops::Mm;
 use std::f32::consts::LN_10;
 
-use burn::tensor::activation::{relu, sigmoid};
+use burn::tensor::activation::relu;
+use crate::fast_ops::sigmoid;
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::{conv1d, conv2d};
@@ -23,8 +24,8 @@ use burn::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::{GgufError, GgufFile, MetaValue};
 use transcribe_core::session::{
-    Feature, RunParams, Segment, Session, SessionError, StreamSession, TimestampKind, Transcript,
-    Word,
+    Feature, RunParams, Segment, Session, SessionError, StreamSession, TimestampKind, Toggle,
+    Transcript, Word,
 };
 use transcribe_core::phrase_boost::{self, PhraseBoost};
 use transcribe_core::tokenizer::Tokenizer;
@@ -888,7 +889,7 @@ fn rel_shift<B: Backend>(
             .slice([0..n_heads, 0..t_q, 0..t_kv]);
         return y;
     }
-    let raw = bd_raw.to_data().to_vec::<f32>().unwrap();
+    let raw = crate::host_vec(&bd_raw);
     let mut out = vec![0.0f32; n_heads * t_q * t_kv];
     for h in 0..n_heads {
         let h_in = h * t_q * pos_len;
@@ -1387,7 +1388,35 @@ pub struct Parakeet<B: Backend> {
     /// Buffered streaming window `(left_samples, chunk_samples, right_samples)`.
     stream_buffered_samples: Option<(usize, usize, usize)>,
     stream_buffered_pos: usize,
+    /// Multitalker bundle: the embedded streaming Sortformer
+    /// (`stt.parakeet.diarizer.embedded`, tensors under its prefix).
+    diar: Option<crate::sortformer::Sortformer<B>>,
 }
+
+/// One multitalker speaker pass: the target speaker's supervision.
+struct MtPass {
+    /// Target speaker's per-diar-frame activity (kernel mask).
+    spk: Vec<f32>,
+    /// Union of the other active speakers, binarized (background mask).
+    bg: Vec<f32>,
+    /// Encoder frames of the chunks this speaker is active in (chunk gating).
+    keep: Vec<usize>,
+}
+
+/// NeMo `solve_length_mismatch`: pad left with `default` when `src` is
+/// short, keep its last `t` frames when long.
+fn align_supervision(src: &[f32], t: usize, default: f32) -> Vec<f32> {
+    if src.len() >= t {
+        src[src.len() - t..].to_vec()
+    } else {
+        let mut v = vec![default; t - src.len()];
+        v.extend_from_slice(src);
+        v
+    }
+}
+
+/// Per-frame activity above which a speaker counts as speaking.
+const MT_ACTIVE: f32 = 0.5;
 
 impl<B: Backend> Parakeet<B> {
     pub fn load(gguf: &GgufFile, device: &B::Device) -> Result<Self, SessionError> {
@@ -1624,6 +1653,16 @@ impl<B: Backend> Parakeet<B> {
             }
         };
 
+        let diar = if gguf.get_bool("stt.parakeet.diarizer.embedded").unwrap_or(false) {
+            if !hp.has_spk_kernel {
+                return Err(SessionError::Other("parakeet: embedded diarizer without speaker kernels".into()));
+            }
+            let prefix = gguf.get_str("stt.parakeet.diarizer.tensor_prefix").unwrap_or("sortformer.");
+            Some(crate::sortformer::Sortformer::load(&gguf.subset(prefix), device)?)
+        } else {
+            None
+        };
+
         Ok(Parakeet {
             device: device.clone(),
             hp,
@@ -1640,6 +1679,7 @@ impl<B: Backend> Parakeet<B> {
             stream_language: None,
             stream_buffered_samples: None,
             stream_buffered_pos: 0,
+            diar,
         })
     }
 
@@ -1694,6 +1734,27 @@ impl<B: Backend> Parakeet<B> {
             out = out * (self.hp.enc_d_model as f32).sqrt();
         }
         out
+    }
+
+    /// Multitalker injection (NeMo `mask_with_speaker_targets`): the speaker
+    /// kernel sees `x * spk`, the background kernel `x' * bg` on the updated
+    /// `x'`; masks are per encoder frame.
+    fn apply_spk_kernels_masked(&self, mut x: Tensor<B, 2>, spk: &[f32], bg: &[f32]) -> Tensor<B, 2> {
+        let t = x.dims()[0];
+        let col = |m: &[f32]| Tensor::<B, 2>::from_data(TensorData::new(m.to_vec(), [t, 1]), &self.device);
+        let (m_spk, m_bg) = (col(spk), col(bg));
+        for k in &self.spk_kernels {
+            if k.layer != 0 {
+                continue;
+            }
+            let h = relu(linear_2d(x.clone() * m_spk.clone(), &k.spk.lin0_w_t, Some(&k.spk.lin0_b)));
+            x = x.clone() + linear_2d(h, &k.spk.lin3_w_t, Some(&k.spk.lin3_b));
+            if let Some(bg) = &k.bg {
+                let hb = relu(linear_2d(x.clone() * m_bg.clone(), &bg.lin0_w_t, Some(&bg.lin0_b)));
+                x = x.clone() + linear_2d(hb, &bg.lin3_w_t, Some(&bg.lin3_b));
+            }
+        }
+        x
     }
 
     fn apply_spk_kernels(&self, mut x: Tensor<B, 2>) -> Tensor<B, 2> {
@@ -1807,25 +1868,15 @@ impl<B: Backend> Parakeet<B> {
                 ((k_sz - 1) / 2, (k_sz - 1) / 2)
             };
 
-            let dw_in_2d = glu.transpose();
             let padded_2d = if let Some(tm_cache) = cache_tm.as_deref_mut() {
+                let dw_in_2d = glu.transpose();
                 let full = Tensor::cat(vec![tm_cache.clone(), dw_in_2d.clone()], 1);
                 let [_, full_t] = full.dims();
                 let keep = k_sz - 1;
                 *tm_cache = full.clone().slice([0..d_model, (full_t - keep)..full_t]);
                 full
-            } else if pad_l > 0 || pad_r > 0 {
-                let mut parts = Vec::new();
-                if pad_l > 0 {
-                    parts.push(Tensor::zeros([d_model, pad_l], &self.device));
-                }
-                parts.push(dw_in_2d);
-                if pad_r > 0 {
-                    parts.push(Tensor::zeros([d_model, pad_r], &self.device));
-                }
-                Tensor::cat(parts, 1)
             } else {
-                dw_in_2d
+                crate::transpose_pad_cols(glu, pad_l, pad_r)
             };
 
             let dw_opt = ConvOptions::new([1], [0], [1], d_model);
@@ -1914,18 +1965,43 @@ impl<B: Backend> Parakeet<B> {
         let pad = (self.hp.vad_context_kernel - 1) / 2;
         let h = silu(conv1d(h, vad.ctx_w.clone(), Some(vad.ctx_b.clone()), ConvOptions::new([1], [pad], [1], 1)));
         let out = sigmoid(conv1d(h, vad.out_w.clone(), Some(vad.out_b.clone()), ConvOptions::new([1], [0], [1], 1)));
-        Some(out.to_data().to_vec::<f32>().unwrap())
+        Some(crate::host_vec(&out))
     }
 
     /// Encoder output `[t_enc, d_model]` of a whole clip (`None` when it
     /// yields no frames).
     fn encode_tensor(&self, pcm: &[f32], language: Option<&str>) -> Result<Option<Tensor<B, 2>>, SessionError> {
+        self.encode_tensor_mt(pcm, language, None)
+    }
+
+    /// [`Self::encode_tensor`] under multitalker supervision: the pre-encode
+    /// output is gathered to the speaker's kept frames (chunk gating, after
+    /// xscaling) and the layer-0 kernels take its masks.
+    fn encode_tensor_mt(&self, pcm: &[f32], language: Option<&str>, mt: Option<&MtPass>) -> Result<Option<Tensor<B, 2>>, SessionError> {
         let mel_res = self.mel.compute(pcm, None);
         if mel_res.n_frames == 0 {
             return Ok(None);
         }
         let mut x = self.run_pre_encode(&mel_res.mel, mel_res.n_mels, mel_res.n_frames);
-        x = self.apply_spk_kernels(x);
+        x = match mt {
+            None => self.apply_spk_kernels(x),
+            Some(mt) => {
+                let t_full = x.dims()[0];
+                let spk = align_supervision(&mt.spk, t_full, 1.0);
+                let bg = align_supervision(&mt.bg, t_full, 0.0);
+                let keep: Vec<usize> = mt.keep.iter().copied().filter(|&i| i < t_full).collect();
+                if keep.is_empty() {
+                    return Ok(None);
+                }
+                let idx = Tensor::<B, 1, burn::tensor::Int>::from_data(
+                    TensorData::new(keep.iter().map(|&i| i as i64).collect::<Vec<_>>(), [keep.len()]),
+                    &self.device,
+                );
+                let gs: Vec<f32> = keep.iter().map(|&i| spk[i]).collect();
+                let gb: Vec<f32> = keep.iter().map(|&i| bg[i]).collect();
+                self.apply_spk_kernels_masked(x.select(0, idx), &gs, &gb)
+            }
+        };
         let [t_enc, d_model] = x.dims();
         if t_enc == 0 {
             return Ok(None);
@@ -1966,10 +2042,168 @@ impl<B: Backend> Parakeet<B> {
     }
 
     fn encode_offline(&self, pcm: &[f32], language: Option<&str>) -> Result<(Vec<f32>, usize), SessionError> {
-        Ok(match self.encode_tensor(pcm, language)? {
+        self.encode_offline_mt(pcm, language, None)
+    }
+
+    /// Multitalker transcription of a bundle GGUF (transcribe.cpp
+    /// `run_multitalker`, offline replay, kernel mode):
+    /// 1. the embedded Sortformer streams over the clip at the ASR chunk
+    ///    cadence (14 diar frames at [70,13], spkcache/fifo/period 188);
+    /// 2. speakers whose activity exceeds 0.5 anywhere are active;
+    /// 3. one encoder + decoder pass per active speaker, gated to the chunks
+    ///    where its activity over the last two chunks exceeds 0.5, with its
+    ///    activity as the layer-0 kernel mask and the other active speakers
+    ///    as the background mask; times are mapped back through the kept
+    ///    frames;
+    /// 4. the speakers' segments merge in start order, tagged `Speaker N`.
+    fn run_multitalker(&self, audio: &[f32], params: &RunParams, boost: Option<&PhraseBoost>) -> Result<Transcript, SessionError> {
+        let t0 = std::time::Instant::now();
+        let diar = self.diar.as_ref().expect("multitalker needs the embedded diarizer");
+        let dhp = diar.hparams();
+        let mut p = crate::sortformer::SortformerStreamParams::resolve(dhp, 0);
+        let right = self.hp.enc_att_context_right.max(0) as usize;
+        p.chunk_len = right + 1;
+        p.chunk_left_context = 0;
+        p.chunk_right_context = 0;
+        p.spkcache_len = 188;
+        p.fifo_len = 188;
+        p.spkcache_update_period = 188;
+        p.feat_first_chunk = self.hp.enc_stream_sampling_frames_first + self.hp.enc_subsampling_factor * right;
+        p.feat_cache = self.hp.enc_stream_pre_encode_cache_size;
+        p.drop_pre_encode = self.hp.enc_stream_drop_extra_pre_encoded;
+        let (probs, t_diar, aborted) = diar.activity(audio, &p, params.abort.as_ref());
+        if aborted {
+            return Err(SessionError::Aborted(Box::new(Transcript::new(String::new()))));
+        }
+        let n_spk = dhp.max_speakers;
+        let act = |t: usize, s: usize| probs[t * n_spk + s];
+        let frame_ms = 1000.0 * dhp.frame_hop as f64 / dhp.fe_sample_rate as f64;
+
+        let active: Vec<usize> = (0..n_spk).filter(|&s| (0..t_diar).any(|t| act(t, s) > MT_ACTIVE)).collect();
+
+        // Decode at token resolution; the merged result is elided to the request.
+        let fine = RunParams { timestamps: TimestampKind::Token, ..params.clone() };
+        let chunk = p.chunk_len;
+        let n_chunks = t_diar.div_ceil(chunk);
+        let mut per_spk: Vec<(usize, Transcript)> = Vec::new();
+        let mut n_tokens = 0usize;
+        let mut was_aborted = false;
+        for &s in &active {
+            if params.aborted() {
+                was_aborted = true;
+                break;
+            }
+            let spk: Vec<f32> = (0..t_diar).map(|t| act(t, s)).collect();
+            let bg: Vec<f32> = (0..t_diar)
+                .map(|t| if active.iter().any(|&o| o != s && act(t, o) > MT_ACTIVE) { 1.0 } else { 0.0 })
+                .collect();
+            // Chunk gating (reference cache_gating, buffer of 2 chunks); the
+            // last chunk keeps one extra frame for the encoder length that can
+            // trail the diar frame count.
+            let mut keep = Vec::with_capacity(t_diar + 1);
+            for k in 0..n_chunks {
+                let end = ((k + 1) * chunk).min(t_diar);
+                let begin = k.saturating_sub(1) * chunk;
+                if (begin..end).any(|t| spk[t] > MT_ACTIVE) {
+                    let enc_end = if k + 1 == n_chunks { end + 1 } else { end };
+                    keep.extend(k * chunk..enc_end);
+                }
+            }
+            if keep.is_empty() {
+                continue;
+            }
+            let pass = MtPass { spk, bg, keep };
+            let (enc_out, t_enc) = self.encode_offline_mt(audio, params.language.as_deref(), Some(&pass))?;
+            let toks = self.decode_encoder_out(&enc_out, t_enc, boost)?;
+            n_tokens += toks.len();
+            let mut tr = self.build_transcript(&toks, &fine, 0.0);
+            // Gathered timeline -> clip time through the kept frames.
+            let keep = &pass.keep;
+            let to_ms = |t: f64| (t * 1000.0).round() as i64;
+            let f_ms = frame_ms as i64;
+            let remap0 = |t: f64| {
+                let f = ((to_ms(t).max(0) / f_ms) as usize).min(keep.len() - 1);
+                (keep[f] as i64 * f_ms) as f64 / 1000.0
+            };
+            let remap1 = |t: f64| {
+                let f = (((to_ms(t) - 1).max(0) / f_ms) as usize).min(keep.len() - 1);
+                ((keep[f] as i64 + 1) * f_ms) as f64 / 1000.0
+            };
+            for seg in &mut tr.segments {
+                seg.start = remap0(seg.start);
+                seg.end = remap1(seg.end);
+                seg.speaker = Some(format!("Speaker {}", s + 1));
+                for w in &mut seg.words {
+                    w.start = remap0(w.start);
+                    w.end = remap1(w.end);
+                }
+            }
+            for tk in &mut tr.tokens {
+                tk.start = remap0(tk.start);
+                tk.end = remap1(tk.end);
+            }
+            per_spk.push((s, tr));
+        }
+
+        // Merge: segments in start order; tokens follow their segment.
+        let mut order: Vec<(usize, usize)> = Vec::new(); // (speaker pass, segment)
+        for (i, (_, tr)) in per_spk.iter().enumerate() {
+            order.extend((0..tr.segments.len()).map(|j| (i, j)));
+        }
+        order.sort_by(|a, b| {
+            let sa = per_spk[a.0].1.segments[a.1].start;
+            let sb = per_spk[b.0].1.segments[b.1].start;
+            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut out = Transcript::new(String::new());
+        let mut texts = Vec::new();
+        let mut raws = Vec::new();
+        for (new_idx, &(i, j)) in order.iter().enumerate() {
+            let tr = &per_spk[i].1;
+            let seg = tr.segments[j].clone();
+            if !seg.text.is_empty() {
+                texts.push(seg.text.clone());
+            }
+            if j == 0 {
+                raws.extend(tr.raw_text.clone().filter(|r| !r.is_empty()));
+            }
+            out.tokens.extend(tr.tokens.iter().filter(|t| t.seg_index == Some(j)).cloned().map(|mut t| {
+                t.seg_index = Some(new_idx);
+                t
+            }));
+            out.segments.push(seg);
+        }
+        out.text = texts.join(" ");
+        out.raw_text = Some(raws.join(" "));
+        out.language = params.language.clone();
+        match params.timestamps {
+            TimestampKind::None => {
+                out.tokens.clear();
+                for s in &mut out.segments {
+                    s.words.clear();
+                    s.start = 0.0;
+                    s.end = 0.0;
+                }
+            }
+            TimestampKind::Segment => {
+                out.tokens.clear();
+                out.segments.iter_mut().for_each(|s| s.words.clear());
+            }
+            TimestampKind::Word => out.tokens.clear(),
+            TimestampKind::Token | TimestampKind::Auto => {}
+        }
+        out.decode_secs = t0.elapsed().as_secs_f64();
+        if out.decode_secs > 0.0 {
+            out.tokens_per_second = n_tokens as f64 / out.decode_secs;
+        }
+        transcribe_core::session::partial(Ok(out), was_aborted)
+    }
+
+    fn encode_offline_mt(&self, pcm: &[f32], language: Option<&str>, mt: Option<&MtPass>) -> Result<(Vec<f32>, usize), SessionError> {
+        Ok(match self.encode_tensor_mt(pcm, language, mt)? {
             Some(x) => {
                 let t_enc = x.dims()[0];
-                (x.to_data().to_vec::<f32>().unwrap(), t_enc)
+                (crate::host_vec(&x), t_enc)
             }
             None => (Vec::new(), 0),
         })
@@ -2265,7 +2499,7 @@ impl<B: Backend> Parakeet<B> {
         st.valid_cache_len = (st.valid_cache_len + t_q_new).min(t_cache);
 
         x = self.apply_prompt_mlp(x, self.stream_language.as_deref());
-        let enc_vec = x.to_data().to_vec::<f32>().unwrap();
+        let enc_vec = crate::host_vec(&x);
 
         let prev_len = st.emitted_tokens.len();
         if self.decoder.head_kind == HeadKind::Rnnt {
@@ -2506,9 +2740,9 @@ impl<B: Backend> Session for Parakeet<B> {
             Feature::Timestamps => true,
             Feature::Prompting => self.hp.has_prompt,
             Feature::Streaming => self.hp.cap_streaming,
-            // Multitalker decoding (per-speaker runs driven by the embedded
-            // diarizer, transcribe.cpp run_multitalker) is not ported.
-            Feature::Diarization => false,
+            // Multitalker bundles: per-speaker passes driven by the
+            // embedded diarizer (`--diarize`).
+            Feature::Diarization => self.diar.is_some(),
             Feature::Pnc => self.hp.cap_pnc,
             Feature::Itn => self.hp.cap_itn,
             Feature::Vocabulary => self.decoder.head_kind != HeadKind::Ctc,
@@ -2521,6 +2755,9 @@ impl<B: Backend> Session for Parakeet<B> {
             return Ok(Transcript::new(String::new()));
         }
         let boost = self.vocabulary_boost(&params.phrases);
+        if params.diarize == Toggle::On && self.diar.is_some() {
+            return self.run_multitalker(audio, params, boost.as_ref());
+        }
 
         if self.hp.has_vad_head {
             let lf_params = longform::Params {
@@ -2799,6 +3036,14 @@ mod tests {
         for k in 0..6 {
             assert!(m[5 * 6 + k].is_infinite() && m[5 * 6 + k].is_sign_negative());
         }
+    }
+
+    #[test]
+    fn supervision_aligns_like_nemo_solve_length_mismatch() {
+        // Short: pad left with the default; long: keep the last frames.
+        assert_eq!(align_supervision(&[0.5, 0.7], 4, 1.0), vec![1.0, 1.0, 0.5, 0.7]);
+        assert_eq!(align_supervision(&[0.1, 0.2, 0.3], 2, 0.0), vec![0.2, 0.3]);
+        assert_eq!(align_supervision(&[0.4], 1, 0.0), vec![0.4]);
     }
 
     #[test]

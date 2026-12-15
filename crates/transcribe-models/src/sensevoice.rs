@@ -715,10 +715,7 @@ impl<B: Backend> Session for SenseVoice<B> {
             return Err(SessionError::aborted_empty());
         }
         let t_full = logits.dims()[0];
-                let logits_vec: Vec<f32> = logits
-                    .into_data()
-                    .to_vec()
-                    .map_err(|e| SessionError::Other(format!("to_vec: {e:?}")))?;
+                let logits_vec: Vec<f32> = crate::host_vec(&logits);
 
                 let token_frames = greedy_ctc_collapse_with_frames(&logits_vec, t_full, self.hp.vocab_size);
                 let n_tokens = token_frames.len();

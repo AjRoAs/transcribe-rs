@@ -169,6 +169,9 @@ pub fn init_gpu() {
 /// trim threshold and top padding measured ~20% faster on whisper-tiny and
 /// ~10% on moonshine-tiny (CPU), neutral on the other models.
 ///
+/// It also turns transparent huge pages off for the process when the
+/// kernel's THP defrag mode is `always` (see [`thp_defrag_always`]).
+///
 /// Called once from model loading. `TRANSCRIBE_MALLOC=default` leaves the
 /// allocator untouched; no-op on non-glibc targets.
 pub fn tune_allocator() {
@@ -186,6 +189,27 @@ pub fn tune_allocator() {
                 libc::mallopt(libc::M_TRIM_THRESHOLD, i32::MAX);
                 libc::mallopt(libc::M_TOP_PAD, 256 << 20);
             }
+            if thp_defrag_always() && std::env::var("TRANSCRIBE_THP").as_deref() != Ok("on") {
+                // SAFETY: PR_SET_THP_DISABLE only sets a per-process flag.
+                unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+            }
         });
     }
+}
+
+/// Whether `/sys/kernel/mm/transparent_hugepage/defrag` is `always`.
+///
+/// In that mode every huge-page fault that finds no free 2 MiB block runs
+/// direct compaction synchronously. On a machine with fragmented memory
+/// (long uptime, large page cache) copying ~1 GB of weights out of the GGUF
+/// stalled in the kernel for 2.8 s (`compact_stall` +478 for one load; user
+/// time 0.3 s), and the activation temporaries of every run paid the same:
+/// 8 clips through granite5_ctc took 6.8 s with THP and 3.9 s without, a
+/// 110M parakeet 2.4 vs 1.4 s, whisper-tiny 3.0 vs 1.85 s. 4 KiB pages
+/// cost the kernels nothing measurable. Under the usual `madvise` defrag
+/// mode no fault compacts, so THP is left alone there.
+/// `TRANSCRIBE_THP=on` keeps it in any mode (A/B).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn thp_defrag_always() -> bool {
+    std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag").is_ok_and(|s| s.contains("[always]"))
 }

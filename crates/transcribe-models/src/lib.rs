@@ -23,8 +23,10 @@ mod qlora;
 pub mod medasr;
 pub mod moonshine;
 pub mod moonshine_streaming;
+pub mod limits;
 pub mod moss;
 pub mod nemotron3_diar;
+pub mod omniasr;
 pub mod parakeet;
 pub mod qwen3_asr;
 pub mod sava;
@@ -195,6 +197,38 @@ pub(crate) fn to_backend<const D: usize, B1: Backend, B2: Backend>(
     Tensor::from_data(t.into_data(), device)
 }
 
+/// `[cols, pad_l + rows + pad_r]`: the transpose of a `[rows, cols]` tensor
+/// with zero columns on each side (the input of a padded depthwise conv1d
+/// over time). On the CPU backend it is one parallel pass into the padded
+/// buffer; `Tensor::cat` of a transposed view walks it element by element.
+pub(crate) fn transpose_pad_cols<B: Backend>(t: Tensor<B, 2>, pad_l: usize, pad_r: usize) -> Tensor<B, 2> {
+    let [rows, cols] = t.dims();
+    let device = t.device();
+    if !fast_linear::is_cpu_backend::<B>() {
+        let mut parts = Vec::with_capacity(3);
+        if pad_l > 0 {
+            parts.push(Tensor::zeros([cols, pad_l], &device));
+        }
+        parts.push(t.transpose());
+        if pad_r > 0 {
+            parts.push(Tensor::zeros([cols, pad_r], &device));
+        }
+        return Tensor::cat(parts, 1);
+    }
+    use rayon::prelude::*;
+    let width = pad_l + rows + pad_r;
+    let out = fast_linear::with_host_array(&t, |v| {
+        let mut out = vec![0.0f32; cols * width];
+        out.par_chunks_mut(width).enumerate().for_each(|(c, o)| {
+            for (r, dst) in o[pad_l..pad_l + rows].iter_mut().enumerate() {
+                *dst = v[[r, c]];
+            }
+        });
+        out
+    });
+    Tensor::from_data(burn::tensor::TensorData::new(out, [cols, width]), &device)
+}
+
 /// Materialize a contiguous `[cols, rows]` transpose from a `[rows, cols]` tensor.
 #[inline]
 pub(crate) fn transpose_contiguous<B: Backend>(t: Tensor<B, 2>) -> Tensor<B, 2> {
@@ -320,6 +354,7 @@ fn load_arch<B: Backend>(gguf: &GgufFile, arch: &str) -> Result<Box<dyn Session>
         "gigaam" => Ok(Box::new(gigaam::Gigaam::<B>::load(gguf, &device)?)),
         "medasr" => Ok(Box::new(medasr::MedAsr::<B>::load(gguf, &device)?)),
         "wav2vec2" => Ok(Box::new(wav2vec2::Wav2Vec2::<B>::load(gguf, &device)?)),
+        "omniasr" => Ok(Box::new(omniasr::OmniAsr::<B>::load(gguf, &device)?)),
         "sava" => Ok(Box::new(sava::Sava::<B>::load(gguf, &device)?)),
         "sortformer" => Ok(Box::new(sortformer::Sortformer::<B>::load(gguf, &device)?)),
         "moss" => Ok(Box::new(moss::Moss::<B>::load(gguf, &device)?)),

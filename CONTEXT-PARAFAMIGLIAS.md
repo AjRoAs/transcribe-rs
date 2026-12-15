@@ -88,7 +88,9 @@ Reglas:
 
 - `transcribe-models/src/lib.rs`: `SampleRng` + `sample_f32` (temperatura,
   determinista; úsalo en todo decoder AR en vez de argmax) y `draft_ngram`
-  (drafting especulativo). Los decoders AR deben sondear `params.aborted()`
+  (drafting especulativo). Familia encoder+LLM nueva: copia `omniasr.rs`
+  (encoder ajeno + proyector + `Qwen3Decoder`, `decode_prepared`, `PromptFamily`
+  para LoRA, `DecVariant::sample_vocab` para tokens de control no muestreables). Los decoders AR deben sondear `params.aborted()`
   entre pasos y devolver resultados parciales con `partial(..)`; si la familia
   es autoregresiva, implementa `run_batch` en lockstep.
 

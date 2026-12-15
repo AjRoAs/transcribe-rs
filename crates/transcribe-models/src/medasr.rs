@@ -7,7 +7,8 @@
 //! scaled macaron FF [1.5, 0.5] and conv [2.0, 1.0] residuals, and a k=1 CTC head.
 
 use crate::fast_linear::{FastLinear, LinExt};
-use burn::tensor::activation::{relu, sigmoid};
+use burn::tensor::activation::relu;
+use crate::fast_ops::sigmoid;
 use crate::fast_ops::silu;
 use burn::tensor::backend::Backend;
 use crate::conv1d;
@@ -642,7 +643,7 @@ impl<B: Backend> Session for MedAsr<B> {
                 if params.aborted() {
                     return Err(SessionError::aborted_empty());
                 }
-                let logits: Vec<f32> = logits_t.to_data().to_vec().unwrap();
+                let logits: Vec<f32> = crate::host_vec(&logits_t);
                 let (tokens, frames) = decode_ctc_greedy_boost(
                     &logits,
                     self.hp.ctc_vocab_size,

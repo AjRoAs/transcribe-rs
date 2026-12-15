@@ -33,6 +33,7 @@ use sys::*;
 use transcribe_core::backend::{list_devices, BackendKind};
 use transcribe_core::session::{AbortHook, Feature, RunParams, Session, SessionError, Task, TimestampKind, Toggle, Transcript, TranscriptStyle};
 use transcribe_core::stream::{StreamConfig, Streamer};
+use transcribe_models::limits::Limits;
 use transcribe_models::{load_model_with, KvType, LoadOptions};
 
 // ---------------------------------------------------------------------------
@@ -165,8 +166,8 @@ pub(crate) struct Model {
     pub(crate) meta: std::collections::HashMap<String, CString>,
     /// The vocabulary's encoder (`transcribe_tokenize`), when it has one.
     pub(crate) tokenizer: Option<transcribe_core::Tokenizer>,
-    /// Decoder context in tokens from the GGUF (0: no AR decoder).
-    pub(crate) model_n_ctx: i32,
+    /// Input and decoder-context bounds (transcribe.cpp's formulas).
+    pub(crate) limits: Limits,
 }
 
 #[derive(Default)]
@@ -242,6 +243,8 @@ pub(crate) struct Sess {
     decode_ms: f32,
     /// `transcribe_session_params::n_ctx` (0 = model maximum).
     n_ctx: i32,
+    /// An explicit F32 KV cache (AUTO and F16 store f16).
+    kv_f32: bool,
 }
 
 /// The caller's callback and pointer, polled from the run thread only.
@@ -507,21 +510,11 @@ const FEATURES: &[(transcribe_feature, Feature)] = &[
     (TRANSCRIBE_FEATURE_TRANSCRIPT_PREFIX, Feature::Prefix),
 ];
 
-/// Families whose decode loop polls the abort callback between steps.
-/// Decoder context keys, by suffix, in the families' GGUF metadata.
-const CTX_KEYS: &[&str] = &[
-    "decoder.max_position_embeddings",
-    "decoder.max_target_positions",
-    "decoder.max_position",
-    "decoder.max_seq_len",
-    "text.max_position_embeddings",
-];
-
 /// GGUF facts the model handle reports without a session: variant,
-/// scalar-string metadata, tokenizer, decoder context.
-fn model_facts(path: &std::path::Path) -> (CString, std::collections::HashMap<String, CString>, Option<transcribe_core::Tokenizer>, i32) {
+/// scalar-string metadata, tokenizer, input and context bounds.
+fn model_facts(path: &std::path::Path, arch: &str) -> (CString, std::collections::HashMap<String, CString>, Option<transcribe_core::Tokenizer>, Limits) {
     let Ok(g) = transcribe_core::gguf::GgufFile::open(path) else {
-        return (CString::default(), Default::default(), None, 0);
+        return (CString::default(), Default::default(), None, Limits::default());
     };
     let meta = g
         .kv
@@ -532,15 +525,8 @@ fn model_facts(path: &std::path::Path) -> (CString, std::collections::HashMap<St
         })
         .collect::<std::collections::HashMap<_, _>>();
     let variant = meta.get("stt.variant").cloned().unwrap_or_default();
-    let n_ctx = g
-        .kv
-        .keys()
-        .filter(|k| CTX_KEYS.iter().any(|s| k.ends_with(s)))
-        .filter_map(|k| g.get_u32(k).or_else(|| g.get_u64(k).map(|v| v as u32)).or_else(|| g.get_i32(k).map(|v| v.max(0) as u32)))
-        .max()
-        .map_or(0, |v| v.min(i32::MAX as u32) as i32);
     let tok = transcribe_core::Tokenizer::from_gguf(&g).ok();
-    (variant, meta, tok, n_ctx)
+    (variant, meta, tok, transcribe_models::limits::model_limits(&g, arch))
 }
 
 pub(crate) fn load(path: &std::path::Path, backend: BackendKind, kv: KvType) -> Result<Box<dyn Session>, transcribe_status> {
@@ -599,7 +585,7 @@ pub unsafe extern "C" fn transcribe_model_load_file(
             features |= 1 << TRANSCRIBE_FEATURE_LONG_FORM;
         }
         let supports_streaming = session.native_stream().is_some();
-        let (variant, meta, tokenizer, model_n_ctx) = model_facts(&path);
+        let (variant, meta, tokenizer, limits) = model_facts(&path, session.arch());
         let model = Box::new(Model {
             path,
             backend,
@@ -611,7 +597,7 @@ pub unsafe extern "C" fn transcribe_model_load_file(
             variant,
             meta,
             tokenizer,
-            model_n_ctx,
+            limits,
         });
         *out_model = Box::into_raw(model) as *mut transcribe_model;
         TRANSCRIBE_OK
@@ -678,6 +664,7 @@ pub unsafe extern "C" fn transcribe_session_init(
             aborted: false,
             decode_ms: 0.0,
             n_ctx: p.n_ctx.max(0),
+            kv_f32: kv == KvType::F32,
         });
         *out_session = Box::into_raw(sess) as *mut transcribe_session;
         TRANSCRIBE_OK
@@ -786,6 +773,7 @@ pub unsafe extern "C" fn transcribe_model_get_capabilities(
     c.supports_streaming = m.supports_streaming || arch == "parakeet";
     // voxtral_realtime by default; the shared Qwen3 decoder opt-in (spec_k_drafts > 0).
     c.supports_spec_decode = matches!(arch, "voxtral_realtime" | "qwen3_asr" | "granite" | "voxtral" | "funasr_nano" | "moss" | "canary_qwen");
+    c.max_audio_ms = m.limits.max_audio_ms;
     write_sized(out_caps, c)
 }
 
@@ -1801,16 +1789,13 @@ pub unsafe extern "C" fn transcribe_session_get_limits(
     out: *mut transcribe_session_limits,
 ) -> transcribe_status {
     let Some(s) = sess_ref(session) else { return TRANSCRIBE_ERR_INVALID_ARG };
-    let model_ctx = model_ref(s.model as *const transcribe_model).map_or(0, |m| m.model_n_ctx);
+    let limits = model_ref(s.model as *const transcribe_model).map_or(Limits::default(), |m| m.limits);
+    let e = limits.effective(s.n_ctx, s.kv_f32);
     let mut l: transcribe_session_limits = zeroed();
     l.struct_size = std::mem::size_of::<transcribe_session_limits>() as u64;
-    // The decoder context from the GGUF, capped by the session's n_ctx.
-    // max_audio_ms and max_kv_bytes are not derived per family (0).
-    l.effective_n_ctx = match (s.n_ctx, model_ctx) {
-        (0, m) => m,
-        (n, 0) => n,
-        (n, m) => n.min(m),
-    };
+    l.effective_n_ctx = e.n_ctx;
+    l.effective_max_audio_ms = e.max_audio_ms;
+    l.max_kv_bytes = e.max_kv_bytes;
     write_sized(out, l)
 }
 

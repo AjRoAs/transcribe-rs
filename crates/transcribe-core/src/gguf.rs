@@ -232,7 +232,8 @@ impl<'a> Reader<'a> {
 
 /// An open GGUF file: mmap'd data + parsed header/metadata/tensor table.
 pub struct GgufFile {
-    mmap: Mmap,
+    /// Shared so [`GgufFile::subset`] views read the same mapping.
+    mmap: std::sync::Arc<Mmap>,
     pub version: u32,
     pub kv: HashMap<String, MetaValue>,
     pub tensors: Vec<TensorInfo>,
@@ -289,7 +290,15 @@ impl GgufFile {
         // table (GGML_DEFAULT_ALIGNMENT).
         let data_start = (r.pos + 31) & !31usize;
 
-        Ok(GgufFile { mmap, version, kv, tensors, data_start, overrides: HashMap::new(), lora_pending: HashMap::new() })
+        Ok(GgufFile {
+            mmap: std::sync::Arc::new(mmap),
+            version,
+            kv,
+            tensors,
+            data_start,
+            overrides: HashMap::new(),
+            lora_pending: HashMap::new(),
+        })
     }
 
     // ---- metadata accessors -------------------------------------------
@@ -420,6 +429,31 @@ impl GgufFile {
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
+    }
+
+    /// A view of the tensors named `prefix*`, renamed without the prefix,
+    /// over the same mapping (no data is copied); metadata is shared. Loads
+    /// a model embedded in another's file (the multitalker bundle's
+    /// `sortformer.*` diarizer) with that model's own loader.
+    pub fn subset(&self, prefix: &str) -> GgufFile {
+        fn strip<V: Clone>(m: &HashMap<String, V>, prefix: &str) -> HashMap<String, V> {
+            m.iter().filter_map(|(k, v)| k.strip_prefix(prefix).map(|s| (s.to_string(), v.clone()))).collect()
+        }
+        let overrides = strip(&self.overrides, prefix);
+        let lora_pending = strip(&self.lora_pending, prefix);
+        GgufFile {
+            mmap: self.mmap.clone(),
+            version: self.version,
+            kv: self.kv.clone(),
+            tensors: self
+                .tensors
+                .iter()
+                .filter_map(|t| t.name.strip_prefix(prefix).map(|n| TensorInfo { name: n.to_string(), ..t.clone() }))
+                .collect(),
+            data_start: self.data_start,
+            overrides,
+            lora_pending,
+        }
     }
 
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
@@ -1265,6 +1299,29 @@ fn dequant_q6_k(bytes: &[u8], out: &mut Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subset_renames_prefixed_tensors_over_the_same_mapping() {
+        let dir = std::env::temp_dir().join(format!("gguf-subset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bundle.gguf");
+        let mut w = GgufWriter::new();
+        w.meta("general.architecture", MetaValue::String("parakeet".into()))
+            .tensor_f32("enc.w", &[2], &[1.0, 2.0])
+            .tensor_f32("sortformer.enc.w", &[3], &[3.0, 4.0, 5.0])
+            .tensor_f32("sortformer.head", &[1], &[6.0]);
+        w.write(&path).unwrap();
+        let g = GgufFile::open(&path).unwrap();
+        let s = g.subset("sortformer.");
+        assert_eq!(s.n_tensors(), 2);
+        assert_eq!(s.load_f32("enc.w").unwrap(), vec![3.0, 4.0, 5.0]);
+        assert_eq!(s.load_f32("head").unwrap(), vec![6.0]);
+        assert!(s.tensor("sortformer.head").is_none());
+        assert_eq!(s.get_str("general.architecture"), Some("parakeet"));
+        // The parent is untouched.
+        assert_eq!(g.load_f32("enc.w").unwrap(), vec![1.0, 2.0]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn f16_roundtrip() {

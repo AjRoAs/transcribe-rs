@@ -9,7 +9,7 @@
 use crate::fast_ops::Mm;
 use std::time::Instant;
 
-use burn::tensor::activation::sigmoid;
+use crate::fast_ops::sigmoid;
 use crate::fast_ops::{gelu, silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
@@ -80,6 +80,9 @@ pub struct GraniteHParams {
 
     pub cap_word_timestamps: bool,
     pub cap_diarization: bool,
+    /// `-plus`'s `prefix_text`: the assistant turn opens with a transcript
+    /// prefix the decode continues (`stt.capability.transcript_prefix`).
+    pub cap_transcript_prefix: bool,
     pub chat_template: String,
 }
 
@@ -159,7 +162,9 @@ impl GraniteHParams {
             fe_pad_mode: gguf.get_str("stt.frontend.pad_mode").unwrap_or("reflect").to_string(),
 
             cap_word_timestamps: gguf.get_bool("stt.capability.word_timestamps").unwrap_or(false),
-            cap_diarization: gguf.get_bool("stt.capability.diarization").unwrap_or(false),
+            // The converter's key (transcribe.cpp convert-granite.py).
+            cap_diarization: gguf.get_bool("stt.capability.speaker_diarization").unwrap_or(false),
+            cap_transcript_prefix: gguf.get_bool("stt.capability.transcript_prefix").unwrap_or(false),
             chat_template: gguf.get_str("tokenizer.chat_template").unwrap_or("").to_string(),
         })
     }
@@ -674,6 +679,7 @@ impl<B: Backend> Granite<B> {
                     logits_div: if hp.dec_logits_scaling > 0.0 { hp.dec_logits_scaling } else { 1.0 },
                     head: (!hp.dec_tie_word_embeddings).then_some("dec.output.weight"),
                     sliding_window: None,
+                    sample_vocab: None,
                 },
             },
             "dec.blocks",
@@ -700,6 +706,18 @@ impl<B: Backend> Granite<B> {
         })
     }
 
+    /// The run's transcript prefix: `None` when absent or empty; an error
+    /// when the variant was not trained with one (transcribe.cpp gates it on
+    /// `TRANSCRIBE_FEATURE_TRANSCRIPT_PREFIX`).
+    fn transcript_prefix<'a>(&self, params: &'a RunParams) -> Result<Option<&'a str>, SessionError> {
+        match params.prefix.as_deref().filter(|p| !p.is_empty()) {
+            Some(_) if !self.hparams.cap_transcript_prefix => {
+                Err(SessionError::Unsupported("granite: this variant does not take a transcript prefix".into()))
+            }
+            p => Ok(p),
+        }
+    }
+
     fn build_prompt_ids(&self, params: &RunParams) -> Result<(Vec<i32>, Vec<i32>), SessionError> {
         let is_plus = self.hparams.variant.contains("plus");
         // Per-variant default instructions, verbatim from transcribe.cpp
@@ -708,6 +726,12 @@ impl<B: Backend> Granite<B> {
         let word_ts = matches!(params.timestamps, TimestampKind::Word) && self.hparams.cap_word_timestamps;
         // -plus speaker attribution (transcribe.cpp diarize_requested).
         let diarize = self.hparams.cap_diarization && params.diarize == Toggle::On;
+        let transcript_prefix = self.transcript_prefix(params)?;
+        if transcript_prefix.is_some() && (word_ts || diarize) {
+            return Err(SessionError::InvalidArg(
+                "granite: a transcript prefix is supported in plain transcription only (not word timestamps or speaker attribution)".into(),
+            ));
+        }
         let instruction = if let Some(ref p) = params.prompt {
             format!(" {p}")
         } else if params.task == Task::Translate {
@@ -724,7 +748,8 @@ impl<B: Backend> Granite<B> {
                     "granite: diarize=ON and timestamps=word are mutually exclusive tasks; request one or the other".into(),
                 ));
             }
-            " can you transcribe the speech into a written format with word-level timestamps?".to_string()
+            // IBM's verbatim -plus timestamps task (transcribe.cpp build_granite_affixes).
+            " Timestamps: Transcribe the speech. After each word, add a timestamp tag showing the end time in centiseconds, e.g. hello [T:45] world [T:82]".to_string()
         } else if diarize {
             " Speaker attribution: Transcribe and denote who is speaking by adding [Speaker 1]: and [Speaker 2]: tags before speaker turns.".to_string()
         } else if self.hparams.variant == "granite-speech-4.1-2b" {
@@ -781,8 +806,16 @@ impl<B: Backend> Granite<B> {
             suffix.push(sor);
             suffix.extend(self.tok.encode("assistant")?);
             suffix.push(eor);
+            // IBM's prefix_text: the assistant turn opens with it verbatim.
+            if let Some(p) = transcript_prefix {
+                transcribe_core::prompting::check_plain_text(&self.tok, p, "prefix")?;
+                suffix.extend(self.tok.encode(p)?);
+            }
             Ok((prefix, suffix))
         } else {
+            if transcript_prefix.is_some() {
+                return Err(SessionError::InvalidArg("granite: a transcript prefix needs the Granite-4 chat template".into()));
+            }
             let prefix = self.tok.encode("USER: ")?;
             let suffix = self.tok.encode(&format!("{instruction}\n ASSISTANT:"))?;
             Ok((prefix, suffix))
@@ -799,6 +832,7 @@ impl<B: Backend> Session for Granite<B> {
         match feature {
             Feature::Timestamps => self.hparams.cap_word_timestamps,
             Feature::Diarization => self.hparams.cap_diarization,
+            Feature::Prefix => self.hparams.cap_transcript_prefix,
             // `prompt` replaces the instruction sent to the model.
             Feature::Instruct | Feature::Vocabulary => true,
             _ => false,
@@ -817,8 +851,12 @@ impl<B: Backend> Session for Granite<B> {
         done.into_iter()
             .map(|r| {
                 let (seq, (clip_secs, t0)) = r?;
-                let raw_text = self.tok.decode(&seq.generated).trim().to_string();
+                let decoded = self.tok.decode(&seq.generated);
+                let raw_text = decoded.trim().to_string();
                 let elapsed = t0.elapsed().as_secs_f64();
+                // Under a transcript prefix the text is the continuation;
+                // raw_text leads with the prefix (transcribe.cpp).
+                let prefix = params.prefix.as_deref().filter(|p| !p.is_empty() && self.hparams.cap_transcript_prefix);
 
 
                 let mut tr = if let Some((segs, full)) = split_speaker_turns(&raw_text) {
@@ -836,6 +874,9 @@ impl<B: Backend> Session for Granite<B> {
                     }
                     t
                 };
+                if let Some(p) = prefix {
+                    tr.raw_text = Some(format!("{p}{decoded}"));
+                }
                 tr.decode_secs = elapsed;
                 tr.tokens_per_second = if elapsed > 0.0 { seq.generated.len() as f64 / elapsed } else { 0.0 };
                 Ok(tr)

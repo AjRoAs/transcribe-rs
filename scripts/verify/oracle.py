@@ -1,5 +1,6 @@
-"""Reference transcripts from Hugging Face transformers: oracle.py {cohere2|odesa|w2v} MODEL_DIR OUT.json CLIP...
-Greedy decode, float32, CPU. `w2v` = any Wav2Vec2ForCTC checkpoint (wav2vec2, omniASR CTC)."""
+"""Reference transcripts from Hugging Face transformers: oracle.py {cohere2|odesa|w2v|omni} MODEL_DIR OUT.json CLIP...
+Greedy decode, float32, CPU. `w2v` = any Wav2Vec2ForCTC checkpoint (wav2vec2, omniASR CTC from aadel4/*);
+`omni` = hf-audio/omniasr-llm-* (language-agnostic prompt; LANG=xxx_Xxxx forces one)."""
 import json
 import sys
 import time
@@ -55,6 +56,21 @@ elif kind == "w2v":
         with torch.no_grad():
             ids = model(x).logits[0].argmax(-1).tolist()
         text = tok.decode(ids)
+        res[name] = text
+        print(name, f"{time.time() - t:.1f}s", repr(text), flush=True)
+elif kind == "omni":
+    import os
+    from transformers import AutoProcessor, OmniASRForConditionalGeneration
+
+    proc = AutoProcessor.from_pretrained(model_dir)
+    model = OmniASRForConditionalGeneration.from_pretrained(model_dir, dtype=torch.float32).eval()
+    for c in clips:
+        name = c.rsplit("/", 1)[-1][:-4]
+        t = time.time()
+        inputs = proc.apply_transcription_request(load(c), language=os.environ.get("LANG_CODE"))
+        with torch.no_grad():
+            out = model.generate(**inputs, max_new_tokens=1000, do_sample=False)
+        text = proc.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
         res[name] = text
         print(name, f"{time.time() - t:.1f}s", repr(text), flush=True)
 else:
