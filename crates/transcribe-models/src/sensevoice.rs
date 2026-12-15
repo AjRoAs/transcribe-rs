@@ -494,6 +494,106 @@ impl<B: Backend> SenseVoice<B> {
         let d = self.hp.enc_d_input;
         &self.embed[idx * d..(idx + 1) * d]
     }
+
+    /// CTC logits `[4 + T_lfr, vocab]`: the language / event+emotion / ITN
+    /// prefix rows, then the audio frames.
+    fn logits(&self, audio: &[f32], language: Option<&str>) -> Result<Tensor<B, 2>, SessionError> {
+        let (feats, t_lfr) = self.frontend.compute(audio);
+        if t_lfr == 0 {
+            return Err(SessionError::Other("sensevoice: input too short for kaldi fbank".into()));
+        }
+        let d_in = self.hp.enc_d_input;
+        let d_model = self.hp.enc_d_model;
+        let t_full = t_lfr + 4;
+        let lid_idx = self.resolve_lid_idx(language);
+        // Default ITN ON (matches C++ `TRANSCRIBE_ITN_MODE_DEFAULT -> true`).
+        let textnorm_idx = self.hp.prefix_withitn;
+        let _ = self.hp.prefix_woitn;
+
+        // Prepend [lid(1), event_emo(2: rows 1, 2), textnorm(1)] to features.
+        let mut input = Vec::with_capacity(t_full * d_in);
+        input.extend_from_slice(self.embed_row(lid_idx));
+        input.extend_from_slice(self.embed_row(1));
+        input.extend_from_slice(self.embed_row(2));
+        input.extend_from_slice(self.embed_row(textnorm_idx));
+        input.extend_from_slice(&feats);
+
+        // Scale by sqrt(d_model) and add sinusoidal PE.
+        let scale = (d_model as f32).sqrt();
+        let pe = build_sinusoidal_pe(d_in, t_full);
+        for (v, &p) in input.iter_mut().zip(pe.iter()) {
+            *v = *v * scale + p;
+        }
+
+        let (heads, kernel) = (self.hp.enc_n_heads, self.hp.enc_kernel);
+        let x = Tensor::<B, 2>::from_data(TensorData::new(input, [t_full, d_in]), &self.device);
+        let mut x = sanm_block_projection(x, &self.encoders0, heads, d_model, kernel);
+        for blk in &self.encoders {
+            x = sanm_block_residual(x, blk, heads, d_model, kernel);
+        }
+        x = sv_layer_norm(x, &self.after_norm_w, &self.after_norm_b);
+        for blk in &self.tp_encoders {
+            x = sanm_block_residual(x, blk, heads, d_model, kernel);
+        }
+        x = sv_layer_norm(x, &self.tp_norm_w, &self.tp_norm_b);
+        Ok(x.lin(&self.ctc_head_w_t) + self.ctc_head_b.clone().unsqueeze::<2>())
+    }
+
+    /// Every linear with its GGUF weight name (LoRA training).
+    fn linears_mut(&mut self) -> Vec<(String, &mut FastLinear<B>)> {
+        fn block<'a, B: Backend>(out: &mut Vec<(String, &'a mut FastLinear<B>)>, p: String, b: &'a mut SanmBlock<B>) {
+            out.push((format!("{p}.attn.qkv.weight"), &mut b.attn_qkv_w_t));
+            out.push((format!("{p}.attn.out.weight"), &mut b.attn_out_w_t));
+            out.push((format!("{p}.ffn.fc1.weight"), &mut b.ffn_fc1_w_t));
+            out.push((format!("{p}.ffn.fc2.weight"), &mut b.ffn_fc2_w_t));
+        }
+        let mut out = Vec::new();
+        block(&mut out, "enc.encoders0.0".into(), &mut self.encoders0);
+        for (i, b) in self.encoders.iter_mut().enumerate() {
+            block(&mut out, format!("enc.encoders.{i}"), b);
+        }
+        for (i, b) in self.tp_encoders.iter_mut().enumerate() {
+            block(&mut out, format!("enc.tp_encoders.{i}"), b);
+        }
+        out.push(("ctc.head.weight".to_string(), &mut self.ctc_head_w_t));
+        out
+    }
+}
+
+/// LoRA training with the CTC loss (whole model in the CPU autodiff graph,
+/// weights in their GGUF storage). Targets are the control tags the model
+/// emits for the clip (language, emotion, event, ITN: read off its own
+/// greedy path) followed by the transcript, so only the text is taught.
+pub(crate) struct SenseVoiceTrainer {
+    m: SenseVoice<crate::qlora::Ad>,
+}
+
+impl SenseVoiceTrainer {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        Ok(SenseVoiceTrainer { m: SenseVoice::load(gguf, &Default::default())? })
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for SenseVoiceTrainer {
+    fn linears(&mut self) -> Vec<(String, &mut FastLinear<crate::qlora::Ad>)> {
+        self.m.linears_mut()
+    }
+
+    fn loss(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        let m = &self.m;
+        let logits = m.logits(audio, language)?;
+        let [t, vocab] = logits.dims();
+        let path = greedy_ctc_collapse(&crate::host_vec(&logits), t, vocab);
+        let mut targets: Vec<i32> = path.iter().copied().take_while(|&id| m.tok.is_control(id)).collect();
+        // SentencePiece unigram; the text follows the tags with no ▁ (the
+        // model emits `However`, not `▁However`).
+        let text_ids = m.tok.encode_unigram(text.trim(), false);
+        if text_ids.is_empty() {
+            return Err(SessionError::Other("sensevoice: empty training transcript".into()));
+        }
+        targets.extend(text_ids);
+        crate::lora_train::ctc_loss(logits, &targets, 0, &m.device)
+    }
 }
 
 fn greedy_ctc_collapse(logits: &[f32], t_full: usize, vocab: usize) -> Vec<i32> {
@@ -532,72 +632,9 @@ impl<B: Backend> Session for SenseVoice<B> {
         if audio.is_empty() {
             return Err(SessionError::Other("sensevoice: empty audio".into()));
         }
-        let (feats, t_lfr) = self.frontend.compute(audio);
-        if t_lfr == 0 {
-            return Err(SessionError::Other(
-                "sensevoice: input too short for kaldi fbank".into(),
-            ));
-        }
-
-        let d_in = self.hp.enc_d_input;
-        let d_model = self.hp.enc_d_model;
-        let t_full = t_lfr + 4;
-
-        let lid_idx = self.resolve_lid_idx(params.language.as_deref());
-        // Default ITN ON (matches C++ `TRANSCRIBE_ITN_MODE_DEFAULT -> true`).
-        let textnorm_idx = self.hp.prefix_withitn;
-        let _ = self.hp.prefix_woitn;
-
-        // Prepend [lid(1), event_emo(2: rows 1, 2), textnorm(1)] to features.
-        let mut input = Vec::with_capacity(t_full * d_in);
-        input.extend_from_slice(self.embed_row(lid_idx));
-        input.extend_from_slice(self.embed_row(1));
-        input.extend_from_slice(self.embed_row(2));
-        input.extend_from_slice(self.embed_row(textnorm_idx));
-        input.extend_from_slice(&feats);
-
-        // Scale by sqrt(d_model) and add sinusoidal PE.
-        let scale = (d_model as f32).sqrt();
-        let pe = build_sinusoidal_pe(d_in, t_full);
-        for (v, &p) in input.iter_mut().zip(pe.iter()) {
-            *v = *v * scale + p;
-        }
-
         let t0 = Instant::now();
-        let x = Tensor::<B, 2>::from_data(
-                    TensorData::new(input, [t_full, d_in]),
-                    &self.device,
-                );
-                let mut x = sanm_block_projection(
-                    x,
-                    &self.encoders0,
-                    self.hp.enc_n_heads,
-                    d_model,
-                    self.hp.enc_kernel,
-                );
-                for blk in &self.encoders {
-                    x = sanm_block_residual(
-                        x,
-                        blk,
-                        self.hp.enc_n_heads,
-                        d_model,
-                        self.hp.enc_kernel,
-                    );
-                }
-                x = sv_layer_norm(x, &self.after_norm_w, &self.after_norm_b);
-                for blk in &self.tp_encoders {
-                    x = sanm_block_residual(
-                        x,
-                        blk,
-                        self.hp.enc_n_heads,
-                        d_model,
-                        self.hp.enc_kernel,
-                    );
-                }
-                x = sv_layer_norm(x, &self.tp_norm_w, &self.tp_norm_b);
-
-                let logits = x.lin(&self.ctc_head_w_t)
-                    + self.ctc_head_b.clone().unsqueeze::<2>();
+        let logits = self.logits(audio, params.language.as_deref())?;
+        let t_full = logits.dims()[0];
                 let logits_vec: Vec<f32> = logits
                     .into_data()
                     .to_vec()

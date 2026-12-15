@@ -565,6 +565,77 @@ impl<B: Backend> Granite5Ctc<B> {
         })
     }
 
+    /// CTC logits `[T_out, vocab]` of one clip (final layer).
+    fn logits(&self, audio: &[f32]) -> Result<Tensor<B, 2>, SessionError> {
+        let (feats, t_enc) = self.compute_encoder_input(audio)?;
+
+        let pos_rows_vec = precompute_pos_rows(self.hparams.enc_context_size, self.hparams.enc_max_pos_emb);
+        let pos_rows = Tensor::<B, 1, Int>::from_data(
+            TensorData::new(pos_rows_vec, [2 * self.hparams.enc_context_size - 1]),
+            &self.device,
+        );
+
+        let mut x = Tensor::<B, 2>::from_data(
+            TensorData::new(feats, [t_enc, self.hparams.enc_input_dim]),
+            &self.device,
+        );
+        x = self.input_linear.forward(x);
+
+        let mut cached_mask: Option<(usize, Tensor<B, 4>)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let [t_cur, _] = x.dims();
+            let pad_mask = match &cached_mask {
+                Some((len, m)) if *len == t_cur => m.clone(),
+                _ => {
+                    let ctx = self.hparams.enc_context_size;
+                    let n_blocks = (t_cur + ctx - 1) / ctx;
+                    let m_vec = precompute_pad_mask(ctx, t_cur);
+                    let m = Tensor::<B, 4>::from_data(
+                        TensorData::new(m_vec, [n_blocks, 1, ctx, ctx]),
+                        &self.device,
+                    );
+                    cached_mask = Some((t_cur, m.clone()));
+                    m
+                }
+            };
+            let sub = self.hparams.enc_subsample_layers.binary_search(&i).is_ok();
+            if sub && t_cur < 2 {
+                return Err(SessionError::Other(
+                    "granite5_ctc: audio too short for subsampling".into(),
+                ));
+            }
+            x = block.forward(x, &self.hparams, sub, &pos_rows, &pad_mask, &self.device);
+
+            if i + 1 == self.hparams.enc_self_cond_layer {
+                let mid_logits = self.ctc_proj.forward(x.clone());
+                let mid_soft = softmax(mid_logits, 1);
+                let injection = self.ctc_bypass.forward(mid_soft);
+                x = x + injection;
+            }
+        }
+        Ok(self.ctc_proj.forward(x))
+    }
+
+    /// Every linear with its GGUF weight name (LoRA training).
+    fn linears_mut(&mut self) -> Vec<(String, &mut crate::fast_linear::FastLinear<B>)> {
+        let mut out = vec![("enc.input_linear.weight".to_string(), &mut self.input_linear.w)];
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("enc.blocks.{i}.{s}.weight");
+            out.push((p("ff1.linear1"), &mut b.ff1_lin1.w));
+            out.push((p("ff1.linear2"), &mut b.ff1_lin2.w));
+            out.push((p("attn.q"), &mut b.attn_q.w));
+            out.push((p("attn.kv"), &mut b.attn_kv.w));
+            out.push((p("attn.out"), &mut b.attn_out.w));
+            out.push((p("conv.pointwise1"), &mut b.conv_pw1.w));
+            out.push((p("conv.pointwise2"), &mut b.conv_pw2.w));
+            out.push((p("ff2.linear1"), &mut b.ff2_lin1.w));
+            out.push((p("ff2.linear2"), &mut b.ff2_lin2.w));
+        }
+        out.push(("enc.ctc_proj.weight".to_string(), &mut self.ctc_proj.w));
+        out.push(("enc.ctc_bypass.weight".to_string(), &mut self.ctc_bypass.w));
+        out
+    }
+
     fn compute_encoder_input(&self, pcm: &[f32]) -> Result<(Vec<f32>, usize), SessionError> {
         if pcm.is_empty() {
             return Err(SessionError::Other("granite5_ctc: empty audio".into()));
@@ -718,6 +789,33 @@ fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// LoRA training with the CTC loss on the final layer's logits (whole
+/// encoder in the CPU autodiff graph, weights in their GGUF storage).
+pub(crate) struct Granite5CtcTrainer {
+    m: Granite5Ctc<crate::qlora::Ad>,
+}
+
+impl Granite5CtcTrainer {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        Ok(Granite5CtcTrainer { m: Granite5Ctc::load(gguf, &Default::default())? })
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for Granite5CtcTrainer {
+    fn linears(&mut self) -> Vec<(String, &mut crate::fast_linear::FastLinear<crate::qlora::Ad>)> {
+        self.m.linears_mut()
+    }
+
+    fn loss(&self, audio: &[f32], text: &str, _language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        let m = &self.m;
+        let targets = m.tok.encode(text.trim())?;
+        if targets.is_empty() {
+            return Err(SessionError::Other("granite5_ctc: empty training transcript".into()));
+        }
+        crate::lora_train::ctc_loss(m.logits(audio)?, &targets, m.hparams.blank_id, &m.device)
+    }
+}
+
 impl<B: Backend> Session for Granite5Ctc<B> {
     fn arch(&self) -> &'static str {
         "granite5_ctc"
@@ -739,54 +837,7 @@ impl<B: Backend> Session for Granite5Ctc<B> {
         }
 
         let t0 = Instant::now();
-        let (feats, t_enc) = self.compute_encoder_input(audio)?;
-
-        let pos_rows_vec = precompute_pos_rows(self.hparams.enc_context_size, self.hparams.enc_max_pos_emb);
-        let pos_rows = Tensor::<B, 1, Int>::from_data(
-            TensorData::new(pos_rows_vec, [2 * self.hparams.enc_context_size - 1]),
-            &self.device,
-        );
-
-        let mut x = Tensor::<B, 2>::from_data(
-            TensorData::new(feats, [t_enc, self.hparams.enc_input_dim]),
-            &self.device,
-        );
-        x = self.input_linear.forward(x);
-
-        let mut cached_mask: Option<(usize, Tensor<B, 4>)> = None;
-        for (i, block) in self.blocks.iter().enumerate() {
-            let [t_cur, _] = x.dims();
-            let pad_mask = match &cached_mask {
-                Some((len, m)) if *len == t_cur => m.clone(),
-                _ => {
-                    let ctx = self.hparams.enc_context_size;
-                    let n_blocks = (t_cur + ctx - 1) / ctx;
-                    let m_vec = precompute_pad_mask(ctx, t_cur);
-                    let m = Tensor::<B, 4>::from_data(
-                        TensorData::new(m_vec, [n_blocks, 1, ctx, ctx]),
-                        &self.device,
-                    );
-                    cached_mask = Some((t_cur, m.clone()));
-                    m
-                }
-            };
-            let sub = self.hparams.enc_subsample_layers.binary_search(&i).is_ok();
-            if sub && t_cur < 2 {
-                return Err(SessionError::Other(
-                    "granite5_ctc: audio too short for subsampling".into(),
-                ));
-            }
-            x = block.forward(x, &self.hparams, sub, &pos_rows, &pad_mask, &self.device);
-
-            if i + 1 == self.hparams.enc_self_cond_layer {
-                let mid_logits = self.ctc_proj.forward(x.clone());
-                let mid_soft = softmax(mid_logits, 1);
-                let injection = self.ctc_bypass.forward(mid_soft);
-                x = x + injection;
-            }
-        }
-
-        let logits_t = self.ctc_proj.forward(x);
+        let logits_t = self.logits(audio)?;
         let [t_out, vocab] = logits_t.dims();
         let logits_vec: Vec<f32> = logits_t
             .to_data()

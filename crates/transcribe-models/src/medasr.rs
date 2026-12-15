@@ -404,6 +404,57 @@ impl<B: Backend> MedAsr<B> {
         })
     }
 
+    /// CTC logits `[T_enc, vocab]` of one clip (`None` when too short).
+    fn logits(&self, audio: &[f32]) -> Option<Tensor<B, 2>> {
+        let mel_res = self.mel.compute(audio, None);
+        if mel_res.n_frames < self.hp.enc_sub_kernel {
+            return None;
+        }
+        // Transpose [n_mels, T_mel] -> [T_mel, n_mels]
+        let mut t_major = vec![0.0f32; mel_res.n_frames * mel_res.n_mels];
+        for mi in 0..mel_res.n_mels {
+            for t in 0..mel_res.n_frames {
+                t_major[t * mel_res.n_mels + mi] = mel_res.mel[mi * mel_res.n_frames + t];
+            }
+        }
+        let mel_in = Tensor::<B, 2>::from_data(TensorData::new(t_major, [mel_res.n_frames, mel_res.n_mels]), &self.device);
+        let mut x = self.run_subsampling(mel_in);
+        let t_enc = x.dims()[0];
+        if t_enc == 0 {
+            return None;
+        }
+        let hd = self.hp.enc_hidden / self.hp.enc_n_heads;
+        let (cos, sin) = build_rope_tables(t_enc, hd, self.hp.enc_rope_theta, &self.device);
+        for b in &self.blocks {
+            x = self.run_block(b, x, &cos, &sin);
+        }
+        x = lasr_layer_norm(x, &self.enc_out_norm_w, self.hp.enc_layer_norm_eps);
+        Some(x.lin(&self.ctc_proj_w_t) + self.ctc_proj_b.clone().unsqueeze_dim::<2>(0))
+    }
+
+    /// Every linear with its GGUF weight name (LoRA training).
+    fn linears_mut(&mut self) -> Vec<(String, &mut FastLinear<B>)> {
+        let mut out = vec![
+            ("enc.subsampling.dense_0.weight".to_string(), &mut self.sub.dense0_w_t),
+            ("enc.subsampling.dense_1.weight".to_string(), &mut self.sub.dense1_w_t),
+        ];
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("enc.blocks.{i}.{s}.weight");
+            out.push((p("ff1_up"), &mut b.ff1_up_t));
+            out.push((p("ff1_down"), &mut b.ff1_down_t));
+            out.push((p("attn_q"), &mut b.attn_q_t));
+            out.push((p("attn_k"), &mut b.attn_k_t));
+            out.push((p("attn_v"), &mut b.attn_v_t));
+            out.push((p("attn_o"), &mut b.attn_o_t));
+            out.push((p("conv_pointwise1"), &mut b.conv_pw1_t));
+            out.push((p("conv_pointwise2"), &mut b.conv_pw2_t));
+            out.push((p("ff2_up"), &mut b.ff2_up_t));
+            out.push((p("ff2_down"), &mut b.ff2_down_t));
+        }
+        out.push(("ctc.proj.weight".to_string(), &mut self.ctc_proj_w_t));
+        out
+    }
+
     fn run_subsampling(&self, mel_t_major: Tensor<B, 2>) -> Tensor<B, 2> {
         let x = relu(
             mel_t_major.lin(&self.sub.dense0_w_t)
@@ -491,6 +542,39 @@ impl<B: Backend> MedAsr<B> {
     }
 }
 
+/// LoRA training with the CTC loss (whole model in the CPU autodiff graph,
+/// weights in their GGUF storage).
+pub(crate) struct MedAsrTrainer {
+    m: MedAsr<crate::qlora::Ad>,
+}
+
+impl MedAsrTrainer {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        Ok(MedAsrTrainer { m: MedAsr::load(gguf, &Default::default())? })
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for MedAsrTrainer {
+    fn linears(&mut self) -> Vec<(String, &mut FastLinear<crate::qlora::Ad>)> {
+        self.m.linears_mut()
+    }
+
+    fn loss(&self, audio: &[f32], text: &str, _language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        let m = &self.m;
+        // SentencePiece unigram (scores are log-probs), dummy-prefix ▁.
+        let mut targets = m.tok.encode_unigram(text.trim(), true);
+        if targets.is_empty() {
+            return Err(SessionError::Other("medasr: empty training transcript".into()));
+        }
+        // The CTC path ends in `</s>` (dropped from the text on output).
+        if m.tok.eos_id >= 0 {
+            targets.push(m.tok.eos_id);
+        }
+        let logits = m.logits(audio).ok_or_else(|| SessionError::Other("medasr: training clip too short".into()))?;
+        crate::lora_train::ctc_loss(logits, &targets, m.hp.ctc_blank_id, &m.device)
+    }
+}
+
 impl<B: Backend> Session for MedAsr<B> {
     fn arch(&self) -> &'static str {
         "medasr"
@@ -507,34 +591,10 @@ impl<B: Backend> Session for MedAsr<B> {
         let mut n_tokens = 0usize;
         let mut res = stamp_result(
             || {
-                let mel_res = self.mel.compute(audio, None);
-                if mel_res.n_frames < self.hp.enc_sub_kernel {
+                let Some(logits_t) = self.logits(audio) else {
                     return Ok(Transcript::new(String::new()));
-                }
-                // Transpose [n_mels, T_mel] -> [T_mel, n_mels]
-                let mut t_major = vec![0.0f32; mel_res.n_frames * mel_res.n_mels];
-                for mi in 0..mel_res.n_mels {
-                    for t in 0..mel_res.n_frames {
-                        t_major[t * mel_res.n_mels + mi] = mel_res.mel[mi * mel_res.n_frames + t];
-                    }
-                }
-                let mel_in = Tensor::<B, 2>::from_data(
-                    TensorData::new(t_major, [mel_res.n_frames, mel_res.n_mels]),
-                    &self.device,
-                );
-                let mut x = self.run_subsampling(mel_in);
-                let t_enc = x.dims()[0];
-                if t_enc == 0 {
-                    return Ok(Transcript::new(String::new()));
-                }
-                let hd = self.hp.enc_hidden / self.hp.enc_n_heads;
-                let (cos, sin) = build_rope_tables(t_enc, hd, self.hp.enc_rope_theta, &self.device);
-                for b in &self.blocks {
-                    x = self.run_block(b, x, &cos, &sin);
-                }
-                x = lasr_layer_norm(x, &self.enc_out_norm_w, self.hp.enc_layer_norm_eps);
-                let logits_t = x.lin(&self.ctc_proj_w_t)
-                    + self.ctc_proj_b.clone().unsqueeze_dim::<2>(0);
+                };
+                let t_enc = logits_t.dims()[0];
                 let logits: Vec<f32> = logits_t.to_data().to_vec().unwrap();
                 let (tokens, frames) = decode_ctc_greedy(
                     &logits,

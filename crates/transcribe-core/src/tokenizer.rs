@@ -151,6 +151,38 @@ fn pretokenize(text: &str, pre: Pretokenizer) -> Vec<String> {
         .collect()
 }
 
+/// SentencePiece `nmt_nfkc` approximation: NFKC compatibility mappings and
+/// whitespace normalization (optionally collapsing runs and trimming).
+fn sp_normalize(text: &str, remove_extra_whitespaces: bool) -> String {
+    let mut ws = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\t' | '\n' | '\r' => ws.push(' '),
+            '…' => ws.push_str("..."),
+            '\u{00A0}' | '\u{3000}' => ws.push(' '),
+            c if ('\u{FF01}'..='\u{FF5E}').contains(&c) => {
+                ws.push(char::from_u32(c as u32 - 0xFF01 + 0x21).unwrap())
+            }
+            c if ('\u{FB00}'..='\u{FB04}').contains(&c) => {
+                let lig = ["ff", "fi", "fl", "ffi", "ffl"];
+                ws.push_str(lig[(c as u32 - 0xFB00) as usize]);
+            }
+            c => ws.push(c),
+        }
+    }
+    if remove_extra_whitespaces {
+        let mut collapsed = String::new();
+        for c in ws.chars() {
+            if c == ' ' && collapsed.ends_with(' ') {
+                continue;
+            }
+            collapsed.push(c);
+        }
+        ws = collapsed.trim_end().to_string();
+    }
+    ws
+}
+
 // ---- BPE workspace -----------------------------------------------------------
 
 const MERGE_SEP: char = '\u{0}';
@@ -192,7 +224,6 @@ pub struct Tokenizer {
     piece_to_id: HashMap<String, i32>,
     merge_rank: HashMap<String, i32>,
     token_type: Vec<i32>,
-    #[allow(dead_code)]
     scores: Vec<f32>,
     special_pieces: HashMap<String, i32>,
     unk_id: i32,
@@ -573,33 +604,7 @@ impl Tokenizer {
         let lo = lo.max(0);
         let hi = if hi < 0 || hi > n_vocab { n_vocab } else { hi };
 
-        // nmt_nfkc approximation: NFKC compat mappings + whitespace norm.
-        let mut ws = String::new();
-        for ch in text.chars() {
-            match ch {
-                '\t' | '\n' | '\r' => ws.push(' '),
-                '…' => ws.push_str("..."),
-                '\u{00A0}' | '\u{3000}' => ws.push(' '),
-                c if ('\u{FF01}'..='\u{FF5E}').contains(&c) => {
-                    ws.push(char::from_u32(c as u32 - 0xFF01 + 0x21).unwrap())
-                }
-                c if ('\u{FB00}'..='\u{FB04}').contains(&c) => {
-                    let lig = ["ff", "fi", "fl", "ffi", "ffl"];
-                    ws.push_str(lig[(c as u32 - 0xFB00) as usize]);
-                }
-                c => ws.push(c),
-            }
-        }
-        if remove_extra_whitespaces {
-            let mut collapsed = String::new();
-            for c in ws.chars() {
-                if c == ' ' && collapsed.ends_with(' ') {
-                    continue;
-                }
-                collapsed.push(c);
-            }
-            ws = collapsed.trim_end().to_string();
-        }
+        let ws = sp_normalize(text, remove_extra_whitespaces);
         if ws.is_empty() {
             return out_ids;
         }
@@ -668,6 +673,69 @@ impl Tokenizer {
         out_ids
     }
 
+    /// SentencePiece unigram encode: the Viterbi segmentation maximising the
+    /// summed piece scores (log-probs) over normal and user-defined pieces;
+    /// characters no piece covers become `<unk>` (score `min - 10`, runs
+    /// collapsed), as sentencepiece does. Spaces become `▁`; `dummy_prefix`
+    /// adds one in front.
+    pub fn encode_unigram(&self, text: &str, dummy_prefix: bool) -> Vec<i32> {
+        let ws = sp_normalize(text, true);
+        if ws.is_empty() {
+            return Vec::new();
+        }
+        let mut chars: Vec<char> = Vec::with_capacity(ws.len() + 1);
+        if dummy_prefix {
+            chars.push('\u{2581}');
+        }
+        chars.extend(ws.chars().map(|c| if c == ' ' { '\u{2581}' } else { c }));
+        let n = chars.len();
+        let usable = |id: i32| matches!(self.token_type_at(id), 1 | 4);
+        let score = |id: i32| self.scores.get(id as usize).copied().unwrap_or(0.0);
+        let min_score = (0..self.tokens.len() as i32).filter(|&id| usable(id)).map(score).fold(f32::INFINITY, f32::min);
+        let unk_score = if min_score.is_finite() { min_score - 10.0 } else { -10.0 };
+        let max_len = self.tokens.iter().map(|t| t.chars().count()).max().unwrap_or(1);
+        // best[i]: (score, piece id, start) of the best segmentation of chars[..i].
+        let mut best: Vec<(f32, i32, usize)> = vec![(f32::NEG_INFINITY, -1, 0); n + 1];
+        best[0].0 = 0.0;
+        let mut piece = String::new();
+        for start in 0..n {
+            let base = best[start].0;
+            if base == f32::NEG_INFINITY {
+                continue;
+            }
+            piece.clear();
+            let mut covered = false;
+            for end in start + 1..=(start + max_len).min(n) {
+                piece.push(chars[end - 1]);
+                if let Some(&id) = self.piece_to_id.get(piece.as_str()) {
+                    if usable(id) {
+                        covered |= end == start + 1;
+                        let sc = base + score(id);
+                        if sc > best[end].0 {
+                            best[end] = (sc, id, start);
+                        }
+                    }
+                }
+            }
+            if !covered {
+                let sc = base + unk_score;
+                if sc > best[start + 1].0 {
+                    best[start + 1] = (sc, self.unk_id, start);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut i = n;
+        while i > 0 {
+            let (_, id, start) = best[i];
+            out.push(id);
+            i = start;
+        }
+        out.reverse();
+        out.dedup_by(|a, b| *a == self.unk_id && *b == self.unk_id);
+        out
+    }
+
     /// Charwise encode (GigaAM non-e2e): every codepoint is its own token.
     pub fn encode_char(&self, text: &str) -> Vec<i32> {
         let mut out = Vec::new();
@@ -689,6 +757,50 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A unigram tokenizer over `(piece, score)`; ids in order, id 0 `<unk>`.
+    fn unigram(pieces: &[(&str, f32)]) -> Tokenizer {
+        let mut tokens = vec!["<unk>".to_string()];
+        let mut scores = vec![0.0];
+        let mut token_type = vec![2];
+        for &(p, sc) in pieces {
+            tokens.push(p.to_string());
+            scores.push(sc);
+            token_type.push(1);
+        }
+        let piece_to_id = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as i32)).collect();
+        Tokenizer {
+            model: "unigram".into(),
+            pre: Pretokenizer::Gpt2,
+            decode_mode: DecodeMode::SentencePiece,
+            tokens,
+            piece_to_id,
+            merge_rank: HashMap::new(),
+            token_type,
+            scores,
+            special_pieces: HashMap::new(),
+            unk_id: 0,
+            bos_id: -1,
+            eos_id: -1,
+            blank_id: -1,
+        }
+    }
+
+    /// Viterbi picks the best-scoring segmentation even when greedy pair
+    /// merging could not reach it (no intermediate pieces), and unknown
+    /// characters collapse into one `<unk>`.
+    #[test]
+    fn unigram_encode_is_viterbi_over_scores() {
+        let t = unigram(&[("\u{2581}so", -3.0), ("\u{2581}", -2.0), ("s", -4.0), ("o", -4.0), ("\u{2581}s", -9.0), ("ab", -5.0), ("a", -3.0), ("b", -3.0)]);
+        // "▁so" (-3) beats "▁"+"s"+"o" (-10) and "▁s"+"o" (-13).
+        assert_eq!(t.encode_unigram("so", true), vec![1]);
+        // No dummy prefix: "s"+"o".
+        assert_eq!(t.encode_unigram("so", false), vec![3, 4]);
+        // "a"+"b" (-6) loses to "ab" (-5); the space becomes ▁.
+        assert_eq!(t.encode_unigram("so ab", true), vec![1, 2, 6]);
+        // Unknown run "zz" -> one <unk>.
+        assert_eq!(t.encode_unigram("zz so", false), vec![0, 1]);
+    }
 
     /// Splits as HF tokenizers' engine produces them for the tokenizer.json
     /// patterns, with transcribe.cpp's two deliberate
