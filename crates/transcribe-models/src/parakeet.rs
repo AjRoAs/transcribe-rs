@@ -1119,12 +1119,25 @@ fn predictor_step(
     for (l, layer) in pred.lstm.iter().enumerate() {
         let ph = &prev.h[l];
         let pc = &prev.c[l];
-        for r in 0..4 * h_dim {
+        let gate = |r: usize| {
             let wx_r = &layer.wx[r * h_dim..(r + 1) * h_dim];
             let wh_r = &layer.wh[r * h_dim..(r + 1) * h_dim];
-            gates[r] = layer.b[r]
-                + crate::fast_linear::dot(wx_r, &x)
-                + crate::fast_linear::dot(wh_r, ph);
+            layer.b[r] + crate::fast_linear::dot(wx_r, &x) + crate::fast_linear::dot(wh_r, ph)
+        };
+        // Rows in parallel once the layer is big enough (each row is the
+        // same two dots either way): a 640-wide layer is 3.3 M multiply-adds
+        // per emitted token.
+        if 8 * h_dim * h_dim >= 1 << 19 {
+            use rayon::prelude::*;
+            gates.par_chunks_mut(64).enumerate().for_each(|(ci, g)| {
+                for (j, o) in g.iter_mut().enumerate() {
+                    *o = gate(ci * 64 + j);
+                }
+            });
+        } else {
+            for (r, o) in gates.iter_mut().enumerate() {
+                *o = gate(r);
+            }
         }
         for j in 0..h_dim {
             let i_g = 1.0 / (1.0 + (-gates[j]).exp());
@@ -1151,25 +1164,23 @@ fn precompute_enc_proj(joint: &HostJoint, enc_out: &[f32], t_enc: usize) -> Vec<
     out
 }
 
-fn joint_step(
-    joint: &HostJoint,
-    enc_proj: &[f32],
-    pred_out: &[f32],
-    pred_proj_buf: &mut [f32],
-    logits: &mut [f32],
-) {
-    let jh = joint.joint_h;
-    matvec_add(&joint.pred_w, pred_out, &joint.pred_b, jh, joint.pred_hidden, pred_proj_buf);
-    for i in 0..jh {
-        let s = enc_proj[i] + pred_proj_buf[i];
-        pred_proj_buf[i] = match joint.activation.as_str() {
-            "relu" => s.max(0.0),
-            "sigmoid" => 1.0 / (1.0 + (-s).exp()),
-            "tanh" => s.tanh(),
-            _ => s.max(0.0),
-        };
+/// The predictor half of the joint, `pred_w @ pred_out + pred_b`: it only
+/// changes when a token is emitted, so the decoders compute it then, not
+/// per frame.
+fn joint_pred_proj(joint: &HostJoint, pred_out: &[f32], pred_proj: &mut [f32]) {
+    matvec_add(&joint.pred_w, pred_out, &joint.pred_b, joint.joint_h, joint.pred_hidden, pred_proj);
+}
+
+fn joint_step(joint: &HostJoint, enc_proj: &[f32], pred_proj: &[f32], hidden: &mut [f32], logits: &mut [f32]) {
+    let act: fn(f32) -> f32 = match joint.activation.as_str() {
+        "sigmoid" => |s| 1.0 / (1.0 + (-s).exp()),
+        "tanh" => |s| s.tanh(),
+        _ => |s| s.max(0.0),
+    };
+    for ((h, &e), &p) in hidden.iter_mut().zip(enc_proj).zip(pred_proj) {
+        *h = act(e + p);
     }
-    matvec_add(&joint.out_w, pred_proj_buf, &joint.out_b, joint.joint_n, jh, logits);
+    matvec_add(&joint.out_w, hidden, &joint.out_b, joint.joint_n, joint.joint_h, logits);
 }
 
 #[inline]
@@ -1197,9 +1208,9 @@ fn decode_tdt_greedy(w: &HostDecoderWeights, enc_out: &[f32], t_enc: usize, boos
     let enc_proj_all = precompute_enc_proj(joint, enc_out, t_enc);
     let mut state = LstmState::new(pred.lstm.len(), pred.pred_hidden);
     let mut next_state = LstmState::new(pred.lstm.len(), pred.pred_hidden);
-    let mut pred_proj_buf = vec![0.0f32; joint.joint_h];
+    let mut pred_proj = vec![0.0f32; joint.joint_h];
+    let mut hidden = vec![0.0f32; joint.joint_h];
     let mut logits = vec![0.0f32; joint.joint_n];
-    let mut decoder_out = vec![0.0f32; pred.pred_hidden];
 
     let mut out_tokens = Vec::new();
     let mut last_token: i32 = -1;
@@ -1215,11 +1226,12 @@ fn decode_tdt_greedy(w: &HostDecoderWeights, enc_out: &[f32], t_enc: usize, boos
     while step < t_enc && iter < max_iters && (!global_budget || steps_remaining > 0) {
         iter += 1;
         if predictor_dirty {
-            decoder_out = predictor_step(pred, last_token, &state, &mut next_state);
+            let decoder_out = predictor_step(pred, last_token, &state, &mut next_state);
+            joint_pred_proj(joint, &decoder_out, &mut pred_proj);
             predictor_dirty = false;
         }
         let enc_proj = &enc_proj_all[step * joint.joint_h..(step + 1) * joint.joint_h];
-        joint_step(joint, enc_proj, &decoder_out, &mut pred_proj_buf, &mut logits);
+        joint_step(joint, enc_proj, &pred_proj, &mut hidden, &mut logits);
 
         let pred_token = match boost {
             Some(b) => b.biased_argmax(boost_state, &logits[..n_token_cls], blank_id, &mut boosted),
@@ -1287,9 +1299,9 @@ fn decode_rnnt_greedy_impl(
 
     let enc_proj_all = precompute_enc_proj(joint, enc_out, t_enc);
     let mut next_state = LstmState::new(pred.lstm.len(), pred.pred_hidden);
-    let mut pred_proj_buf = vec![0.0f32; joint.joint_h];
+    let mut pred_proj = vec![0.0f32; joint.joint_h];
+    let mut hidden = vec![0.0f32; joint.joint_h];
     let mut logits = vec![0.0f32; joint.joint_n];
-    let mut decoder_out = vec![0.0f32; pred.pred_hidden];
 
     let mut step = 0usize;
     let mut new_symbols = 0usize;
@@ -1300,11 +1312,12 @@ fn decode_rnnt_greedy_impl(
     while step < t_enc && iter < max_iters {
         iter += 1;
         if predictor_dirty {
-            decoder_out = predictor_step(pred, *last_token_io, state_io, &mut next_state);
+            let decoder_out = predictor_step(pred, *last_token_io, state_io, &mut next_state);
+            joint_pred_proj(joint, &decoder_out, &mut pred_proj);
             predictor_dirty = false;
         }
         let enc_proj = &enc_proj_all[step * joint.joint_h..(step + 1) * joint.joint_h];
-        joint_step(joint, enc_proj, &decoder_out, &mut pred_proj_buf, &mut logits);
+        joint_step(joint, enc_proj, &pred_proj, &mut hidden, &mut logits);
 
         let pred_token = match boost {
             Some(b) => b.biased_argmax(boost_state, &logits[..n_token_cls], blank_id, &mut boosted),
