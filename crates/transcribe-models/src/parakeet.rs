@@ -1397,6 +1397,8 @@ pub struct Parakeet<B: Backend> {
     decoder: HostDecoderWeights,
     stream: Option<StreamingState<B>>,
     stream_att_context_right: Option<i32>,
+    /// Language of the native stream (`StreamSession::begin`).
+    stream_language: Option<String>,
     /// Buffered streaming window `(left_samples, chunk_samples, right_samples)`.
     stream_buffered_samples: Option<(usize, usize, usize)>,
     stream_buffered_pos: usize,
@@ -1688,6 +1690,7 @@ impl<B: Backend> Parakeet<B> {
             decoder,
             stream: None,
             stream_att_context_right: None,
+            stream_language: None,
             stream_buffered_samples: None,
             stream_buffered_pos: 0,
             diar,
@@ -2446,6 +2449,42 @@ impl<B: Backend> Parakeet<B> {
         });
     }
 
+    /// Mel frames of the first chunk and of every later one: NeMo's
+    /// cache-aware `chunk_size` `[1 + sub*right, sub*(right+1)]`, so that every
+    /// chunk after the first, with its pre-encode history, starts on the
+    /// subsampling grid of the offline encoder.
+    fn stream_chunk_mel_frames(&self) -> (usize, usize) {
+        let right_ctx = self.stream_att_context_right.unwrap_or(self.hp.enc_att_context_right);
+        let sub = self.hp.enc_subsampling_factor;
+        let chunk = (right_ctx + 1).max(1) as usize * sub;
+        (chunk + 1 - sub, chunk)
+    }
+
+    /// Runs `n_new` new mel frames (row-major `[n_mels * n_new]`) through the
+    /// streaming encoder, after the pre-encode history of the previous chunk.
+    fn process_stream_mel(&mut self, mel: Vec<f32>, n_new: usize) -> Result<String, SessionError> {
+        let n_mels = self.hp.fe_num_mels;
+        let hist_len = self.hp.enc_stream_pre_encode_cache_size;
+        let st = self.stream.as_mut().unwrap();
+        let (mel_in, total_frames, drop_extra) = if st.started && hist_len > 0 {
+            let h_frames = st.mel_history.len() / n_mels;
+            let total = h_frames + n_new;
+            let mut combined = vec![0.0f32; n_mels * total];
+            for m in 0..n_mels {
+                combined[m * total..m * total + h_frames].copy_from_slice(&st.mel_history[m * h_frames..(m + 1) * h_frames]);
+                combined[m * total + h_frames..(m + 1) * total].copy_from_slice(&mel[m * n_new..(m + 1) * n_new]);
+            }
+            (combined, total, self.hp.enc_stream_drop_extra_pre_encoded)
+        } else {
+            (mel.clone(), n_new, 0)
+        };
+        if hist_len > 0 && n_new >= hist_len {
+            st.mel_history = mel_frames(&mel, n_mels, n_new, n_new - hist_len, hist_len);
+        }
+        st.started = true;
+        self.process_streaming_chunk(&mel_in, total_frames, drop_extra)
+    }
+
     fn process_streaming_chunk(&mut self, mel_chunk: &[f32], n_mel_frames: usize, drop_extra: usize) -> Result<String, SessionError> {
         let pre = self.run_pre_encode(mel_chunk, self.hp.fe_num_mels, n_mel_frames);
         let [t_pre, d_model] = pre.dims();
@@ -2486,7 +2525,7 @@ impl<B: Backend> Parakeet<B> {
         }
         st.valid_cache_len = (st.valid_cache_len + t_q_new).min(t_cache);
 
-        x = self.apply_prompt_mlp(x, None);
+        x = self.apply_prompt_mlp(x, self.stream_language.as_deref());
         let enc_vec = crate::host_vec(&x);
 
         let prev_len = st.emitted_tokens.len();
@@ -2515,6 +2554,42 @@ impl<B: Backend> Parakeet<B> {
         self.stream = Some(st);
         Ok(self.tok.decode(&new_ids))
     }
+}
+
+/// Samples kept before a streaming chunk's first mel frame: enough for its
+/// STFT window (`pad` = n_fft/2) and pre-emphasis to see real audio, whole hops.
+fn stream_mel_margin(hop: usize, pad: usize) -> usize {
+    (pad + 1).div_ceil(hop) * hop
+}
+
+/// The next streaming chunk's mel frames, equal to the offline mel's frames
+/// at the same positions: `buf` starts `stream_mel_margin` samples before the
+/// chunk's first frame (at 0 before the first chunk), and the last frame's
+/// STFT window must end in real audio, not padding. Returns the row-major
+/// mel, its frame count and how many samples of `buf` to drop.
+fn next_stream_mel(
+    mel: &MelFrontend,
+    buf: &[f32],
+    started: bool,
+    (first_frames, chunk_frames): (usize, usize),
+    hop: usize,
+    pad: usize,
+) -> Option<(Vec<f32>, usize, usize)> {
+    let margin = stream_mel_margin(hop, pad);
+    let (lead, n_new) = if started { (margin, chunk_frames) } else { (0, first_frames) };
+    let need = lead + (n_new - 1) * hop + pad;
+    if buf.len() < need {
+        return None;
+    }
+    let r = mel.compute(&buf[..need], None);
+    Some((mel_frames(&r.mel, r.n_mels, r.n_frames, lead / hop, n_new), n_new, lead + n_new * hop - margin))
+}
+
+/// Frames `from..from + n` of a row-major `[n_mels * n_frames]` mel.
+fn mel_frames(mel: &[f32], n_mels: usize, n_frames: usize, from: usize, n: usize) -> Vec<f32> {
+    (0..n_mels)
+        .flat_map(|m| mel[m * n_frames + from..m * n_frames + from + n].iter().copied())
+        .collect()
 }
 
 /// LoRA training of the encoder through the frozen host decoder: the
@@ -2788,6 +2863,10 @@ impl<B: Backend> Session for Parakeet<B> {
 }
 
 impl<B: Backend> StreamSession for Parakeet<B> {
+    fn begin(&mut self, params: &RunParams) {
+        self.stream_language = params.language.clone();
+    }
+
     fn feed(&mut self, audio: &[f32]) -> Result<Option<String>, SessionError> {
         if self.stream.is_none() {
             self.init_stream_state();
@@ -2831,54 +2910,17 @@ impl<B: Backend> StreamSession for Parakeet<B> {
             return Ok(None);
         }
 
-        let right_ctx = self.stream_att_context_right.unwrap_or(self.hp.enc_att_context_right);
-        let chunk_enc_frames = (right_ctx + 1).max(1) as usize;
-        let chunk_mel_frames = chunk_enc_frames * self.hp.enc_subsampling_factor;
-        let chunk_samples = chunk_mel_frames * self.hp.fe_hop_length;
-
+        let frames = self.stream_chunk_mel_frames();
+        let (hop, pad) = (self.hp.fe_hop_length, self.hp.fe_n_fft / 2);
         let mut emitted = false;
-        while self.stream.as_ref().unwrap().pcm_buf.len() >= chunk_samples {
-            let pcm_chunk: Vec<f32> = self
-                .stream
-                .as_mut()
-                .unwrap()
-                .pcm_buf
-                .drain(..chunk_samples)
-                .collect();
-            let mel_res = self.mel.compute(&pcm_chunk, None);
-            let n_mels = mel_res.n_mels;
-            let n_new = mel_res.n_frames;
-            let hist_len = self.hp.enc_stream_pre_encode_cache_size;
-            let started = self.stream.as_ref().unwrap().started;
-
-            let (mel_in, total_frames, drop_extra) = if started && hist_len > 0 {
-                let hist = &self.stream.as_ref().unwrap().mel_history;
-                let h_frames = hist.len() / n_mels;
-                let mut combined = vec![0.0f32; n_mels * (h_frames + n_new)];
-                for m in 0..n_mels {
-                    combined[m * (h_frames + n_new)..m * (h_frames + n_new) + h_frames]
-                        .copy_from_slice(&hist[m * h_frames..(m + 1) * h_frames]);
-                    combined[m * (h_frames + n_new) + h_frames..(m + 1) * (h_frames + n_new)]
-                        .copy_from_slice(&mel_res.mel[m * n_new..(m + 1) * n_new]);
-                }
-                (combined, h_frames + n_new, self.hp.enc_stream_drop_extra_pre_encoded)
-            } else {
-                (mel_res.mel.clone(), n_new, 0)
+        loop {
+            let st = self.stream.as_ref().unwrap();
+            let Some((mel, n_new, used)) = next_stream_mel(&self.mel, &st.pcm_buf, st.started, frames, hop, pad) else {
+                break;
             };
-
-            if hist_len > 0 && n_new >= hist_len {
-                let mut new_hist = vec![0.0f32; n_mels * hist_len];
-                for m in 0..n_mels {
-                    new_hist[m * hist_len..(m + 1) * hist_len]
-                        .copy_from_slice(&mel_res.mel[m * n_new + (n_new - hist_len)..(m + 1) * n_new]);
-                }
-                self.stream.as_mut().unwrap().mel_history = new_hist;
-            }
-            self.stream.as_mut().unwrap().started = true;
-
-            emitted |= !self.process_streaming_chunk(&mel_in, total_frames, drop_extra)?.is_empty();
+            self.stream.as_mut().unwrap().pcm_buf.drain(..used);
+            emitted |= !self.process_stream_mel(mel, n_new)?.is_empty();
         }
-
         if !emitted {
             return Ok(None);
         }
@@ -2919,12 +2961,21 @@ impl<B: Backend> StreamSession for Parakeet<B> {
             }
             return self.run(&st.pcm_buf, &RunParams::default());
         }
+        // The tail, with the history and frame drop of any other chunk and
+        // the right-edge padding of the offline mel.
+        let pad = self.hp.fe_n_fft / 2;
+        let lead = if st.started { stream_mel_margin(self.hp.fe_hop_length, pad) } else { 0 };
+        // The mel frontend needs more than `pad` samples.
+        let rem = (st.pcm_buf.len() > lead.max(pad)).then(|| self.mel.compute(&st.pcm_buf, None));
         self.stream = Some(st);
-        if !self.stream.as_ref().unwrap().pcm_buf.is_empty() {
-            let rem: Vec<f32> = self.stream.as_mut().unwrap().pcm_buf.drain(..).collect();
-            let mel_res = self.mel.compute(&rem, None);
-            if mel_res.n_frames > 0 {
-                let _ = self.process_streaming_chunk(&mel_res.mel, mel_res.n_frames, 0)?;
+        if let Some(mel_res) = rem {
+            let (_, chunk_frames) = self.stream_chunk_mel_frames();
+            let mut from = lead / self.hp.fe_hop_length;
+            while from < mel_res.n_frames {
+                let n = chunk_frames.min(mel_res.n_frames - from);
+                let mel = mel_frames(&mel_res.mel, mel_res.n_mels, mel_res.n_frames, from, n);
+                self.process_stream_mel(mel, n)?;
+                from += n;
             }
         }
         let st = self.stream.take().unwrap();
@@ -2935,6 +2986,53 @@ impl<B: Backend> StreamSession for Parakeet<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Chunked streaming mel (then the flush tail) must equal the offline
+    /// mel frame for frame: per-chunk mels had edge padding, an extra frame
+    /// per chunk and a first chunk off the subsampling grid.
+    #[test]
+    fn stream_mel_matches_offline() {
+        let (hop, pad) = (160, 256);
+        let mel = MelFrontend::new(MelConfig {
+            sample_rate: 16000,
+            num_mels: 128,
+            n_fft: 512,
+            win_length: 400,
+            hop_length: hop,
+            pre_emphasis: 0.97,
+            f_min: 0.0,
+            f_max: 8000.0,
+            pad_mode: PadMode::Reflect,
+            window_type: WindowType::HannSymmetric,
+            normalize: NormalizeMode::None,
+            ..MelConfig::default()
+        });
+        let pcm: Vec<f32> = (0..16000 * 4 + 1234).map(|i| ((i as f32 * 0.37).sin() + (i as f32 * 0.011).cos()) * 0.3).collect();
+        let off = mel.compute(&pcm, None);
+        let frames = (105, 112);
+
+        let (mut buf, mut started, mut pos, mut chunks) = (Vec::new(), false, 0usize, Vec::new());
+        for piece in pcm.chunks(1000) {
+            buf.extend_from_slice(piece);
+            while let Some((m, n, used)) = next_stream_mel(&mel, &buf, started, frames, hop, pad) {
+                chunks.push((pos, m, n));
+                pos += n;
+                buf.drain(..used);
+                started = true;
+            }
+        }
+        assert_eq!(chunks[0].2, 105);
+        let lead = stream_mel_margin(hop, pad) / hop;
+        let tail = mel.compute(&buf, None);
+        chunks.push((pos, mel_frames(&tail.mel, tail.n_mels, tail.n_frames, lead, tail.n_frames - lead), tail.n_frames - lead));
+        assert_eq!(pos + tail.n_frames - lead, off.n_frames);
+
+        for (at, m, n) in chunks {
+            let want = mel_frames(&off.mel, off.n_mels, off.n_frames, at, n);
+            let diff = m.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(diff < 1e-4, "frames {at}..{}: max diff {diff}", at + n);
+        }
+    }
 
     #[test]
     fn test_pre_encode_time_out() {

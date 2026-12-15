@@ -109,6 +109,17 @@ fn silence_threshold(rms: &[f32]) -> f32 {
     (peak * 0.08).max(0.0025)
 }
 
+/// How much of a new hypothesis [`Streamer::absorb`] commits.
+#[derive(Clone, Copy)]
+enum Commit {
+    /// The prefix it shares with the previous hypothesis.
+    Agreed,
+    /// All but its last word.
+    AllButLast,
+    /// All of it.
+    All,
+}
+
 impl Streamer {
     pub fn new(cfg: StreamConfig, params: RunParams) -> Self {
         Streamer {
@@ -152,11 +163,17 @@ impl Streamer {
         delta
     }
 
-    /// Take a new hypothesis for the current segment. `all` commits it
-    /// whole; otherwise only the prefix it shares with the previous one.
-    fn absorb(&mut self, hyp: &str, all: bool) -> String {
+    /// Take a new hypothesis for the current segment and commit the part
+    /// `commit` says.
+    fn absorb(&mut self, hyp: &str, commit: Commit) -> String {
         let cur = units(hyp);
-        let agreed = if all { cur.len() } else { cur.iter().zip(&self.prev).take_while(|(a, b)| same(a, b)).count() };
+        let agreed = match commit {
+            Commit::All => cur.len(),
+            // An append-only stream can still extend its last word
+            // ("a ca" -> "a cabo"): it stays tentative until the next one starts.
+            Commit::AllButLast => cur.len().saturating_sub(1),
+            Commit::Agreed => cur.iter().zip(&self.prev).take_while(|(a, b)| same(a, b)).count(),
+        };
         let delta = if agreed > self.seg_committed {
             let d = self.commit(&cur[self.seg_committed..agreed]);
             self.seg_committed = agreed;
@@ -187,11 +204,14 @@ impl Streamer {
                 }
             }
             if let Some(ns) = session.native_stream() {
+                if !self.native_started {
+                    ns.begin(&self.params);
+                }
                 self.native_started = true;
                 let append_only = ns.append_only();
                 let Some(hyp) = ns.feed(pcm)? else { return Ok(None) };
                 let before = self.tentative.clone();
-                let delta = self.absorb(&hyp, append_only);
+                let delta = self.absorb(&hyp, if append_only { Commit::AllButLast } else { Commit::Agreed });
                 return Ok((!delta.is_empty() || before != self.tentative).then(|| self.update(delta, false)));
             }
         }
@@ -220,7 +240,7 @@ impl Streamer {
             let delta = if speech_len != self.flushed_speech {
                 let text = session.run(&self.buf, &self.params)?.text;
                 self.flushed_speech = speech_len;
-                Some(self.absorb(&text, true))
+                Some(self.absorb(&text, Commit::All))
             } else {
                 None
             };
@@ -239,7 +259,7 @@ impl Streamer {
             let cut = (q * FRAME + FRAME / 2).min(self.buf.len());
             let text = session.run(&self.buf[..cut], &self.params)?.text;
             let first_units = units(&text).len();
-            let delta = self.absorb(&text, true);
+            let delta = self.absorb(&text, Commit::All);
             // Units committed beyond the cut belong to the audio that stays.
             let carried = self.seg_committed.saturating_sub(first_units);
             self.buf.drain(..cut);
@@ -249,7 +269,7 @@ impl Streamer {
         }
         let text = session.run(&self.buf, &self.params)?.text;
         let before = self.tentative.clone();
-        let delta = self.absorb(&text, false);
+        let delta = self.absorb(&text, Commit::Agreed);
         Ok((!delta.is_empty() || before != self.tentative).then(|| self.update(delta, false)))
     }
 
@@ -269,7 +289,7 @@ impl Streamer {
             // Trailing silence: what was tentative stands.
             join(&self.prev)
         };
-        let delta = self.absorb(&text, true);
+        let delta = self.absorb(&text, Commit::All);
         self.buf.clear();
         self.end_segment();
         self.native_started = false;
@@ -419,20 +439,27 @@ mod tests {
     }
 
     #[test]
+    fn append_only_stream_keeps_a_word_split_across_chunks() {
+        let hyps = vec!["se llevaron a ca", "se llevaron a cabo montajes", "se llevaron a cabo montajes parecidos"];
+        let mut s = Native { hyps, i: 0, append_only: true };
+        let mut st = Streamer::new(StreamConfig::default(), RunParams::default());
+        for _ in 0..3 {
+            st.feed(&mut s, &[0.0; 160]).unwrap();
+        }
+        st.finish(&mut s).unwrap();
+        assert_eq!(st.committed_text(), "se llevaron a cabo montajes parecidos");
+    }
+
+    #[test]
     fn native_hypotheses_commit_by_agreement_or_at_once() {
         let hyps = vec!["hola", "hola mundo", "Hola, mundo cruel"];
         for append_only in [false, true] {
             let mut s = Native { hyps: hyps.clone(), i: 0, append_only };
             let mut st = Streamer::new(StreamConfig::default(), RunParams::default());
             let ups: Vec<StreamUpdate> = (0..3).filter_map(|_| st.feed(&mut s, &[0.0; 160]).unwrap()).collect();
-            if append_only {
-                assert_eq!(ups[0].committed, "hola");
-                assert_eq!(ups[2].committed, " cruel");
-            } else {
-                assert_eq!((ups[0].committed.as_str(), ups[0].tentative.as_str()), ("", "hola"));
-                assert_eq!((ups[1].committed.as_str(), ups[1].tentative.as_str()), ("hola", "mundo"));
-                assert_eq!((ups[2].committed.as_str(), ups[2].tentative.as_str()), (" mundo", "cruel"));
-            }
+            assert_eq!((ups[0].committed.as_str(), ups[0].tentative.as_str()), ("", "hola"));
+            assert_eq!((ups[1].committed.as_str(), ups[1].tentative.as_str()), ("hola", "mundo"));
+            assert_eq!((ups[2].committed.as_str(), ups[2].tentative.as_str()), (" mundo", "cruel"));
             let u = st.finish(&mut s).unwrap();
             assert!(st.committed_text().ends_with("cruel") && u.tentative.is_empty());
         }
