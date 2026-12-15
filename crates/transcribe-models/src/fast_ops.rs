@@ -44,6 +44,122 @@ pub(crate) fn use_fast<const D: usize, B: Backend>(x: &Tensor<B, D>) -> bool {
     is_cpu_backend::<B>() && x.dims().iter().product::<usize>() >= MIN_PAR_ELEMS
 }
 
+/// How a LayerNorm applies `sqrt(var + eps)`: `centered / s` or
+/// `centered * s.recip()` (both forms occur across the families, and they
+/// round differently).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LnScale {
+    Div,
+    MulRecip,
+}
+
+/// ndarray's `sum` of a contiguous lane (`numeric_util::unrolled_fold`):
+/// eight partial sums combined as `(p0 + p4), (p1 + p5), ...`, then the tail.
+#[inline]
+fn ndarray_sum(mut xs: &[f32]) -> f32 {
+    let mut acc = 0.0f32;
+    let mut p = [0.0f32; 8];
+    while xs.len() >= 8 {
+        for (pi, &x) in p.iter_mut().zip(&xs[..8]) {
+            *pi += x;
+        }
+        xs = &xs[8..];
+    }
+    acc += p[0] + p[4];
+    acc += p[1] + p[5];
+    acc += p[2] + p[6];
+    acc += p[3] + p[7];
+    for &x in xs {
+        acc += x;
+    }
+    acc
+}
+
+/// LayerNorm over the rows of a row-major CPU tensor, computed in one pass
+/// per row with exactly the operations of the burn form the families use:
+/// `mean_dim(1)` (ndarray's unrolled lane sum, then `/ n`), `x - mean`,
+/// `powf_scalar(2)` (`a * a`), `mean_dim(1)`, `+ eps`, `sqrt`, `/ s` or
+/// `* s.recip()` (burn's `recip`, so its rounding), `* w`, `+ b`. Same
+/// results; burn's form makes six to eight passes over the tensor and copies
+/// a shared input first.
+///
+/// `None` (the caller runs its burn form) off the CPU backend or when `x` is
+/// not in standard layout: ndarray sums a strided axis in another order.
+pub(crate) fn layer_norm_rows<B: Backend>(
+    x: &Tensor<B, 2>,
+    w: Option<&Tensor<B, 1>>,
+    b: Option<&Tensor<B, 1>>,
+    eps: f32,
+    scale: LnScale,
+) -> Option<Tensor<B, 2>> {
+    if !is_cpu_backend::<B>() {
+        return None;
+    }
+    let [rows, d] = x.dims();
+    if rows == 0 || d == 0 || !crate::fast_linear::with_host_array(x, |v| v.is_standard_layout()) {
+        return None;
+    }
+    let device = x.device();
+    let w = w.map(crate::host_vec);
+    let b = b.map(crate::host_vec);
+    let n = d as f32;
+    // Per row: centered values into `out`, the scale factor returned.
+    let center = |src: &[f32], o: &mut [f32]| -> f32 {
+        let mean = ndarray_sum(src) / n;
+        for (o, &a) in o.iter_mut().zip(src) {
+            *o = a - mean;
+        }
+        let mut sq = [0.0f32; 8];
+        let mut acc = 0.0f32;
+        let mut chunks = o.chunks_exact(8);
+        for c in &mut chunks {
+            for (s, &a) in sq.iter_mut().zip(c) {
+                *s += a * a;
+            }
+        }
+        acc += sq[0] + sq[4];
+        acc += sq[1] + sq[5];
+        acc += sq[2] + sq[6];
+        acc += sq[3] + sq[7];
+        for &a in chunks.remainder() {
+            acc += a * a;
+        }
+        (acc / n + eps).sqrt()
+    };
+    let finish = |o: &mut [f32], f: f32| {
+        for (i, v) in o.iter_mut().enumerate() {
+            let mut y = if scale == LnScale::Div { *v / f } else { *v * f };
+            if let Some(w) = &w {
+                y *= w[i];
+            }
+            if let Some(b) = &b {
+                y += b[i];
+            }
+            *v = y;
+        }
+    };
+    let par = rows * d >= MIN_PAR_ELEMS;
+    let out = with_host_slice(x, |src| {
+        let mut out = vec![0.0f32; src.len()];
+        let mut s = vec![0.0f32; rows];
+        if par {
+            out.par_chunks_mut(d).zip(src.par_chunks(d)).zip(s.par_iter_mut()).for_each(|((o, x), s)| *s = center(x, o));
+        } else {
+            out.chunks_mut(d).zip(src.chunks(d)).zip(s.iter_mut()).for_each(|((o, x), s)| *s = center(x, o));
+        }
+        if scale == LnScale::MulRecip {
+            s = crate::host_vec(&Tensor::<B, 1>::from_data(TensorData::new(s, [rows]), &device).recip());
+        }
+        if par {
+            out.par_chunks_mut(d).zip(s.par_iter()).for_each(|(o, &f)| finish(o, f));
+        } else {
+            out.chunks_mut(d).zip(&s).for_each(|(o, &f)| finish(o, f));
+        }
+        out
+    });
+    Some(Tensor::from_data(TensorData::new(out, [rows, d]), &device))
+}
+
 /// Logistic sigmoid with burn's formula, `exp(-log(1 + exp(-x)))`
 /// (burn-ndarray has no override: five element-wise passes, the first of
 /// which copies a shared input), as one parallel map on large CPU tensors.

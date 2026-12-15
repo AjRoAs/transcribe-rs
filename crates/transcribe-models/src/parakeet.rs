@@ -745,6 +745,9 @@ fn pre_encode_freq_out(n_mels: usize, causal: bool) -> usize {
 }
 
 fn layer_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
+    if let Some(y) = crate::fast_ops::layer_norm_rows(&x, Some(w), Some(b), K_LN_EPS, crate::fast_ops::LnScale::Div) {
+        return y;
+    }
     let mean = x.clone().mean_dim(1);
     let diff = x - mean;
     let var = diff.clone().powf_scalar(2.0).mean_dim(1);
@@ -879,8 +882,11 @@ fn rel_shift<B: Backend>(
     device: &B::Device,
 ) -> Tensor<B, 3> {
     let [n_heads, _, _] = bd_raw.dims();
-    // Fast device-side path for full-context self-attention (avoids GPU<->CPU sync per layer).
-    if q_offset == 0 && t_q == t_kv && pos_len == 2 * t_kv - 1 && zero_index == (t_kv - 1) as i32 {
+    let cpu = crate::fast_linear::is_cpu_backend::<B>();
+    // Fast device-side path for full-context self-attention (avoids GPU<->CPU
+    // sync per layer). On the CPU the gather below is cheaper: burn's cat
+    // and strided reshapes copy element by element.
+    if !cpu && q_offset == 0 && t_q == t_kv && pos_len == 2 * t_kv - 1 && zero_index == (t_kv - 1) as i32 {
         let zeros = Tensor::<B, 3>::zeros([n_heads, t_q, 1], device);
         let y = Tensor::cat(vec![zeros, bd_raw], 2)
             .reshape([n_heads, pos_len + 1, t_q])
@@ -889,23 +895,23 @@ fn rel_shift<B: Backend>(
             .slice([0..n_heads, 0..t_q, 0..t_kv]);
         return y;
     }
-    let raw = crate::host_vec(&bd_raw);
-    let mut out = vec![0.0f32; n_heads * t_q * t_kv];
-    for h in 0..n_heads {
-        let h_in = h * t_q * pos_len;
-        let h_out = h * t_q * t_kv;
-        for q in 0..t_q {
-            let row_in = h_in + q * pos_len;
-            let row_out = h_out + q * t_kv;
-            let q_abs = q_offset + q as i32;
-            for k in 0..t_kv {
+    // out[h, q, k] = raw[h, q, zero_index - (q_offset + q - k)], zero outside.
+    let gather = |raw: &[f32]| {
+        use rayon::prelude::*;
+        let mut out = vec![0.0f32; n_heads * t_q * t_kv];
+        out.par_chunks_mut(t_kv).enumerate().for_each(|(row, o)| {
+            let row_in = row * pos_len; // row = h * t_q + q
+            let q_abs = q_offset + (row % t_q) as i32;
+            for (k, o) in o.iter_mut().enumerate() {
                 let idx = zero_index - (q_abs - k as i32);
                 if idx >= 0 && (idx as usize) < pos_len {
-                    out[row_out + k] = raw[row_in + idx as usize];
+                    *o = raw[row_in + idx as usize];
                 }
             }
-        }
-    }
+        });
+        out
+    };
+    let out = if cpu { crate::fast_linear::with_host_slice(&bd_raw, gather) } else { gather(&crate::host_vec(&bd_raw)) };
     Tensor::from_data(TensorData::new(out, [n_heads, t_q, t_kv]), device)
 }
 

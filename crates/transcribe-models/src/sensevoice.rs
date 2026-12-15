@@ -153,6 +153,9 @@ pub(crate) fn layer_norm_eps<B: Backend>(
     beta: &Tensor<B, 1>,
     eps: f32,
 ) -> Tensor<B, 2> {
+    if let Some(y) = crate::fast_ops::layer_norm_rows(&x, Some(gamma), Some(beta), eps, crate::fast_ops::LnScale::Div) {
+        return y;
+    }
     let mean = x.clone().mean_dim(1);
     let diff = x - mean;
     let var = diff.clone().powf_scalar(2.0).mean_dim(1);

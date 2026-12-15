@@ -478,6 +478,9 @@ fn load_weights<B: Backend>(gguf: &GgufFile, hp: &CohereHParams, dev: &B::Device
 // ---- Math helpers ----
 
 fn layer_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
+    if let Some(y) = crate::fast_ops::layer_norm_rows(&x, Some(w), Some(b), LAYER_NORM_EPS, crate::fast_ops::LnScale::Div) {
+        return y;
+    }
     let mean = x.clone().mean_dim(1);
     let centered = x - mean;
     let var = centered.clone().powf_scalar(2.0).mean_dim(1);

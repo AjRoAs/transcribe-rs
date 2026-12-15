@@ -210,6 +210,9 @@ struct ConformerBlock<B: Backend> {
 }
 
 fn lasr_layer_norm<B: Backend>(x: Tensor<B, 2>, scale: &Tensor<B, 1>, eps: f32) -> Tensor<B, 2> {
+    if let Some(y) = crate::fast_ops::layer_norm_rows(&x, Some(scale), None, eps, crate::fast_ops::LnScale::MulRecip) {
+        return y;
+    }
     let mean = x.clone().mean_dim(1);
     let centered = x - mean;
     let var = centered.clone().powf_scalar(2.0).mean_dim(1);
