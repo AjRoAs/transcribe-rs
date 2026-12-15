@@ -36,6 +36,36 @@ pub(crate) trait LoraModel<A: Backend> {
     fn loss(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<Tensor<A, 1>, SessionError>;
 }
 
+/// Mean cross-entropy of `targets` read from `logits: [rows, vocab]`,
+/// target `j` at row `first + j` (teacher forcing: the row before it).
+///
+/// `TRANSCRIBE_LORA_CHECK=1` reports, per sample, how many targets are not
+/// the model's own top choice and the least likely ones. Fed a model's own
+/// greedy transcript every position must match; otherwise the targets are
+/// tokenized or formatted differently from what the model emits.
+pub(crate) fn target_xent<A: Backend>(logits: Tensor<A, 2>, first: usize, targets: &[i32], device: &A::Device) -> Tensor<A, 1> {
+    let [_, vocab] = logits.dims();
+    let n = targets.len();
+    let logp = burn::tensor::activation::log_softmax(logits.slice([first..first + n, 0..vocab]), 1);
+    if std::env::var_os("TRANSCRIBE_LORA_CHECK").is_some() {
+        let lp = crate::host_vec(&logp);
+        let mut miss = 0;
+        let mut worst: Vec<(f32, usize)> = Vec::with_capacity(n);
+        for (j, &t) in targets.iter().enumerate() {
+            let row = &lp[j * vocab..(j + 1) * vocab];
+            if crate::qwen3_asr::argmax_f32(row) != t {
+                miss += 1;
+            }
+            worst.push((row[t as usize], j));
+        }
+        worst.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let worst: Vec<String> = worst.iter().take(3).map(|(lp, j)| format!("#{j} {lp:.2}")).collect();
+        eprintln!("  check: {miss}/{n} targets are not the model's top choice; least likely: {}", worst.join(", "));
+    }
+    let idx = Tensor::<A, 2, burn::tensor::Int>::from_data(TensorData::new(targets.to_vec(), [n, 1]), device);
+    logp.gather(1, idx).mean().neg()
+}
+
 /// A family whose answer comes from the shared LLM decoder
 /// ([`crate::qwen3_asr::Qwen3Decoder`]).
 pub(crate) trait PromptFamily {
@@ -161,7 +191,7 @@ fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 }
 
 /// Architectures [`train_lora`] can fine-tune.
-pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite"];
+pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite", "canary"];
 
 /// Fine-tune the model at `model` on `samples`. `resume` continues from an
 /// adapter (same rank and layers); `on_step` is called after every sample.
@@ -191,6 +221,7 @@ pub fn train_lora(
             };
             train(&mut PromptTrainer::new(family), samples, cfg, resume, on_step)?
         }
+        "canary" => train(&mut crate::canary::CanaryTrainer::load(&gguf)?, samples, cfg, resume, on_step)?,
         other => {
             return Err(SessionError::Unsupported(format!(
                 "LoRA training is not implemented for {other}; trainable: {}",

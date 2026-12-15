@@ -519,9 +519,7 @@ impl<B: Backend> Qwen3Decoder<B> {
         // Row `P - 1 + j` predicts `targets[j]`.
         let rows = rms_norm_2d(hidden.slice([p - 1..p - 1 + n, 0..h]), &self.final_norm_w, self.cfg.rms_norm_eps);
         let logits = self.lm.logits(rows) / self.cfg.variant.logits_div;
-        let logp = burn::tensor::activation::log_softmax(logits, 1);
-        let idx = Tensor::<B, 2, burn::tensor::Int>::from_data(TensorData::new(targets.to_vec(), [n, 1]), device);
-        logp.gather(1, idx).mean().neg()
+        crate::lora_train::target_xent(logits, 0, targets, device)
     }
 
     pub fn embed_ids(&self, ids: &[i32], device: &B::Device) -> Tensor<B, 2> {

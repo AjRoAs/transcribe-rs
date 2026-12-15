@@ -877,14 +877,180 @@ pub struct Canary<B: Backend> {
     encoder: FastConformerEncoder<B>,
     /// Decoder weights live on the host backend (see [`crate::to_backend`]).
     dec_device: <Cpu as Backend>::Device,
-    dec_token_w: Tensor<Cpu, 2>, // [vocab, d_dec]
-    dec_pos_enc: Tensor<Cpu, 2>, // [max_pos, d_dec]
-    dec_embed_norm_w: Tensor<Cpu, 1>,
-    dec_embed_norm_b: Tensor<Cpu, 1>,
-    dec_blocks: Vec<CanaryDecBlock<Cpu>>,
-    dec_final_norm_w: Tensor<Cpu, 1>,
-    dec_final_norm_b: Tensor<Cpu, 1>,
-    head: crate::fast_linear::FastLinear<Cpu>, // [d_dec, vocab]
+    dec: CanaryDec<Cpu>,
+}
+
+/// The transformer decoder, generic over the backend so LoRA training can
+/// run it on the CPU autodiff backend (sharing the host weights).
+struct CanaryDec<D: Backend> {
+    token_w: Tensor<D, 2>, // [vocab, d_dec]
+    pos_enc: Tensor<D, 2>, // [max_pos, d_dec]
+    embed_norm_w: Tensor<D, 1>,
+    embed_norm_b: Tensor<D, 1>,
+    blocks: Vec<CanaryDecBlock<D>>,
+    final_norm_w: Tensor<D, 1>,
+    final_norm_b: Tensor<D, 1>,
+    head: crate::fast_linear::FastLinear<D>, // [d_dec, vocab]
+}
+
+type SelfKv<D> = Vec<Option<(Tensor<D, 3>, Tensor<D, 3>)>>;
+
+impl<D: Backend> CanaryDec<D> {
+    /// Cross-attention K^T (contiguous `[h, hd, t_enc]`) and V (`[h, t_enc, hd]`) per layer.
+    fn cross_kv(&self, hp: &CanaryHParams, enc_out: Tensor<D, 2>) -> Vec<(Tensor<D, 3>, Tensor<D, 3>)> {
+        let [t_enc, _] = enc_out.dims();
+        let h = hp.dec_n_heads;
+        let hd = hp.dec_d_model / h;
+        self.blocks
+            .iter()
+            .map(|blk| {
+                let kc_t = linear_2d(enc_out.clone(), &blk.cross_k_w_t, Some(&blk.cross_k_b))
+                    .reshape([t_enc, h, hd])
+                    .permute([1, 2, 0])
+                    .reshape([h, hd, t_enc]);
+                let vc = linear_2d(enc_out.clone(), &blk.cross_v_w_t, Some(&blk.cross_v_b))
+                    .reshape([t_enc, h, hd])
+                    .swap_dims(0, 1)
+                    .reshape([h, t_enc, hd]);
+                (kc_t, vc)
+            })
+            .collect()
+    }
+
+    /// Logits `[rows, vocab]` of `token_ids` at `n_past` (every row, or the
+    /// last one), updating `self_kv`.
+    fn forward(
+        &self,
+        hp: &CanaryHParams,
+        token_ids: &[i32],
+        n_past: usize,
+        self_kv: &mut [Option<(Tensor<D, 3>, Tensor<D, 3>)>],
+        cross_kv: &[(Tensor<D, 3>, Tensor<D, 3>)],
+        device: &D::Device,
+        all_rows: bool,
+    ) -> Tensor<D, 2> {
+        let n_tokens = token_ids.len();
+        let d = hp.dec_d_model;
+        let h = hp.dec_n_heads;
+        let hd = d / h;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let tok_t = Tensor::<D, 1, Int>::from_data(TensorData::new(token_ids.to_vec(), [n_tokens]), device);
+        let pos_vec: Vec<i32> = (n_past..(n_past + n_tokens)).map(|p| p as i32).collect();
+        let pos_t = Tensor::<D, 1, Int>::from_data(TensorData::new(pos_vec, [n_tokens]), device);
+
+        let tok_emb = self.token_w.clone().select(0, tok_t);
+        let pos_emb = self.pos_enc.clone().select(0, pos_t);
+        let mut x = layer_norm_2d(tok_emb + pos_emb, &self.embed_norm_w, &self.embed_norm_b, K_LAYER_NORM_EPS);
+
+        let n_kv = n_past + n_tokens;
+        let mask = if n_tokens > 1 { Some(causal_mask(n_tokens, n_kv, n_past, device)) } else { None };
+
+        for (il, blk) in self.blocks.iter().enumerate() {
+            // 1. Self-attention
+            let xn = layer_norm_2d(x.clone(), &blk.norm1_w, &blk.norm1_b, K_LAYER_NORM_EPS);
+            let q = blk.self_q.forward(xn.clone()).reshape([n_tokens, h, hd]).swap_dims(0, 1);
+            let k_new = blk.self_k.forward(xn.clone()).reshape([n_tokens, h, hd]).swap_dims(0, 1);
+            let v_new = blk.self_v.forward(xn).reshape([n_tokens, h, hd]).swap_dims(0, 1);
+
+            let (k_all, v_all) = match self_kv[il].take() {
+                Some((kp, vp)) => (Tensor::cat(vec![kp, k_new], 1), Tensor::cat(vec![vp, v_new], 1)),
+                None => (k_new, v_new),
+            };
+            self_kv[il] = Some((k_all.clone(), v_all.clone()));
+
+            let mut scores = q.mm_scaled(k_all.swap_dims(1, 2), scale);
+            if let Some(m) = &mask {
+                scores = scores + m.clone();
+            }
+            let attn = softmax(scores, 2);
+            let o = attn.mm(v_all).swap_dims(0, 1).reshape([n_tokens, d]);
+            x = x + blk.self_o.forward(o);
+
+            // 2. Cross-attention (kc_t is pre-transposed contiguous [h, hd, t_enc])
+            let xn = layer_norm_2d(x.clone(), &blk.norm2_w, &blk.norm2_b, K_LAYER_NORM_EPS);
+            let q = blk.cross_q.forward(xn).reshape([n_tokens, h, hd]).swap_dims(0, 1);
+            let (ref kc_t, ref vc) = cross_kv[il];
+            let scores = q.mm_scaled(kc_t.clone(), scale);
+            let attn = softmax(scores, 2);
+            let o = attn.mm(vc.clone()).swap_dims(0, 1).reshape([n_tokens, d]);
+            x = x + blk.cross_o.forward(o);
+
+            // 3. FFN
+            let xn = layer_norm_2d(x.clone(), &blk.norm3_w, &blk.norm3_b, K_LAYER_NORM_EPS);
+            let ff = blk.ffn_up.forward(xn);
+            let ff = if hp.dec_activation == "relu" { relu(ff) } else { silu(ff) };
+            x = x + blk.ffn_down.forward(ff);
+        }
+
+        // Final norm + LM head (on the last position only when decoding).
+        let rows = if all_rows { x } else { x.slice([(n_tokens - 1)..n_tokens, 0..d]) };
+        let rows = layer_norm_2d(rows, &self.final_norm_w, &self.final_norm_b, K_LAYER_NORM_EPS);
+        self.head.forward(rows)
+    }
+
+    /// Every linear with its GGUF weight name (LoRA training).
+    fn linears_mut(&mut self) -> Vec<(String, &mut crate::fast_linear::FastLinear<D>)> {
+        let mut out = Vec::new();
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            let p = |s: &str| format!("dec.layer.{i}.{s}.weight");
+            out.push((p("self_attn.q"), &mut b.self_q));
+            out.push((p("self_attn.k"), &mut b.self_k));
+            out.push((p("self_attn.v"), &mut b.self_v));
+            out.push((p("self_attn.o"), &mut b.self_o));
+            out.push((p("cross_attn.q"), &mut b.cross_q));
+            out.push((p("cross_attn.k"), &mut b.cross_k_w_t));
+            out.push((p("cross_attn.v"), &mut b.cross_v_w_t));
+            out.push((p("cross_attn.o"), &mut b.cross_o));
+            out.push((p("ffn.up"), &mut b.ffn_up));
+            out.push((p("ffn.down"), &mut b.ffn_down));
+        }
+        out.push(("dec.head.weight".into(), &mut self.head));
+        out
+    }
+}
+
+impl CanaryDec<Cpu> {
+    /// The decoder on the CPU autodiff backend, sharing the linears' weights.
+    fn to_autodiff(&self) -> CanaryDec<crate::qlora::Ad> {
+        use crate::qlora::Ad;
+        let dev = Default::default();
+        let t1 = |x: &Tensor<Cpu, 1>| crate::to_backend::<1, Cpu, Ad>(x.clone(), &dev);
+        let t2 = |x: &Tensor<Cpu, 2>| crate::to_backend::<2, Cpu, Ad>(x.clone(), &dev);
+        CanaryDec {
+            token_w: t2(&self.token_w),
+            pos_enc: t2(&self.pos_enc),
+            embed_norm_w: t1(&self.embed_norm_w),
+            embed_norm_b: t1(&self.embed_norm_b),
+            blocks: self
+                .blocks
+                .iter()
+                .map(|b| CanaryDecBlock {
+                    norm1_w: t1(&b.norm1_w),
+                    norm1_b: t1(&b.norm1_b),
+                    self_q: b.self_q.to_autodiff(),
+                    self_k: b.self_k.to_autodiff(),
+                    self_v: b.self_v.to_autodiff(),
+                    self_o: b.self_o.to_autodiff(),
+                    norm2_w: t1(&b.norm2_w),
+                    norm2_b: t1(&b.norm2_b),
+                    cross_q: b.cross_q.to_autodiff(),
+                    cross_k_w_t: b.cross_k_w_t.to_autodiff(),
+                    cross_k_b: t1(&b.cross_k_b),
+                    cross_v_w_t: b.cross_v_w_t.to_autodiff(),
+                    cross_v_b: t1(&b.cross_v_b),
+                    cross_o: b.cross_o.to_autodiff(),
+                    norm3_w: t1(&b.norm3_w),
+                    norm3_b: t1(&b.norm3_b),
+                    ffn_up: b.ffn_up.to_autodiff(),
+                    ffn_down: b.ffn_down.to_autodiff(),
+                })
+                .collect(),
+            final_norm_w: t1(&self.final_norm_w),
+            final_norm_b: t1(&self.final_norm_b),
+            head: self.head.to_autodiff(),
+        }
+    }
 }
 
 impl<B: Backend> Canary<B> {
@@ -956,14 +1122,16 @@ impl<B: Backend> Canary<B> {
             tok,
             mel,
             encoder,
-            dec_token_w,
-            dec_pos_enc,
-            dec_embed_norm_w,
-            dec_embed_norm_b,
-            dec_blocks,
-            dec_final_norm_w,
-            dec_final_norm_b,
-            head,
+            dec: CanaryDec {
+                token_w: dec_token_w,
+                pos_enc: dec_pos_enc,
+                embed_norm_w: dec_embed_norm_w,
+                embed_norm_b: dec_embed_norm_b,
+                blocks: dec_blocks,
+                final_norm_w: dec_final_norm_w,
+                final_norm_b: dec_final_norm_b,
+                head,
+            },
         })
     }
 
@@ -974,6 +1142,21 @@ impl<B: Backend> Canary<B> {
             .zip(self.hp.language_ids.iter())
             .find(|(l, _)| l.as_str() == lang)
             .map(|(_, &id)| id)
+    }
+
+    /// Token ids of `text` in `lang`: its sub-vocabulary of an aggregate
+    /// tokenizer, or the single SentencePiece model.
+    fn encode_text(&self, text: &str, lang: &str) -> Result<Vec<i32>, SessionError> {
+        let (lo, hi) = if self.hp.tokenizer_single_sp || self.hp.tok_lang_codes.is_empty() {
+            (0, -1)
+        } else {
+            let i = self.hp.tok_lang_codes.iter().position(|c| c == lang).ok_or_else(|| {
+                SessionError::Unsupported(format!("canary: no sub-vocab for language '{lang}'"))
+            })?;
+            let lo = self.hp.tok_lang_offsets[i];
+            (lo, lo + self.hp.tok_lang_sizes[i])
+        };
+        Ok(self.tok.encode_sentencepiece_bpe(text, lo, hi, !self.hp.tokenizer_single_sp))
     }
 
     fn build_prompt(&self, params: &RunParams) -> Result<Vec<i32>, SessionError> {
@@ -1019,29 +1202,7 @@ impl<B: Backend> Canary<B> {
             ids.push(self.hp.nodiarize_id);
             if let Some(prefix) = params.prefix.as_deref().map(str::trim) {
                 if !prefix.is_empty() {
-                    let (lo, hi) = if self.hp.tokenizer_single_sp {
-                        (0, -1)
-                    } else {
-                        let mut range = None;
-                        for i in 0..self.hp.tok_lang_codes.len() {
-                            if self.hp.tok_lang_codes[i] == tgt_lang {
-                                let lo = self.hp.tok_lang_offsets[i];
-                                range = Some((lo, lo + self.hp.tok_lang_sizes[i]));
-                            }
-                        }
-                        range.ok_or_else(|| {
-                            SessionError::Unsupported(format!(
-                                "canary: no sub-vocab for prefix language '{tgt_lang}'"
-                            ))
-                        })?
-                    };
-                    let pref_ids = self.tok.encode_sentencepiece_bpe(
-                        prefix,
-                        lo,
-                        hi,
-                        !self.hp.tokenizer_single_sp,
-                    );
-                    ids.extend(pref_ids);
+                    ids.extend(self.encode_text(prefix, tgt_lang)?);
                 }
             }
             Ok(ids)
@@ -1069,113 +1230,77 @@ impl<B: Backend> Canary<B> {
         self_kv: &mut [Option<(Tensor<Cpu, 3>, Tensor<Cpu, 3>)>],
         cross_kv: &[(Tensor<Cpu, 3>, Tensor<Cpu, 3>)],
     ) -> i32 {
-        let n_tokens = token_ids.len();
-        let d = self.hp.dec_d_model;
-        let h = self.hp.dec_n_heads;
-        let hd = d / h;
-        let scale = 1.0f32 / (hd as f32).sqrt();
-
-        let tok_t = Tensor::<Cpu, 1, Int>::from_data(
-            TensorData::new(token_ids.to_vec(), [n_tokens]),
-            &self.dec_device,
-        );
-        let pos_vec: Vec<i32> = (n_past..(n_past + n_tokens)).map(|p| p as i32).collect();
-        let pos_t = Tensor::<Cpu, 1, Int>::from_data(
-            TensorData::new(pos_vec, [n_tokens]),
-            &self.dec_device,
-        );
-
-        let tok_emb = self.dec_token_w.clone().select(0, tok_t);
-        let pos_emb = self.dec_pos_enc.clone().select(0, pos_t);
-        let mut x = layer_norm_2d(
-            tok_emb + pos_emb,
-            &self.dec_embed_norm_w,
-            &self.dec_embed_norm_b,
-            K_LAYER_NORM_EPS,
-        );
-
-        let n_kv = n_past + n_tokens;
-        let mask = if n_tokens > 1 {
-            Some(causal_mask(n_tokens, n_kv, n_past, &self.dec_device))
-        } else {
-            None
-        };
-
-        for (il, blk) in self.dec_blocks.iter().enumerate() {
-            // 1. Self-attention
-            let xn = layer_norm_2d(x.clone(), &blk.norm1_w, &blk.norm1_b, K_LAYER_NORM_EPS);
-            let q = blk.self_q.forward(xn.clone())
-                .reshape([n_tokens, h, hd])
-                .swap_dims(0, 1);
-            let k_new = blk.self_k.forward(xn.clone())
-                .reshape([n_tokens, h, hd])
-                .swap_dims(0, 1);
-            let v_new = blk.self_v.forward(xn)
-                .reshape([n_tokens, h, hd])
-                .swap_dims(0, 1);
-
-            let (k_all, v_all) = match self_kv[il].take() {
-                Some((kp, vp)) => (
-                    Tensor::cat(vec![kp, k_new], 1),
-                    Tensor::cat(vec![vp, v_new], 1),
-                ),
-                None => (k_new, v_new),
-            };
-            self_kv[il] = Some((k_all.clone(), v_all.clone()));
-
-            let mut scores = q.mm_scaled(k_all.swap_dims(1, 2), scale);
-            if let Some(m) = &mask {
-                scores = scores + m.clone();
-            }
-            let attn = softmax(scores, 2);
-            let o = attn.mm(v_all).swap_dims(0, 1).reshape([n_tokens, d]);
-            let self_out = blk.self_o.forward(o);
-            x = x + self_out;
-
-            // 2. Cross-attention (kc_t is pre-transposed contiguous [h, hd, t_enc])
-            let xn = layer_norm_2d(x.clone(), &blk.norm2_w, &blk.norm2_b, K_LAYER_NORM_EPS);
-            let q = blk.cross_q.forward(xn)
-                .reshape([n_tokens, h, hd])
-                .swap_dims(0, 1);
-            let (ref kc_t, ref vc) = cross_kv[il];
-            let scores = q.mm_scaled(kc_t.clone(), scale);
-            let attn = softmax(scores, 2);
-            let o = attn.mm(vc.clone()).swap_dims(0, 1).reshape([n_tokens, d]);
-            let cross_out = blk.cross_o.forward(o);
-            x = x + cross_out;
-
-            // 3. FFN
-            let xn = layer_norm_2d(x.clone(), &blk.norm3_w, &blk.norm3_b, K_LAYER_NORM_EPS);
-            let ff = blk.ffn_up.forward(xn);
-            let ff = if self.hp.dec_activation == "relu" {
-                relu(ff)
-            } else {
-                silu(ff)
-            };
-            let ff = blk.ffn_down.forward(ff);
-            x = x + ff;
-        }
-
-        // Final norm + LM head on last position only
-        let x_last = x.slice([(n_tokens - 1)..n_tokens, 0..d]);
-        let x_last = layer_norm_2d(
-            x_last,
-            &self.dec_final_norm_w,
-            &self.dec_final_norm_b,
-            K_LAYER_NORM_EPS,
-        );
-        let logits = self.head.forward(x_last);
+        let logits = self.dec.forward(&self.hp, token_ids, n_past, self_kv, cross_kv, &self.dec_device, false);
         let data = crate::host_vec(&logits);
-        let slice = data.as_slice();
         let mut best_id = 0usize;
         let mut best_val = f32::NEG_INFINITY;
-        for (i, &v) in slice.iter().enumerate() {
+        for (i, &v) in data.iter().enumerate() {
             if v > best_val {
                 best_val = v;
                 best_id = i;
             }
         }
         best_id as i32
+    }
+
+    /// Encoder output `[t_enc, d_dec]` of one clip (host decoder backend).
+    fn encode_clip(&self, audio: &[f32]) -> Result<Tensor<Cpu, 2>, SessionError> {
+        let mel_res = self.mel.compute(audio, None);
+        let (mel_buf, mel_frames) = drop_nemo_padding_frame(&mel_res.mel, mel_res.n_mels, mel_res.n_frames, audio.len(), self.hp.fe_hop_length);
+        if self.hp.enc.pos_emb_max_len > 0 {
+            let t_pred = predict_t_enc(mel_frames, self.hp.enc.subsampling_factor);
+            if t_pred > self.hp.enc.pos_emb_max_len {
+                return Err(SessionError::Other(format!("canary: input too long ({t_pred} > {} encoder frames)", self.hp.enc.pos_emb_max_len)));
+            }
+        }
+        let enc_out = self.encoder.encode(&mel_buf, mel_res.n_mels, mel_frames, &self.device);
+        Ok(crate::to_backend::<2, B, Cpu>(enc_out, &self.dec_device))
+    }
+}
+
+/// LoRA training of the decoder (encoder on its inference path).
+pub(crate) struct CanaryTrainer {
+    model: Canary<Cpu>,
+    dec: CanaryDec<crate::qlora::Ad>,
+}
+
+impl CanaryTrainer {
+    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, SessionError> {
+        let model = Canary::<Cpu>::load(gguf, &Default::default())?;
+        let dec = model.dec.to_autodiff();
+        Ok(CanaryTrainer { model, dec })
+    }
+}
+
+impl crate::lora_train::LoraModel<crate::qlora::Ad> for CanaryTrainer {
+    fn linears(&mut self) -> Vec<(String, &mut FastLinear<crate::qlora::Ad>)> {
+        self.dec.linears_mut()
+    }
+
+    /// Cross-entropy of `text` + end token after the task prompt for the
+    /// sample's language (English when none).
+    fn loss(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<Tensor<crate::qlora::Ad, 1>, SessionError> {
+        let m = &self.model;
+        let lang = language.unwrap_or("en");
+        let params = RunParams { language: Some(lang.to_string()), ..Default::default() };
+        let mut seq = m.build_prompt(&params)?;
+        let n_prompt = seq.len();
+        let text_ids = m.encode_text(text.trim(), lang)?;
+        if text_ids.is_empty() {
+            return Err(SessionError::Other("canary: empty training transcript".into()));
+        }
+        seq.extend(text_ids);
+        seq.push(m.hp.eos_token_id);
+        if seq.len() > m.hp.dec_max_position {
+            return Err(SessionError::Other(format!("canary: transcript of {} tokens exceeds the decoder's {}", seq.len(), m.hp.dec_max_position)));
+        }
+        let dev = Default::default();
+        let enc = crate::to_backend::<2, Cpu, crate::qlora::Ad>(m.encode_clip(audio)?, &dev);
+        let cross = self.dec.cross_kv(&m.hp, enc);
+        let mut self_kv: SelfKv<crate::qlora::Ad> = vec![None; self.dec.blocks.len()];
+        let n_in = seq.len() - 1;
+        let logits = self.dec.forward(&m.hp, &seq[..n_in], 0, &mut self_kv, &cross, &dev, true);
+        Ok(crate::lora_train::target_xent(logits, n_prompt - 1, &seq[n_prompt..], &dev))
     }
 }
 
@@ -1232,26 +1357,9 @@ impl<B: Backend> Session for Canary<B> {
             || {
                 let enc_out = self.encoder.encode(&mel_buf, mel_res.n_mels, mel_frames, &self.device);
                 let enc_out = crate::to_backend::<2, B, Cpu>(enc_out, &self.dec_device);
-                let [t_enc, _] = enc_out.dims();
-                let h = self.hp.dec_n_heads;
-                let hd = self.hp.dec_d_model / h;
+                let cross_kv = self.dec.cross_kv(&self.hp, enc_out);
 
-                // Precompute cross-attention K^T (contiguous) and V for all decoder layers.
-                let mut cross_kv = Vec::with_capacity(self.dec_blocks.len());
-                for blk in &self.dec_blocks {
-                    let kc_t = linear_2d(enc_out.clone(), &blk.cross_k_w_t, Some(&blk.cross_k_b))
-                        .reshape([t_enc, h, hd])
-                        .permute([1, 2, 0])
-                        .reshape([h, hd, t_enc]);
-                    let vc = linear_2d(enc_out.clone(), &blk.cross_v_w_t, Some(&blk.cross_v_b))
-                        .reshape([t_enc, h, hd])
-                        .swap_dims(0, 1)
-                        .reshape([h, t_enc, hd]);
-                    cross_kv.push((kc_t, vc));
-                }
-
-                let mut self_kv: Vec<Option<(Tensor<Cpu, 3>, Tensor<Cpu, 3>)>> =
-                    vec![None; self.dec_blocks.len()];
+                let mut self_kv: SelfKv<Cpu> = vec![None; self.dec.blocks.len()];
                 let max_new = params
                     .max_tokens
                     .unwrap_or(K_GEN_RESERVE)
