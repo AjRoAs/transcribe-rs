@@ -797,6 +797,24 @@ impl<B: Backend> Session for Moss<B> {
 }
 
 impl<B: Backend> Moss<B> {
+    /// The prompt rows `[P, hidden]` of one clip: template embeddings with
+    /// the audio embeddings at their positions.
+    fn prompt_rows(&self, audio: &[f32]) -> Vec<f32> {
+        let enc_host = self.encode_audio(audio);
+        let dh = self.hp.dec_hidden;
+        let audio_seq_len = enc_host.len() / dh;
+        let (prompt_ids, audio_positions) = build_prompt_tokens(&self.hp, audio_seq_len);
+        let prompt_len = prompt_ids.len();
+        let ids: Vec<i32> = prompt_ids.iter().map(|&id| id.min(i32::MAX as u32) as i32).collect();
+        let mut prompt_emb = crate::host_vec(&self.weights.decoder.embed_ids(&ids, &self.device));
+        for (j, &pos) in audio_positions.iter().enumerate() {
+            if j < audio_seq_len && pos < prompt_len {
+                prompt_emb[pos * dh..(pos + 1) * dh].copy_from_slice(&enc_host[j * dh..(j + 1) * dh]);
+            }
+        }
+        prompt_emb
+    }
+
     /// Encoder, prompt and prefill of one clip (`audio_ms < 0`: empty clip,
     /// nothing to decode).
     #[allow(clippy::type_complexity)]
@@ -808,25 +826,49 @@ impl<B: Backend> Moss<B> {
             return Ok((seq, (-1, t0)));
         }
         let audio_ms = (audio.len() as i64 * 1000) / self.hp.fe_sample_rate as i64;
-        let enc_host = self.encode_audio(audio);
+        let prompt_emb = self.prompt_rows(audio);
         let dh = self.hp.dec_hidden;
-        let audio_seq_len = enc_host.len() / dh;
-
-        let (prompt_ids, audio_positions) = build_prompt_tokens(&self.hp, audio_seq_len);
-        let prompt_len = prompt_ids.len();
-        let ids: Vec<i32> = prompt_ids.iter().map(|&id| id.min(i32::MAX as u32) as i32).collect();
-        let mut prompt_emb = crate::host_vec(&self.weights.decoder.embed_ids(&ids, &self.device));
-        for (j, &pos) in audio_positions.iter().enumerate() {
-            if j < audio_seq_len && pos < prompt_len {
-                prompt_emb[pos * dh..(pos + 1) * dh].copy_from_slice(&enc_host[j * dh..(j + 1) * dh]);
-            }
-        }
+        let prompt_len = prompt_emb.len() / dh;
 
         let mut cache = KvCache::new(self.hp.dec_n_layers);
         let x0: Tensor<B, 2> = Tensor::from_data(TensorData::new(prompt_emb, [prompt_len, dh]), &self.device);
         let next = self.decoder_step(x0, 0, &mut cache)? as i32;
         let seq = crate::qwen3_asr::BatchSeq { kv: cache, pos: prompt_len, next, generated: Vec::new(), max_new };
         Ok((seq, (audio_ms, t0)))
+    }
+}
+
+/// Token ids of a MOSS transcript as the model emits them: the canonical
+/// encoding except that every speaker tag (`[S01]`, a `[` followed by a
+/// letter) starts a new piece — MOSS writes `]` `[S` where BPE over the whole
+/// string would merge `][` `S`. Timestamps (`[` + digit) stay inside their
+/// piece (`,[`, `][` merge as usual).
+fn encode_marked(tok: &Tokenizer, text: &str) -> Result<Vec<i32>, SessionError> {
+    let starts_tag = |s: &str| s.starts_with('[') && s[1..].chars().next().is_some_and(char::is_alphabetic);
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let cut = rest.char_indices().skip(1).find(|&(i, _)| starts_tag(&rest[i..])).map_or(rest.len(), |(i, _)| i);
+        out.extend(tok.encode(&rest[..cut])?);
+        rest = &rest[cut..];
+    }
+    Ok(out)
+}
+
+impl crate::lora_train::PromptFamily for Moss<transcribe_core::backend::Cpu> {
+    fn decoder(&self) -> &Qwen3Decoder<transcribe_core::backend::Cpu> {
+        &self.weights.decoder
+    }
+
+    /// Targets are in MOSS's own output format (`[t0][S01]text[t1]...`):
+    /// plain text would teach it to drop timestamps and speakers.
+    fn train_example(&self, audio: &[f32], text: &str, _language: Option<&str>) -> Result<(Vec<crate::qwen3_asr::PromptPiece>, Vec<i32>), SessionError> {
+        if audio.is_empty() {
+            return Err(SessionError::Other("moss: empty training clip".into()));
+        }
+        let mut targets = encode_marked(&self.tok, text.trim())?;
+        targets.push(self.hp.eos_token_id as i32);
+        Ok((vec![crate::qwen3_asr::PromptPiece::Rows(self.prompt_rows(audio))], targets))
     }
 }
 

@@ -87,33 +87,68 @@ fn gpt2_re() -> &'static Regex {
     })
 }
 
+/// Qwen2 split (HF tokenizer.json, as transcribe.cpp's
+/// `pretokenize_qwen2`): a letter run may take one leading non-letter,
+/// non-digit, non-newline (`"Hola`, `[S`), digits split one by one, symbol
+/// runs swallow trailing newlines.
 fn qwen2_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])| ?\p{L}+| ?\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#)
+        Regex::new(r#"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#)
             .unwrap()
     })
 }
 
-/// Pretokenize into byte-encoded "words" (GPT-2 / Qwen2 regex flavors).
-/// v1: granite/tekken fall back to the qwen2 regex; the full
-/// unicode-table ports can replace these without changing the API.
-fn pretokenize(text: &str, pre: Pretokenizer) -> Vec<String> {
+/// Granite-4 split: as Qwen2 but digits group by up to three and symbol
+/// runs do not swallow newlines (HF's engine leaves "?\n" as "?", "\n";
+/// see transcribe.cpp `pretokenize_granite`).
+fn granite_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+|\s*[\r\n]+|\s+(?!\S)|\s+"#)
+            .unwrap()
+    })
+}
+
+/// Mistral Tekken split (Voxtral) with transcribe.cpp's case rule: only
+/// ASCII letters have a case (A-Z upper, a-z lower); every other letter and
+/// combining mark counts as both, so case changes split "iPhone" but not
+/// non-ASCII words.
+fn tekken_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let upper = r"[\p{L}\p{M}&&[^a-z]]";
+        let lower = r"[\p{L}\p{M}&&[^A-Z]]";
+        Regex::new(&format!(
+            r#"[^\r\n\p{{L}}\p{{N}}]?{upper}*{lower}+|[^\r\n\p{{L}}\p{{N}}]?{upper}+{lower}*|\p{{N}}| ?[^\s\p{{L}}\p{{N}}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+        ))
+        .unwrap()
+    })
+}
+
+/// The pretoken substrings of `text` for `pre`.
+fn split_words(text: &str, pre: Pretokenizer) -> Vec<&str> {
     let re = match pre {
         Pretokenizer::Gpt2 => gpt2_re(),
-        Pretokenizer::Qwen2 | Pretokenizer::Granite | Pretokenizer::Tekken => qwen2_re(),
+        Pretokenizer::Qwen2 => qwen2_re(),
+        Pretokenizer::Granite => granite_re(),
+        Pretokenizer::Tekken => tekken_re(),
     };
-    let mut out = Vec::new();
-    for m in re.find_iter(text) {
-        let Ok(m) = m else { continue };
-        let word = m.as_str();
-        let mut encoded = String::with_capacity(word.len() * 2);
-        for &b in word.as_bytes() {
-            encoded.push(char::from_u32(byte_to_unicode(b) as u32).unwrap_or('?'));
-        }
-        out.push(encoded);
-    }
-    out
+    re.find_iter(text).filter_map(|m| m.ok().map(|m| m.as_str())).collect()
+}
+
+/// Pretokenize into byte-encoded "words" (see [`split_words`]).
+fn pretokenize(text: &str, pre: Pretokenizer) -> Vec<String> {
+    split_words(text, pre)
+        .into_iter()
+        .map(|word| {
+            let mut encoded = String::with_capacity(word.len() * 2);
+            for &b in word.as_bytes() {
+                encoded.push(char::from_u32(byte_to_unicode(b) as u32).unwrap_or('?'));
+            }
+            encoded
+        })
+        .collect()
 }
 
 // ---- BPE workspace -----------------------------------------------------------
@@ -654,6 +689,35 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Splits as HF tokenizers' engine produces them for the tokenizer.json
+    /// patterns, with transcribe.cpp's two deliberate
+    /// departures: granite symbol runs keep no trailing newline, tekken's
+    /// case is ASCII-only.
+    #[test]
+    fn pretokenizers_match_the_reference_splits() {
+        assert_eq!(split_words("[0.28][S01] And so, my fellow Americans,[2.32]", Pretokenizer::Qwen2), vec!["[", "0", ".", "2", "8", "][", "S", "0", "1", "]", " And", " so", ",", " my", " fellow", " Americans", ",[", "2", ".", "3", "2", "]"], "Qwen2: {:?}", "[0.28][S01] And so, my fellow Americans,[2.32]");
+        assert_eq!(split_words("\"Hola\", dijo (en voz baja): ¿qué tal?", Pretokenizer::Qwen2), vec!["\"Hola", "\",", " dijo", " (", "en", " voz", " baja", "):", " ¿", "qué", " tal", "?"], "Qwen2: {:?}", "\"Hola\", dijo (en voz baja): ¿qué tal?");
+        assert_eq!(split_words("It's 2026 and I'LL pay 12345 USD.\n\nNext?\nline", Pretokenizer::Qwen2), vec!["It", "'s", " ", "2", "0", "2", "6", " and", " I", "'LL", " pay", " ", "1", "2", "3", "4", "5", " USD", ".\n\n", "Next", "?\n", "line"], "Qwen2: {:?}", "It's 2026 and I'LL pay 12345 USD.\n\nNext?\nline");
+        assert_eq!(split_words("  leading   spaces \t tabs\r\n", Pretokenizer::Qwen2), vec![" ", " leading", "  ", " spaces", " \t", " tabs", "\r\n"], "Qwen2: {:?}", "  leading   spaces \t tabs\r\n");
+        assert_eq!(split_words("iPhone McDonald's HTTPServer x/y\n/z", Pretokenizer::Qwen2), vec!["iPhone", " McDonald", "'s", " HTTPServer", " x", "/y", "\n", "/z"], "Qwen2: {:?}", "iPhone McDonald's HTTPServer x/y\n/z");
+        assert_eq!(split_words("Fue tanta la cantidad de gente que se concentró.", Pretokenizer::Qwen2), vec!["Fue", " tanta", " la", " cantidad", " de", " gente", " que", " se", " concentró", "."], "Qwen2: {:?}", "Fue tanta la cantidad de gente que se concentró.");
+        assert_eq!(split_words("naïve café Ünïcödé нужноМАНА 東京タワー", Pretokenizer::Qwen2), vec!["naïve", " café", " Ünïcödé", " нужноМАНА", " 東京タワー"], "Qwen2: {:?}", "naïve café Ünïcödé нужноМАНА 東京タワー");
+        assert_eq!(split_words("[0.28][S01] And so, my fellow Americans,[2.32]", Pretokenizer::Granite), vec!["[", "0", ".", "28", "][", "S", "01", "]", " And", " so", ",", " my", " fellow", " Americans", ",[", "2", ".", "32", "]"], "Granite: {:?}", "[0.28][S01] And so, my fellow Americans,[2.32]");
+        assert_eq!(split_words("\"Hola\", dijo (en voz baja): ¿qué tal?", Pretokenizer::Granite), vec!["\"Hola", "\",", " dijo", " (", "en", " voz", " baja", "):", " ¿", "qué", " tal", "?"], "Granite: {:?}", "\"Hola\", dijo (en voz baja): ¿qué tal?");
+        assert_eq!(split_words("It's 2026 and I'LL pay 12345 USD.\n\nNext?\nline", Pretokenizer::Granite), vec!["It", "'s", " ", "202", "6", " and", " I", "'LL", " pay", " ", "123", "45", " USD", ".", "\n\n", "Next", "?", "\n", "line"], "Granite: {:?}", "It's 2026 and I'LL pay 12345 USD.\n\nNext?\nline");
+        assert_eq!(split_words("  leading   spaces \t tabs\r\n", Pretokenizer::Granite), vec![" ", " leading", "  ", " spaces", " \t", " tabs", "\r\n"], "Granite: {:?}", "  leading   spaces \t tabs\r\n");
+        assert_eq!(split_words("iPhone McDonald's HTTPServer x/y\n/z", Pretokenizer::Granite), vec!["iPhone", " McDonald", "'s", " HTTPServer", " x", "/y", "\n", "/z"], "Granite: {:?}", "iPhone McDonald's HTTPServer x/y\n/z");
+        assert_eq!(split_words("Fue tanta la cantidad de gente que se concentró.", Pretokenizer::Granite), vec!["Fue", " tanta", " la", " cantidad", " de", " gente", " que", " se", " concentró", "."], "Granite: {:?}", "Fue tanta la cantidad de gente que se concentró.");
+        assert_eq!(split_words("naïve café Ünïcödé нужноМАНА 東京タワー", Pretokenizer::Granite), vec!["naïve", " café", " Ünïcödé", " нужноМАНА", " 東京タワー"], "Granite: {:?}", "naïve café Ünïcödé нужноМАНА 東京タワー");
+        assert_eq!(split_words("[0.28][S01] And so, my fellow Americans,[2.32]", Pretokenizer::Tekken), vec!["[", "0", ".", "2", "8", "][", "S", "0", "1", "]", " And", " so", ",", " my", " fellow", " Americans", ",[", "2", ".", "3", "2", "]"], "Tekken: {:?}", "[0.28][S01] And so, my fellow Americans,[2.32]");
+        assert_eq!(split_words("\"Hola\", dijo (en voz baja): ¿qué tal?", Pretokenizer::Tekken), vec!["\"Hola", "\",", " dijo", " (", "en", " voz", " baja", "):", " ¿", "qué", " tal", "?"], "Tekken: {:?}", "\"Hola\", dijo (en voz baja): ¿qué tal?");
+        assert_eq!(split_words("It's 2026 and I'LL pay 12345 USD.\n\nNext?\nline", Pretokenizer::Tekken), vec!["It", "'s", " ", "2", "0", "2", "6", " and", " I", "'LL", " pay", " ", "1", "2", "3", "4", "5", " USD", ".\n\n", "Next", "?\n", "line"], "Tekken: {:?}", "It's 2026 and I'LL pay 12345 USD.\n\nNext?\nline");
+        assert_eq!(split_words("  leading   spaces \t tabs\r\n", Pretokenizer::Tekken), vec![" ", " leading", "  ", " spaces", " \t", " tabs", "\r\n"], "Tekken: {:?}", "  leading   spaces \t tabs\r\n");
+        assert_eq!(split_words("iPhone McDonald's HTTPServer x/y\n/z", Pretokenizer::Tekken), vec!["i", "Phone", " Mc", "Donald", "'s", " HTTPServer", " x", "/y", "\n", "/z"], "Tekken: {:?}", "iPhone McDonald's HTTPServer x/y\n/z");
+        assert_eq!(split_words("Fue tanta la cantidad de gente que se concentró.", Pretokenizer::Tekken), vec!["Fue", " tanta", " la", " cantidad", " de", " gente", " que", " se", " concentró", "."], "Tekken: {:?}", "Fue tanta la cantidad de gente que se concentró.");
+        assert_eq!(split_words("naïve café Ünïcödé нужноМАНА 東京タワー", Pretokenizer::Tekken), vec!["naïve", " café", " Ünïcödé", " нужноМАНА", " 東京タワー"], "Tekken: {:?}", "naïve café Ünïcödé нужноМАНА 東京タワー");
+    }
 
     #[test]
     fn byte_unicode_roundtrip() {

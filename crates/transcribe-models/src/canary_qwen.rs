@@ -270,9 +270,8 @@ impl<B: Backend> Session for CanaryQwen<B> {
 }
 
 impl<B: Backend> CanaryQwen<B> {
-    /// Encoder, prompt and prefill of one clip.
-    #[allow(clippy::type_complexity)]
-    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (f64, std::time::Instant)), SessionError> {
+    /// Prompt of one clip (template ids and audio rows), with its length.
+    pub(crate) fn prompt_pieces(&self, audio: &[f32], _params: &RunParams) -> Result<(Vec<crate::qwen3_asr::PromptPiece>, usize), SessionError> {
         if audio.is_empty() {
             return Err(SessionError::Other("canary_qwen: empty audio".into()));
         }
@@ -294,14 +293,15 @@ impl<B: Backend> CanaryQwen<B> {
             }
         }
 
-        let t0 = std::time::Instant::now();
         let audio_emb =
             self.encoder.encode(&mel_buf, mel_res.n_mels, mel_frames, &self.device);
         let [t_enc, _] = audio_emb.dims();
 
-        let pref_emb = self.decoder.embed_ids(&self.prompt_prefix_ids, &self.device);
-        let suff_emb = self.decoder.embed_ids(&self.prompt_suffix_ids, &self.device);
-        let prompt_emb = Tensor::cat(vec![pref_emb, audio_emb, suff_emb], 0);
+        let pieces = vec![
+            crate::qwen3_asr::PromptPiece::Ids(self.prompt_prefix_ids.clone()),
+            crate::qwen3_asr::PromptPiece::Rows(crate::host_vec(&audio_emb)),
+            crate::qwen3_asr::PromptPiece::Ids(self.prompt_suffix_ids.clone()),
+        ];
         let t_prompt = self.prompt_prefix_ids.len() + t_enc + self.prompt_suffix_ids.len();
         if t_prompt >= self.hp.dec_max_position {
             return Err(SessionError::Other(format!(
@@ -310,6 +310,15 @@ impl<B: Backend> CanaryQwen<B> {
             )));
         }
 
+        Ok((pieces, t_prompt))
+    }
+
+    /// Encoder, prompt and prefill of one clip.
+    #[allow(clippy::type_complexity)]
+    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (f64, std::time::Instant)), SessionError> {
+        let t0 = std::time::Instant::now();
+        let (pieces, t_prompt) = self.prompt_pieces(audio, params)?;
+        let prompt_emb = crate::qwen3_asr::embed_prompt(&self.decoder, &pieces, 1.0, &self.device);
         let mut kv_cache = KvCache::new(self.hp.dec_n_layers);
         let max_new = params
             .max_tokens
@@ -319,5 +328,18 @@ impl<B: Backend> CanaryQwen<B> {
         let next = self.decode_embeds(prompt_emb, 0, &mut kv_cache)?;
         let seq = crate::qwen3_asr::BatchSeq { kv: kv_cache, pos: t_prompt, next, generated: Vec::new(), max_new };
         Ok((seq, (audio.len() as f64 / self.hp.fe_sample_rate as f64, t0)))
+    }
+}
+
+impl crate::lora_train::PromptFamily for CanaryQwen<transcribe_core::backend::Cpu> {
+    fn decoder(&self) -> &Qwen3Decoder<transcribe_core::backend::Cpu> {
+        &self.decoder
+    }
+
+    fn train_example(&self, audio: &[f32], text: &str, _language: Option<&str>) -> Result<(Vec<crate::qwen3_asr::PromptPiece>, Vec<i32>), SessionError> {
+        let (pieces, _) = self.prompt_pieces(audio, &RunParams::default())?;
+        let mut targets = self.tok.encode(text.trim())?;
+        targets.push(self.hp.eos_token_id);
+        Ok((pieces, targets))
     }
 }

@@ -43,6 +43,7 @@ fn decode_budget(t_enc: usize, hop: usize, sample_rate: usize, t_prompt: usize, 
 // Shared Qwen3 causal LM decoder (reused by funasr_nano)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
 pub(crate) struct Qwen3DecConfig {
     pub n_layers: usize,
     pub hidden: usize,
@@ -104,6 +105,8 @@ pub(crate) struct Qwen3Decoder<B: Backend> {
     pub final_norm_w: Tensor<B, 1>,
     /// Host copies of the norm weights and RoPE frequencies for the CPU path (empty elsewhere).
     host: Option<HostNorms>,
+    /// GGUF prefix of the blocks (`dec.blocks`), for the linears' names.
+    layer_prefix: String,
 }
 
 /// Norm weights as host vectors: the CPU decoder never builds a tensor per step.
@@ -251,6 +254,69 @@ pub(crate) fn decode_prepared<D: Backend, P>(
     }
     let mut done = seqs.into_iter().zip(ctx);
     out.into_iter().map(|r| r.unwrap_or_else(|| Ok(done.next().expect("one sequence per prepared clip")))).collect()
+}
+
+/// One stretch of a decoder prompt: token ids (embedded by the decoder,
+/// scaled by the family's embedding multiplier) or ready rows (audio
+/// embeddings, `[n, hidden]` row-major).
+pub(crate) enum PromptPiece {
+    Ids(Vec<i32>),
+    Rows(Vec<f32>),
+}
+
+/// The prompt `[P, hidden]` described by `pieces`.
+pub(crate) fn embed_prompt<D: Backend>(dec: &Qwen3Decoder<D>, pieces: &[PromptPiece], embed_mult: f32, device: &D::Device) -> Tensor<D, 2> {
+    let h = dec.cfg.hidden;
+    let parts: Vec<Tensor<D, 2>> = pieces
+        .iter()
+        .filter(|p| !matches!(p, PromptPiece::Ids(v) if v.is_empty()) && !matches!(p, PromptPiece::Rows(v) if v.is_empty()))
+        .map(|p| match p {
+            PromptPiece::Ids(ids) => {
+                let e = dec.embed_ids(ids, device);
+                if embed_mult != 1.0 {
+                    e * embed_mult
+                } else {
+                    e
+                }
+            }
+            PromptPiece::Rows(r) => Tensor::from_data(TensorData::new(r.clone(), [r.len() / h, h]), device),
+        })
+        .collect();
+    Tensor::cat(parts, 0)
+}
+
+impl Qwen3Decoder<Cpu> {
+    /// The same decoder on the CPU autodiff backend, sharing the linears'
+    /// weights (LoRA training on a loaded model).
+    pub(crate) fn to_autodiff(&self) -> Qwen3Decoder<crate::qlora::Ad> {
+        let dev = Default::default();
+        let t = |x: &Tensor<Cpu, 1>| Tensor::<crate::qlora::Ad, 1>::from_data(TensorData::new(crate::host_vec(x), [x.dims()[0]]), &dev);
+        Qwen3Decoder {
+            cfg: self.cfg.clone(),
+            lm: self.lm.to_autodiff(),
+            kv_f16: false,
+            blocks: self
+                .blocks
+                .iter()
+                .map(|b| Qwen3DecBlock {
+                    norm_attn_w: t(&b.norm_attn_w),
+                    norm_ffn_w: t(&b.norm_ffn_w),
+                    attn_q: b.attn_q.to_autodiff(),
+                    attn_k: b.attn_k.to_autodiff(),
+                    attn_v: b.attn_v.to_autodiff(),
+                    attn_o: b.attn_o.to_autodiff(),
+                    attn_q_norm: b.attn_q_norm.as_ref().map(t),
+                    attn_k_norm: b.attn_k_norm.as_ref().map(t),
+                    ffn_gate: b.ffn_gate.to_autodiff(),
+                    ffn_up: b.ffn_up.to_autodiff(),
+                    ffn_down: b.ffn_down.to_autodiff(),
+                })
+                .collect(),
+            final_norm_w: t(&self.final_norm_w),
+            host: None,
+            layer_prefix: self.layer_prefix.clone(),
+        }
+    }
 }
 
 /// Rows `t` of one sequence at `pos_start`, with its cache (host forward).
@@ -410,7 +476,52 @@ impl<B: Backend> Qwen3Decoder<B> {
             blocks,
             final_norm_w,
             host,
+            layer_prefix: layer_prefix.to_string(),
         })
+    }
+
+    /// Every linear of the blocks with its GGUF weight name (LoRA training).
+    pub(crate) fn linears_mut(&mut self) -> Vec<(String, &mut crate::fast_linear::FastLinear<B>)> {
+        let p = &self.layer_prefix;
+        let mut out = Vec::with_capacity(self.blocks.len() * 7);
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            out.push((format!("{p}.{i}.attn.q.weight"), &mut b.attn_q));
+            out.push((format!("{p}.{i}.attn.k.weight"), &mut b.attn_k));
+            out.push((format!("{p}.{i}.attn.v.weight"), &mut b.attn_v));
+            out.push((format!("{p}.{i}.attn.o.weight"), &mut b.attn_o));
+            out.push((format!("{p}.{i}.ffn.gate.weight"), &mut b.ffn_gate));
+            out.push((format!("{p}.{i}.ffn.up.weight"), &mut b.ffn_up));
+            out.push((format!("{p}.{i}.ffn.down.weight"), &mut b.ffn_down));
+        }
+        out
+    }
+
+    /// Training loss: mean cross-entropy of `targets` (the answer, ending
+    /// with its stop token) after `prompt: [P, hidden]` (prompt embeddings
+    /// with the audio already in place), teacher-forced in one causal pass
+    /// through the tensor path. `embed_mult` scales the target embeddings
+    /// as decoding does (Granite).
+    pub(crate) fn sequence_xent(&self, prompt: Tensor<B, 2>, targets: &[i32], embed_mult: f32, device: &B::Device) -> Tensor<B, 1> {
+        let [p, h] = prompt.dims();
+        let n = targets.len();
+        assert!(n > 0 && p > 0, "sequence_xent: empty prompt or targets");
+        let x = if n > 1 {
+            let mut e = self.embed_ids(&targets[..n - 1], device);
+            if embed_mult != 1.0 {
+                e = e * embed_mult;
+            }
+            Tensor::cat(vec![prompt, e], 0)
+        } else {
+            prompt
+        };
+        let mut kv = KvCache::new(self.cfg.n_layers);
+        let hidden = self.forward_hidden(x, 0, &mut kv, device, None);
+        // Row `P - 1 + j` predicts `targets[j]`.
+        let rows = rms_norm_2d(hidden.slice([p - 1..p - 1 + n, 0..h]), &self.final_norm_w, self.cfg.rms_norm_eps);
+        let logits = self.lm.logits(rows) / self.cfg.variant.logits_div;
+        let logp = burn::tensor::activation::log_softmax(logits, 1);
+        let idx = Tensor::<B, 2, burn::tensor::Int>::from_data(TensorData::new(targets.to_vec(), [n, 1]), device);
+        logp.gather(1, idx).mean().neg()
     }
 
     pub fn embed_ids(&self, ids: &[i32], device: &B::Device) -> Tensor<B, 2> {
@@ -721,7 +832,7 @@ impl<B: Backend> Qwen3Decoder<B> {
 
     fn forward_logits(
         &self,
-        mut x: Tensor<B, 2>,
+        x: Tensor<B, 2>,
         pos_start: usize,
         kv: &mut KvCache<B>,
         device: &B::Device,
@@ -732,6 +843,28 @@ impl<B: Backend> Qwen3Decoder<B> {
             let xs = crate::host_vec(&x);
             return Ok(self.forward_host_logits(host, &xs, pos_start, kv, ffn_scale, all_rows));
         }
+        let t = x.dims()[0];
+        let x = self.forward_hidden(x, pos_start, kv, device, ffn_scale);
+        let eps = self.cfg.rms_norm_eps;
+        let last = if all_rows { x } else { x.slice([(t - 1)..t, 0..self.cfg.hidden]) };
+        let last = rms_norm_2d(last, &self.final_norm_w, eps);
+        let logits = self.lm.logits(last) / self.cfg.variant.logits_div;
+        logits
+            .into_data()
+            .to_vec()
+            .map_err(|e| SessionError::Other(format!("logits to_vec: {e:?}")))
+    }
+
+    /// The blocks over `x: [T, hidden]` on the tensor path (differentiable),
+    /// before the final norm.
+    fn forward_hidden(
+        &self,
+        mut x: Tensor<B, 2>,
+        pos_start: usize,
+        kv: &mut KvCache<B>,
+        device: &B::Device,
+        ffn_scale: Option<&[Vec<f32>]>,
+    ) -> Tensor<B, 2> {
         let [t, _] = x.dims();
         let n_heads = self.cfg.n_heads;
         let n_kv = self.cfg.n_kv_heads;
@@ -801,14 +934,7 @@ impl<B: Backend> Qwen3Decoder<B> {
             let ffn = blk.ffn_down.forward(gate * up);
             x = x + ffn * res;
         }
-
-        let last = if all_rows { x } else { x.slice([(t - 1)..t, 0..self.cfg.hidden]) };
-        let last = rms_norm_2d(last, &self.final_norm_w, eps);
-        let logits = self.lm.logits(last) / self.cfg.variant.logits_div;
-        logits
-            .into_data()
-            .to_vec()
-            .map_err(|e| SessionError::Other(format!("logits to_vec: {e:?}")))
+        x
     }
 }
 
@@ -1341,6 +1467,25 @@ impl<B: Backend> Session for Qwen3Asr<B> {
     }
 }
 
+impl crate::lora_train::PromptFamily for Qwen3Asr<Cpu> {
+    fn decoder(&self) -> &Qwen3Decoder<Cpu> {
+        &self.decoder
+    }
+
+    /// The language is forced in the prompt (`language X<asr_text>`), so the
+    /// answer is the transcript alone.
+    fn train_example(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<(Vec<PromptPiece>, Vec<i32>), SessionError> {
+        let lang = language.filter(|l| !l.is_empty()).ok_or_else(|| {
+            SessionError::Other("qwen3_asr: training samples need a language (manifest column or --language)".into())
+        })?;
+        let params = RunParams { language: Some(lang.to_string()), ..Default::default() };
+        let (pieces, _, _) = self.prompt_pieces(audio, &params)?;
+        let mut targets = self.tok.encode(text.trim())?;
+        targets.push(self.chat.im_end);
+        Ok((pieces, targets))
+    }
+}
+
 /// A clip encoded and prefilled, ready for [`Qwen3Decoder::greedy_batch`].
 struct Prepared {
     seq: BatchSeq<Cpu>,
@@ -1352,6 +1497,34 @@ struct Prepared {
 impl<B: Backend> Qwen3Asr<B> {
     /// Encoder, prompt and prefill of one clip.
     fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<Prepared, SessionError> {
+        let t0 = Instant::now();
+        let (pieces, t_enc, t_prompt) = self.prompt_pieces(audio, params)?;
+        let prompt_emb = embed_prompt(&self.decoder, &pieces, 1.0, &self.dec_device);
+        let user_supplied_lang = params.language.as_deref().is_some_and(|l| !l.is_empty());
+                let mut kv = KvCache::new(self.decoder.cfg.n_layers);
+                let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &self.dec_device)?;
+                let next_tok = argmax_f32(&logits);
+
+                if t_prompt + GEN_RESERVE > self.hp.dec_context {
+                    return Err(SessionError::Other(format!(
+                        "qwen3_asr: input too long ({t_enc} audio tokens + prompt leave no room for the answer in the {}-token context); split the audio",
+                        self.hp.dec_context
+                    )));
+                }
+                let max_new = params.max_tokens.unwrap_or_else(|| {
+                    decode_budget(t_enc, self.hp.fe_hop_length, self.hp.fe_sample_rate, t_prompt, self.hp.dec_context)
+                });
+                Ok(Prepared {
+                    seq: BatchSeq { kv, pos: t_prompt, next: next_tok, generated: Vec::new(), max_new },
+                    user_lang: user_supplied_lang,
+                    dur: audio.len() as f64 / self.hp.fe_sample_rate as f64,
+                    t0,
+                })
+    }
+
+    /// Prompt of one clip (chat template, audio rows, forced-language
+    /// prefix), with the audio and prompt lengths.
+    pub(crate) fn prompt_pieces(&self, audio: &[f32], params: &RunParams) -> Result<(Vec<PromptPiece>, usize, usize), SessionError> {
         if audio.is_empty() {
             return Err(SessionError::Other("qwen3_asr: empty audio".into()));
         }
@@ -1360,7 +1533,6 @@ impl<B: Backend> Qwen3Asr<B> {
             return Err(SessionError::Other("qwen3_asr: empty mel".into()));
         }
 
-        let t0 = Instant::now();
         let enc_out = self.encode_audio(&mel.mel, mel.n_mels, mel.n_frames);
                 let [t_enc, _] = enc_out.dims();
 
@@ -1379,7 +1551,6 @@ impl<B: Backend> Qwen3Asr<B> {
                 }
 
                 let mut lang_prefix_ids = Vec::new();
-                let user_supplied_lang = params.language.as_deref().is_some_and(|l| !l.is_empty());
                 if let Some(lang) = params.language.as_deref().filter(|l| !l.is_empty()) {
                     let pub_name = QWEN3_ASR_LANGUAGES
                         .iter()
@@ -1417,31 +1588,9 @@ impl<B: Backend> Qwen3Asr<B> {
                 suffix_ids.push(ct.newline);
                 suffix_ids.extend_from_slice(&lang_prefix_ids);
 
-                let enc_out = crate::to_backend::<2, B, Cpu>(enc_out, &self.dec_device);
-                let prefix_emb = self.decoder.embed_ids(&prefix_ids, &self.dec_device);
-                let suffix_emb = self.decoder.embed_ids(&suffix_ids, &self.dec_device);
-                let prompt_emb = Tensor::cat(vec![prefix_emb, enc_out, suffix_emb], 0);
                 let t_prompt = prefix_ids.len() + t_enc + suffix_ids.len();
-
-                let mut kv = KvCache::new(self.decoder.cfg.n_layers);
-                let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &self.dec_device)?;
-                let next_tok = argmax_f32(&logits);
-
-                if t_prompt + GEN_RESERVE > self.hp.dec_context {
-                    return Err(SessionError::Other(format!(
-                        "qwen3_asr: input too long ({t_enc} audio tokens + prompt leave no room for the answer in the {}-token context); split the audio",
-                        self.hp.dec_context
-                    )));
-                }
-                let max_new = params.max_tokens.unwrap_or_else(|| {
-                    decode_budget(t_enc, self.hp.fe_hop_length, self.hp.fe_sample_rate, t_prompt, self.hp.dec_context)
-                });
-                Ok(Prepared {
-                    seq: BatchSeq { kv, pos: t_prompt, next: next_tok, generated: Vec::new(), max_new },
-                    user_lang: user_supplied_lang,
-                    dur: audio.len() as f64 / self.hp.fe_sample_rate as f64,
-                    t0,
-                })
+                let rows = crate::host_vec(&enc_out);
+                Ok((vec![PromptPiece::Ids(prefix_ids), PromptPiece::Rows(rows), PromptPiece::Ids(suffix_ids)], t_enc, t_prompt))
     }
 }
 

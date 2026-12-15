@@ -1381,7 +1381,7 @@ pub(crate) enum FastLinear<B: Backend> {
 /// in the GGUF's precision when not, and an f32 table only for device heads.
 pub(crate) struct LmEmbed<B: Backend> {
     pub(crate) head: FastLinear<B>,
-    table: Option<EmbeddingTable>,
+    table: Option<Arc<EmbeddingTable>>,
     dev_table: Option<Tensor<B, 2>>,
     dim: usize,
     vocab: usize,
@@ -1394,7 +1394,7 @@ impl<B: Backend> LmEmbed<B> {
         let lm = FastLinear::load(gguf, head.unwrap_or(embd), None, dim, vocab, device)?;
         let (table, dev_table) = match (lm.is_host(), head.is_some()) {
             (true, false) => (None, None),
-            (true, true) => (Some(EmbeddingTable::load(gguf, embd, dim, vocab)?), None),
+            (true, true) => (Some(Arc::new(EmbeddingTable::load(gguf, embd, dim, vocab)?)), None),
             (false, _) => (None, Some(Tensor::from_data(TensorData::new(gguf.load_f32(embd)?, [vocab, dim]), device))),
         };
         Ok(Self { head: lm, table, dev_table, dim, vocab })
@@ -1422,6 +1422,31 @@ impl<B: Backend> LmEmbed<B> {
     /// Logits `[m, vocab]` of hidden states `h: [m, dim]`.
     pub(crate) fn logits(&self, h: Tensor<B, 2>) -> Tensor<B, 2> {
         self.head.forward(h)
+    }
+}
+
+impl FastLinear<Cpu> {
+    /// The same weight (shared, not copied) as a frozen linear of the CPU
+    /// autodiff backend, for LoRA training on a loaded model.
+    pub(crate) fn to_autodiff(&self) -> FastLinear<crate::qlora::Ad> {
+        match self {
+            Self::Cpu { w, bias, in_dim, out_dim, lora, .. } => FastLinear::Cpu {
+                w: w.clone(),
+                bias: bias.clone(),
+                in_dim: *in_dim,
+                out_dim: *out_dim,
+                lora: lora.clone(),
+                train: None,
+            },
+            _ => unreachable!("CPU-backend linears are host linears"),
+        }
+    }
+}
+
+impl LmEmbed<Cpu> {
+    /// See [`FastLinear::to_autodiff`].
+    pub(crate) fn to_autodiff(&self) -> LmEmbed<crate::qlora::Ad> {
+        LmEmbed { head: self.head.to_autodiff(), table: self.table.clone(), dev_table: None, dim: self.dim, vocab: self.vocab }
     }
 }
 

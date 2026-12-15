@@ -7,7 +7,12 @@
 //! back at load time, on any backend.
 //!
 //! A family is trainable when it implements [`LoraModel`]: its linears as
-//! [`FastLinear`]s and a differentiable loss. Today that is whisper.
+//! [`FastLinear`]s and a differentiable loss. Whisper does it directly; the
+//! families answering through the shared LLM decoder implement
+//! [`PromptFamily`] (their prompt with the audio in place, and the answer
+//! tokens) and train that decoder's layers, loaded once and shared with
+//! the autodiff copy. Base weights stay in their GGUF storage (QLoRA, see
+//! [`crate::qlora`]).
 
 use std::path::Path;
 
@@ -29,6 +34,50 @@ pub(crate) trait LoraModel<A: Backend> {
     fn linears(&mut self) -> Vec<(String, &mut FastLinear<A>)>;
     /// Differentiable training loss of one sample.
     fn loss(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<Tensor<A, 1>, SessionError>;
+}
+
+/// A family whose answer comes from the shared LLM decoder
+/// ([`crate::qwen3_asr::Qwen3Decoder`]).
+pub(crate) trait PromptFamily {
+    fn decoder(&self) -> &crate::qwen3_asr::Qwen3Decoder<Cpu>;
+    /// Prompt of one training clip and the answer tokens, ending with the
+    /// token decoding stops at.
+    fn train_example(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<(Vec<crate::qwen3_asr::PromptPiece>, Vec<i32>), SessionError>;
+    /// Multiplier of token embeddings (Granite).
+    fn embed_mult(&self) -> f32 {
+        1.0
+    }
+}
+
+/// [`LoraModel`] of a [`PromptFamily`]: the family builds prompts (encoder
+/// on its inference path), the autodiff copy of its decoder scores answers.
+struct PromptTrainer {
+    family: Box<dyn PromptFamily>,
+    dec: crate::qwen3_asr::Qwen3Decoder<Ad>,
+}
+
+impl PromptTrainer {
+    fn new(family: Box<dyn PromptFamily>) -> Self {
+        let dec = family.decoder().to_autodiff();
+        PromptTrainer { family, dec }
+    }
+}
+
+impl LoraModel<Ad> for PromptTrainer {
+    fn linears(&mut self) -> Vec<(String, &mut FastLinear<Ad>)> {
+        self.dec.linears_mut()
+    }
+
+    fn loss(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<Tensor<Ad, 1>, SessionError> {
+        let (pieces, targets) = self.family.train_example(audio, text, language)?;
+        if targets.len() < 2 {
+            return Err(SessionError::Other("empty training transcript".into()));
+        }
+        let dev = Default::default();
+        let mult = self.family.embed_mult();
+        let prompt = crate::qwen3_asr::embed_prompt(&self.dec, &pieces, mult, &dev);
+        Ok(self.dec.sequence_xent(prompt, &targets, mult, &dev))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +160,9 @@ fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     out
 }
 
+/// Architectures [`train_lora`] can fine-tune.
+pub const TRAINABLE: &[&str] = &["whisper", "qwen3_asr", "funasr_nano", "canary_qwen", "moss", "granite"];
+
 /// Fine-tune the model at `model` on `samples`. `resume` continues from an
 /// adapter (same rank and layers); `on_step` is called after every sample.
 pub fn train_lora(
@@ -128,9 +180,21 @@ pub fn train_lora(
             let mut m = crate::whisper::WhisperTrainer::<Ad>::load(&gguf, &device)?;
             train(&mut m, samples, cfg, resume, on_step)?
         }
+        "qwen3_asr" | "funasr_nano" | "canary_qwen" | "moss" | "granite" | "granite_speech" => {
+            let dev = Default::default();
+            let family: Box<dyn PromptFamily> = match arch.as_str() {
+                "qwen3_asr" => Box::new(crate::qwen3_asr::Qwen3Asr::<Cpu>::load(&gguf, &dev)?),
+                "funasr_nano" => Box::new(crate::funasr_nano::FunasrNano::<Cpu>::load(&gguf, &dev)?),
+                "canary_qwen" => Box::new(crate::canary_qwen::CanaryQwen::<Cpu>::load(&gguf, &dev)?),
+                "moss" => Box::new(crate::moss::Moss::<Cpu>::load(&gguf, &dev)?),
+                _ => Box::new(crate::granite::Granite::<Cpu>::load(&gguf, &dev)?),
+            };
+            train(&mut PromptTrainer::new(family), samples, cfg, resume, on_step)?
+        }
         other => {
             return Err(SessionError::Unsupported(format!(
-                "LoRA training is implemented for whisper; {other} models can load adapters but not train them here"
+                "LoRA training is not implemented for {other}; trainable: {}",
+                TRAINABLE.join(", ")
             )))
         }
     };

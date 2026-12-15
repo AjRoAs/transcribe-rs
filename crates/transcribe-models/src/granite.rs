@@ -813,14 +813,12 @@ impl<B: Backend> Session for Granite<B> {
 }
 
 impl<B: Backend> Granite<B> {
-    /// Encoder, projector, prompt and prefill of one clip.
-    #[allow(clippy::type_complexity)]
-    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (f64, Instant)), SessionError> {
+    /// Prompt of one clip (template ids and audio rows), with its length.
+    pub(crate) fn prompt_pieces(&self, audio: &[f32], params: &RunParams) -> Result<(Vec<crate::qwen3_asr::PromptPiece>, usize), SessionError> {
         if audio.is_empty() {
             return Err(SessionError::Other("granite: empty audio".into()));
         }
-        let t0 = Instant::now();
-        let hp = &self.hparams;
+                let hp = &self.hparams;
 
         // 1. Frontend: mel + 2-frame stack
         let mel_res = self.mel.compute(audio, None);
@@ -899,10 +897,24 @@ impl<B: Backend> Granite<B> {
             )));
         }
 
-        let prefix_emb = self.decoder.embed_ids(&prefix_ids, &self.device);
-        let suffix_emb = self.decoder.embed_ids(&suffix_ids, &self.device);
-        let h = Tensor::cat(vec![prefix_emb, audio_embeds, suffix_emb], 0) * hp.dec_embedding_multiplier;
+        // The whole prompt is scaled by the embedding multiplier: audio rows here,
+        // ids where they are embedded (see `embed_prompt`).
+        let pieces = vec![
+            crate::qwen3_asr::PromptPiece::Ids(prefix_ids),
+            crate::qwen3_asr::PromptPiece::Rows(crate::host_vec(&(audio_embeds * hp.dec_embedding_multiplier))),
+            crate::qwen3_asr::PromptPiece::Ids(suffix_ids),
+        ];
 
+        Ok((pieces, t_prompt))
+    }
+
+    /// Encoder, projector, prompt and prefill of one clip.
+    #[allow(clippy::type_complexity)]
+    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (f64, Instant)), SessionError> {
+        let t0 = Instant::now();
+        let (pieces, t_prompt) = self.prompt_pieces(audio, params)?;
+        let hp = &self.hparams;
+        let h = crate::qwen3_asr::embed_prompt(&self.decoder, &pieces, hp.dec_embedding_multiplier, &self.device);
         let mut kv = crate::qwen3_asr::KvCache::new(hp.dec_n_layers);
         let next_tok = crate::qwen3_asr::argmax_f32(&self.decoder.forward_last_logits(h, 0, &mut kv, &self.device)?);
 
@@ -912,6 +924,24 @@ impl<B: Backend> Granite<B> {
             .min(hp.dec_max_position_embeddings.saturating_sub(t_prompt));
         let seq = crate::qwen3_asr::BatchSeq { kv, pos: t_prompt, next: next_tok, generated: Vec::new(), max_new: max_gen };
         Ok((seq, (audio.len() as f64 / hp.fe_sample_rate.max(1) as f64, t0)))
+    }
+}
+
+impl crate::lora_train::PromptFamily for Granite<transcribe_core::backend::Cpu> {
+    fn decoder(&self) -> &crate::qwen3_asr::Qwen3Decoder<transcribe_core::backend::Cpu> {
+        &self.decoder
+    }
+
+    fn train_example(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<(Vec<crate::qwen3_asr::PromptPiece>, Vec<i32>), SessionError> {
+        let params = RunParams { language: language.map(str::to_string), ..Default::default() };
+        let (pieces, _) = self.prompt_pieces(audio, &params)?;
+        let mut targets = self.tok.encode(text.trim())?;
+        targets.push(self.eos_id);
+        Ok((pieces, targets))
+    }
+
+    fn embed_mult(&self) -> f32 {
+        self.hparams.dec_embedding_multiplier
     }
 }
 

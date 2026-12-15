@@ -431,9 +431,8 @@ impl<B: Backend> Session for FunasrNano<B> {
 }
 
 impl<B: Backend> FunasrNano<B> {
-    /// Encoder, adaptor, prompt and prefill of one clip.
-    #[allow(clippy::type_complexity)]
-    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (f64, Instant)), SessionError> {
+    /// Prompt of one clip (template ids and audio rows), with its length.
+    pub(crate) fn prompt_pieces(&self, audio: &[f32], params: &RunParams) -> Result<(Vec<crate::qwen3_asr::PromptPiece>, usize), SessionError> {
         if audio.is_empty() {
             return Err(SessionError::Other("funasr_nano: empty audio".into()));
         }
@@ -452,7 +451,6 @@ impl<B: Backend> FunasrNano<B> {
             *v = *v * scale + p;
         }
 
-        let t0 = Instant::now();
         let x = Tensor::<B, 2>::from_data(
                     TensorData::new(feats, [t_lfr, d_in]),
                     &self.device,
@@ -514,11 +512,22 @@ impl<B: Backend> FunasrNano<B> {
                     &mut suffix_ids,
                 )?;
 
-                let prefix_emb = self.decoder.embed_ids(&prefix_ids, &self.device);
-                let suffix_emb = self.decoder.embed_ids(&suffix_ids, &self.device);
-                let prompt_emb = Tensor::cat(vec![prefix_emb, audio_emb, suffix_emb], 0);
                 let t_prompt = prefix_ids.len() + fake_len + suffix_ids.len();
+                let pieces = vec![
+                    crate::qwen3_asr::PromptPiece::Ids(prefix_ids),
+                    crate::qwen3_asr::PromptPiece::Rows(crate::host_vec(&audio_emb)),
+                    crate::qwen3_asr::PromptPiece::Ids(suffix_ids),
+                ];
 
+        Ok((pieces, t_prompt))
+    }
+
+    /// Encoder, adaptor, prompt and prefill of one clip.
+    #[allow(clippy::type_complexity)]
+    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (f64, Instant)), SessionError> {
+        let t0 = Instant::now();
+        let (pieces, t_prompt) = self.prompt_pieces(audio, params)?;
+        let prompt_emb = crate::qwen3_asr::embed_prompt(&self.decoder, &pieces, 1.0, &self.device);
                 let mut kv = KvCache::new(self.decoder.cfg.n_layers);
                 let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &self.device)?;
                 let next_tok = argmax_f32(&logits);
@@ -526,6 +535,20 @@ impl<B: Backend> FunasrNano<B> {
                 let max_new = params.max_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS);
                 let seq = crate::qwen3_asr::BatchSeq { kv, pos: t_prompt, next: next_tok, generated: Vec::new(), max_new };
                 Ok((seq, (audio.len() as f64 / self.hp.fe_sample_rate as f64, t0)))
+    }
+}
+
+impl crate::lora_train::PromptFamily for FunasrNano<transcribe_core::backend::Cpu> {
+    fn decoder(&self) -> &crate::qwen3_asr::Qwen3Decoder<transcribe_core::backend::Cpu> {
+        &self.decoder
+    }
+
+    fn train_example(&self, audio: &[f32], text: &str, language: Option<&str>) -> Result<(Vec<crate::qwen3_asr::PromptPiece>, Vec<i32>), SessionError> {
+        let params = RunParams { language: language.map(str::to_string), ..Default::default() };
+        let (pieces, _) = self.prompt_pieces(audio, &params)?;
+        let mut targets = self.tok.encode(text.trim())?;
+        targets.push(self.im_end);
+        Ok((pieces, targets))
     }
 }
 
