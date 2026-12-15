@@ -9,7 +9,7 @@
 use crate::fast_ops::Mm;
 use std::time::Instant;
 
-use burn::tensor::activation::sigmoid;
+use crate::fast_ops::sigmoid;
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::conv1d;
@@ -915,10 +915,9 @@ impl<B: Backend> Session for Granite5Ctc<B> {
             return Err(SessionError::aborted_empty());
         }
         let [t_out, vocab] = logits_t.dims();
-        let logits_vec: Vec<f32> = logits_t
-            .to_data()
-            .to_vec()
-            .map_err(|e| SessionError::Other(format!("granite5_ctc: to_data failed: {e:?}")))?;
+        // host_vec reads the storage directly; to_data() walks a shared
+        // array one element at a time.
+        let logits_vec: Vec<f32> = crate::host_vec(&logits_t);
 
         let boost = {
             let terms = transcribe_core::prompting::terms(&params.phrases);

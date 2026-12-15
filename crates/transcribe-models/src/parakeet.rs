@@ -13,7 +13,8 @@ use crate::fast_linear::FastLinear;
 use crate::fast_ops::Mm;
 use std::f32::consts::LN_10;
 
-use burn::tensor::activation::{relu, sigmoid};
+use burn::tensor::activation::relu;
+use crate::fast_ops::sigmoid;
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::{conv1d, conv2d};
@@ -888,7 +889,7 @@ fn rel_shift<B: Backend>(
             .slice([0..n_heads, 0..t_q, 0..t_kv]);
         return y;
     }
-    let raw = bd_raw.to_data().to_vec::<f32>().unwrap();
+    let raw = crate::host_vec(&bd_raw);
     let mut out = vec![0.0f32; n_heads * t_q * t_kv];
     for h in 0..n_heads {
         let h_in = h * t_q * pos_len;
@@ -1864,25 +1865,15 @@ impl<B: Backend> Parakeet<B> {
                 ((k_sz - 1) / 2, (k_sz - 1) / 2)
             };
 
-            let dw_in_2d = glu.transpose();
             let padded_2d = if let Some(tm_cache) = cache_tm.as_deref_mut() {
+                let dw_in_2d = glu.transpose();
                 let full = Tensor::cat(vec![tm_cache.clone(), dw_in_2d.clone()], 1);
                 let [_, full_t] = full.dims();
                 let keep = k_sz - 1;
                 *tm_cache = full.clone().slice([0..d_model, (full_t - keep)..full_t]);
                 full
-            } else if pad_l > 0 || pad_r > 0 {
-                let mut parts = Vec::new();
-                if pad_l > 0 {
-                    parts.push(Tensor::zeros([d_model, pad_l], &self.device));
-                }
-                parts.push(dw_in_2d);
-                if pad_r > 0 {
-                    parts.push(Tensor::zeros([d_model, pad_r], &self.device));
-                }
-                Tensor::cat(parts, 1)
             } else {
-                dw_in_2d
+                crate::transpose_pad_cols(glu, pad_l, pad_r)
             };
 
             let dw_opt = ConvOptions::new([1], [0], [1], d_model);
@@ -1971,7 +1962,7 @@ impl<B: Backend> Parakeet<B> {
         let pad = (self.hp.vad_context_kernel - 1) / 2;
         let h = silu(conv1d(h, vad.ctx_w.clone(), Some(vad.ctx_b.clone()), ConvOptions::new([1], [pad], [1], 1)));
         let out = sigmoid(conv1d(h, vad.out_w.clone(), Some(vad.out_b.clone()), ConvOptions::new([1], [0], [1], 1)));
-        Some(out.to_data().to_vec::<f32>().unwrap())
+        Some(crate::host_vec(&out))
     }
 
     /// Encoder output `[t_enc, d_model]` of a whole clip (`None` when it
@@ -2209,7 +2200,7 @@ impl<B: Backend> Parakeet<B> {
         Ok(match self.encode_tensor_mt(pcm, language, mt)? {
             Some(x) => {
                 let t_enc = x.dims()[0];
-                (x.to_data().to_vec::<f32>().unwrap(), t_enc)
+                (crate::host_vec(&x), t_enc)
             }
             None => (Vec::new(), 0),
         })
@@ -2469,7 +2460,7 @@ impl<B: Backend> Parakeet<B> {
         st.valid_cache_len = (st.valid_cache_len + t_q_new).min(t_cache);
 
         x = self.apply_prompt_mlp(x, None);
-        let enc_vec = x.to_data().to_vec::<f32>().unwrap();
+        let enc_vec = crate::host_vec(&x);
 
         let prev_len = st.emitted_tokens.len();
         if self.decoder.head_kind == HeadKind::Rnnt {

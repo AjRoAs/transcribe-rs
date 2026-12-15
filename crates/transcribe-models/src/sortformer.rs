@@ -10,7 +10,8 @@
 
 use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::Mm;
-use burn::tensor::activation::{relu, sigmoid};
+use burn::tensor::activation::relu;
+use crate::fast_ops::sigmoid;
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::{conv1d, conv2d};

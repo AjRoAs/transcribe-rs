@@ -8,7 +8,8 @@
 //! -> [8*T_cat, 8] (10 ms speaker activity).
 
 use crate::fast_linear::{FastLinear, LinExt};
-use burn::tensor::activation::{relu, sigmoid};
+use burn::tensor::activation::relu;
+use crate::fast_ops::sigmoid;
 use crate::fast_ops::gelu;
 use burn::tensor::backend::Backend;
 use crate::conv1d;

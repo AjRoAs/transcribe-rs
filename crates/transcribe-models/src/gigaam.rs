@@ -1245,7 +1245,7 @@ impl<B: Backend> Gigaam<B> {
     fn encode_mel_slice(&self, mel: Vec<f32>, n_frames: usize, language: Option<&str>) -> (Vec<f32>, usize) {
         let x = self.encode_mel_tensor(mel, n_frames, language);
         let t_enc = x.dims()[0];
-        (x.to_data().to_vec().unwrap(), t_enc)
+        (crate::host_vec(&x), t_enc)
     }
 
     /// Encode `mel` (`[n_mels, n_frames]`), in windows when it is longer than
