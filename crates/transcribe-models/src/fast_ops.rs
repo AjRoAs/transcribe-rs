@@ -44,6 +44,94 @@ pub(crate) fn use_fast<const D: usize, B: Backend>(x: &Tensor<B, D>) -> bool {
     is_cpu_backend::<B>() && x.dims().iter().product::<usize>() >= MIN_PAR_ELEMS
 }
 
+/// `x + y * s` (`s = 1`: plain `x + y`) as one parallel pass on large CPU
+/// tensors of equal shape: the same multiply and add per element as burn's
+/// two ops (residual connections, where burn adds single-threaded).
+pub(crate) fn add_scaled<const D: usize, B: Backend>(x: Tensor<B, D>, y: Tensor<B, D>, s: f32) -> Tensor<B, D> {
+    if !use_fast(&x) || x.dims() != y.dims() {
+        return if s == 1.0 { x + y } else { x + y * s };
+    }
+    let dims = x.dims();
+    let device = x.device();
+    let out = with_host_slice(&x, |a| {
+        with_host_slice(&y, |b| {
+            let mut out = vec![0.0f32; a.len()];
+            out.par_chunks_mut(PAR_GRAIN).zip(a.par_chunks(PAR_GRAIN).zip(b.par_chunks(PAR_GRAIN))).for_each(|(o, (a, b))| {
+                if s == 1.0 {
+                    o.iter_mut().zip(a.iter().zip(b)).for_each(|(o, (&a, &b))| *o = a + b);
+                } else {
+                    o.iter_mut().zip(a.iter().zip(b)).for_each(|(o, (&a, &b))| *o = a + b * s);
+                }
+            });
+            out
+        })
+    });
+    Tensor::from_data(TensorData::new(out, dims), &device)
+}
+
+/// Depthwise convolution over time of a row-major `[T, C]` sequence:
+/// weight `[C, 1, K]`, zero padding `pad_l`/`pad_r`, stride and dilation 1,
+/// result row-major `[T + pad_l + pad_r - K + 1, C]`, then optionally
+/// `y * a + b` per channel (an inference BatchNorm).
+///
+/// Per output it accumulates exactly as burn-ndarray's direct conv2d
+/// (which `conv1d` runs on): from 0, `+= x * w` over the taps in order,
+/// then `+= bias`. Taps on the padding are skipped: they add a signed zero
+/// to a sum that is never -0, which changes nothing. Saves the channel-major
+/// transposes around burn's conv and its per-channel serial loops.
+///
+/// `None` off the CPU backend or on shape mismatch (the caller runs the
+/// burn path).
+pub(crate) fn depthwise_conv_rows<B: Backend>(
+    x: &Tensor<B, 2>,
+    w: &Tensor<B, 3>,
+    bias: Option<&Tensor<B, 1>>,
+    pad_l: usize,
+    pad_r: usize,
+    affine: Option<(&Tensor<B, 1>, &Tensor<B, 1>)>,
+) -> Option<Tensor<B, 2>> {
+    if !is_cpu_backend::<B>() {
+        return None;
+    }
+    let [t, c] = x.dims();
+    let [wc, one, k] = w.dims();
+    if wc != c || one != 1 || k == 0 || t + pad_l + pad_r < k {
+        return None;
+    }
+    let t_out = t + pad_l + pad_r - k + 1;
+    let wv = crate::host_vec(w);
+    let mut wt = vec![0.0f32; k * c]; // [K, C]: one tap's weights contiguous
+    for ci in 0..c {
+        for j in 0..k {
+            wt[j * c + ci] = wv[ci * k + j];
+        }
+    }
+    let bias = bias.map(crate::host_vec);
+    let affine = affine.map(|(a, b)| (crate::host_vec(a), crate::host_vec(b)));
+    let device = x.device();
+    let out = with_host_slice(x, |src| {
+        let mut out = vec![0.0f32; t_out * c];
+        out.par_chunks_mut(c).with_min_len(4).enumerate().for_each(|(to, o)| {
+            for j in 0..k {
+                // Input row of this tap, in padded coordinates to + j.
+                let Some(ti) = (to + j).checked_sub(pad_l).filter(|&ti| ti < t) else { continue };
+                let xr = &src[ti * c..(ti + 1) * c];
+                for ((o, &xv), &wv) in o.iter_mut().zip(xr).zip(&wt[j * c..(j + 1) * c]) {
+                    *o += xv * wv;
+                }
+            }
+            if let Some(b) = &bias {
+                o.iter_mut().zip(b).for_each(|(o, &bv)| *o += bv);
+            }
+            if let Some((a, b)) = &affine {
+                o.iter_mut().zip(a.iter().zip(b)).for_each(|(o, (&av, &bv))| *o = *o * av + bv);
+            }
+        });
+        out
+    });
+    Some(Tensor::from_data(TensorData::new(out, [t_out, c]), &device))
+}
+
 /// How a LayerNorm applies `sqrt(var + eps)`: `centered / s` or
 /// `centered * s.recip()` (both forms occur across the families, and they
 /// round differently).

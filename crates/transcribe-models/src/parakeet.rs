@@ -14,7 +14,7 @@ use crate::fast_ops::Mm;
 use std::f32::consts::LN_10;
 
 use burn::tensor::activation::relu;
-use crate::fast_ops::sigmoid;
+use crate::fast_ops::{add_scaled, sigmoid};
 use crate::fast_ops::{silu, softmax};
 use burn::tensor::backend::Backend;
 use crate::{conv1d, conv2d};
@@ -760,12 +760,7 @@ fn linear_2d<B: Backend>(
     w: &FastLinear<B>,
     b: Option<&Tensor<B, 1>>,
 ) -> Tensor<B, 2> {
-    let y = w.forward(x);
-    if let Some(bias) = b {
-        y + bias.clone().unsqueeze::<2>()
-    } else {
-        y
-    }
+    w.forward_bias(x, b)
 }
 
 pub fn compute_sinusoidal_pos_emb(pos_len: usize, d_model: usize, zero_index: i32) -> Vec<f32> {
@@ -1801,7 +1796,7 @@ impl<B: Backend> Parakeet<B> {
             let xn = layer_norm_2d(x.clone(), &blk.norm_ff1_w, &blk.norm_ff1_b);
             let h = silu(linear_2d(xn, &blk.ff1_lin1_w_t, blk.ff1_lin1_b.as_ref()));
             let ff = linear_2d(h, &blk.ff1_lin2_w_t, blk.ff1_lin2_b.as_ref());
-            x = x + ff * 0.5;
+            x = add_scaled(x, ff, 0.5);
         }
 
         // 2. RelPos MHSA
@@ -1853,7 +1848,7 @@ impl<B: Backend> Parakeet<B> {
                 .swap_dims(0, 1)
                 .reshape([t_q, d_model]);
             let attn_out = linear_2d(attn, &blk.attn_out_w_t, blk.attn_out_b.as_ref());
-            x = x + attn_out;
+            x = add_scaled(x, attn_out, 1.0);
         }
 
         // 3. Convolution module
@@ -1871,37 +1866,48 @@ impl<B: Backend> Parakeet<B> {
                 ((k_sz - 1) / 2, (k_sz - 1) / 2)
             };
 
-            let padded_2d = if let Some(tm_cache) = cache_tm.as_deref_mut() {
-                let dw_in_2d = glu.transpose();
-                let full = Tensor::cat(vec![tm_cache.clone(), dw_in_2d.clone()], 1);
-                let [_, full_t] = full.dims();
-                let keep = k_sz - 1;
-                *tm_cache = full.clone().slice([0..d_model, (full_t - keep)..full_t]);
-                full
-            } else {
-                crate::transpose_pad_cols(glu, pad_l, pad_r)
+            // Offline with BatchNorm: the conv and the norm in one host pass
+            // over [T, d], no channel-major transposes.
+            let fused = match (cache_tm.is_none(), self.hp.enc_conv_norm_type) {
+                (true, ConvNormType::BatchNorm) => crate::fast_ops::depthwise_conv_rows(
+                    &glu,
+                    &blk.conv_dw_w,
+                    blk.conv_dw_b.as_ref(),
+                    pad_l,
+                    pad_r,
+                    Some((&blk.conv_norm_w, &blk.conv_norm_b)),
+                ),
+                _ => None,
             };
+            let normed = if let Some(y) = fused {
+                y
+            } else {
+                let padded_2d = if let Some(tm_cache) = cache_tm.as_deref_mut() {
+                    let dw_in_2d = glu.transpose();
+                    let full = Tensor::cat(vec![tm_cache.clone(), dw_in_2d.clone()], 1);
+                    let [_, full_t] = full.dims();
+                    let keep = k_sz - 1;
+                    *tm_cache = full.clone().slice([0..d_model, (full_t - keep)..full_t]);
+                    full
+                } else {
+                    crate::transpose_pad_cols(glu, pad_l, pad_r)
+                };
 
-            let dw_opt = ConvOptions::new([1], [0], [1], d_model);
-            let dw_out = conv1d(
-                padded_2d.unsqueeze::<3>(),
-                blk.conv_dw_w.clone(),
-                blk.conv_dw_b.clone(),
-                dw_opt,
-            )
-            .squeeze::<2>(0)
-            .transpose();
+                let dw_opt = ConvOptions::new([1], [0], [1], d_model);
+                let dw_out = conv1d(padded_2d.unsqueeze::<3>(), blk.conv_dw_w.clone(), blk.conv_dw_b.clone(), dw_opt)
+                    .squeeze::<2>(0)
+                    .transpose();
 
-            let normed = match self.hp.enc_conv_norm_type {
-                ConvNormType::BatchNorm => {
-                    dw_out * blk.conv_norm_w.clone().unsqueeze::<2>()
-                        + blk.conv_norm_b.clone().unsqueeze::<2>()
+                match self.hp.enc_conv_norm_type {
+                    ConvNormType::BatchNorm => {
+                        dw_out * blk.conv_norm_w.clone().unsqueeze::<2>() + blk.conv_norm_b.clone().unsqueeze::<2>()
+                    }
+                    ConvNormType::LayerNorm => layer_norm_2d(dw_out, &blk.conv_norm_w, &blk.conv_norm_b),
                 }
-                ConvNormType::LayerNorm => layer_norm_2d(dw_out, &blk.conv_norm_w, &blk.conv_norm_b),
             };
             let act = silu(normed);
             let pw2 = linear_2d(act, &blk.conv_pw2_w_t, blk.conv_pw2_b.as_ref());
-            x = x + pw2;
+            x = add_scaled(x, pw2, 1.0);
         }
 
         // 4. Macaron FF2
@@ -1909,7 +1915,7 @@ impl<B: Backend> Parakeet<B> {
             let xn = layer_norm_2d(x.clone(), &blk.norm_ff2_w, &blk.norm_ff2_b);
             let h = silu(linear_2d(xn, &blk.ff2_lin1_w_t, blk.ff2_lin1_b.as_ref()));
             let ff = linear_2d(h, &blk.ff2_lin2_w_t, blk.ff2_lin2_b.as_ref());
-            x = x + ff * 0.5;
+            x = add_scaled(x, ff, 0.5);
         }
 
         // 5. Final LayerNorm

@@ -257,6 +257,9 @@ pub(crate) fn matmul_f32_f16_cpu(
     n: usize,
     bias: Option<&[f32]>,
 ) -> Vec<f32> {
+    if m > 16 {
+        return gemm_cpu(x, m, k, WRef::F16(w_f16), n, bias);
+    }
     let use_avx2 = has_avx2_f16c();
     let mut out = vec![0.0f32; m * n];
     if m <= 16 && m * n * k < SERIAL_MAX_WORK {
@@ -283,7 +286,7 @@ pub(crate) fn matmul_f32_f16_cpu(
         } else {
             out.par_chunks_mut(chunk_rows).enumerate().for_each(rows);
         }
-    } else if m <= 16 {
+    } else {
         let chunk_rows = 32;
         let n_chunks = n.div_ceil(chunk_rows);
         let partials: Vec<(usize, Vec<f32>)> = (0..n_chunks)
@@ -329,8 +332,6 @@ pub(crate) fn matmul_f32_f16_cpu(
                 out[mi * n + r0..mi * n + r1].copy_from_slice(&buf[mi * len..(mi + 1) * len]);
             }
         }
-    } else {
-        return gemm_cpu(x, m, k, WRef::F16(w_f16), n, bias);
     }
     out
 }
@@ -1163,13 +1164,17 @@ pub(crate) fn gemm_cpu(
     n: usize,
     bias: Option<&[f32]>,
 ) -> Vec<f32> {
-    let mut out = vec![0.0f32; m * n];
     if m == 0 || n == 0 || k == 0 {
-        return out;
+        return vec![0.0f32; m * n];
     }
+    // Every element is written by exactly one task below (read_dst = false:
+    // gemm stores the product without reading dst), so the buffer is not
+    // zeroed first: at encoder sizes that memset was a serial pass of
+    // several MB per layer.
+    let mut out: Vec<f32> = Vec::with_capacity(m * n);
     let threads = rayon::current_num_threads().max(1);
     let chunk = n.div_ceil(threads * 2).clamp(16, 256);
-    let out_ptr = SendPtr(out.as_mut_ptr());
+    let out_ptr = SendPtr(out.spare_capacity_mut().as_mut_ptr().cast::<f32>());
     (0..n.div_ceil(chunk)).into_par_iter().for_each_init(
         || Vec::<f32>::new(),
         |scratch, ci| {
@@ -1201,6 +1206,8 @@ pub(crate) fn gemm_cpu(
             }
         },
     );
+    // SAFETY: the tasks above wrote all m * n elements.
+    unsafe { out.set_len(m * n) };
     if let Some(b) = bias {
         out.par_chunks_mut(n).for_each(|row| row.iter_mut().zip(b).for_each(|(o, &bv)| *o += bv));
     }
@@ -1706,6 +1713,23 @@ impl<B: Backend> FastLinear<B> {
                 crate::host_vec(&self.forward(xt))
             }
         }
+    }
+
+    /// `forward(x) + bias` with a bias held outside the linear. On the CPU
+    /// with f16/f32 weights the kernels add it as they store each output
+    /// (`b + dot`, the same sum), saving a serial pass over the result.
+    pub(crate) fn forward_bias(&self, x: Tensor<B, 2>, bias: Option<&Tensor<B, 1>>) -> Tensor<B, 2> {
+        let Some(extra) = bias else { return self.forward(x) };
+        if let Self::Cpu { w, bias: None, out_dim, lora: None, .. } = self {
+            if is_cpu_backend::<B>() && matches!(**w, HostW::F16(_) | HostW::F32(_)) {
+                let [m, k] = x.dims();
+                let device = x.device();
+                let b = crate::host_vec(extra);
+                let y = with_host_slice(&x, |xs| w.matmul(xs, m, k, *out_dim, Some(&b)));
+                return Tensor::from_data(TensorData::new(y, [m, *out_dim]), &device);
+            }
+        }
+        self.forward(x) + extra.clone().unsqueeze::<2>()
     }
 
     /// Forward `x: [m, in_dim]` -> `[m, out_dim]`.
