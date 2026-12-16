@@ -225,6 +225,9 @@ impl<B: Backend> LayerNorm<B> {
     }
 
     fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+        if let Some(y) = crate::fast_ops::layer_norm_rows(&x, Some(&self.w), Some(&self.b), LAYER_NORM_EPS, crate::fast_ops::LnScale::Div) {
+            return y;
+        }
         let mean = x.clone().mean_dim(1);
         let diff = x - mean;
         let var = diff.clone().powf_scalar(2.0).mean_dim(1);
@@ -362,7 +365,7 @@ impl<B: Backend> EncBlock<B> {
         let y = norm.forward(x.clone());
         let y = silu(lin1.forward(y));
         let y = lin2.forward(y);
-        x + y * 0.5
+        crate::fast_ops::add_scaled(x, y, 0.5)
     }
 
     fn shaw_block_attn(
@@ -431,6 +434,11 @@ impl<B: Backend> EncBlock<B> {
         let val = h.slice([0..t_in, inner_dim..2 * inner_dim]);
         let h = gate * sigmoid(val);
 
+        // CPU: conv + BatchNorm in one host pass over the [T, inner] rows.
+        let (scale, bias) = (self.conv_bn_scale.clone().reshape([inner_dim]), self.conv_bn_bias.clone().reshape([inner_dim]));
+        if let Some(y) = crate::fast_ops::depthwise_conv_rows(&h, &self.conv_dw_w, None, padding, padding, stride, Some((&scale, &bias))) {
+            return self.conv_pw2.forward(silu(y));
+        }
         let h = crate::contiguous(h.transpose()).unsqueeze_dim::<3>(0);
         let h = conv1d(
             h,
@@ -455,7 +463,7 @@ impl<B: Backend> EncBlock<B> {
     ) -> Tensor<B, 2> {
         let x = Self::macaron_ff(x, &self.norm_ff1, &self.ff1_lin1, &self.ff1_lin2);
         let attn_out = self.shaw_block_attn(x.clone(), hp, pos_rows, pad_mask, device);
-        let x = x + attn_out;
+        let x = crate::fast_ops::add_scaled(x, attn_out, 1.0);
 
         let conv_out = self.conv_module(x.clone(), hp, if sub { 2 } else { 1 });
         let x = if sub {

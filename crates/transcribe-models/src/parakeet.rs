@@ -1891,6 +1891,7 @@ impl<B: Backend> Parakeet<B> {
                     blk.conv_dw_b.as_ref(),
                     pad_l,
                     pad_r,
+                    1,
                     Some((&blk.conv_norm_w, &blk.conv_norm_b)),
                 ),
                 _ => None,
