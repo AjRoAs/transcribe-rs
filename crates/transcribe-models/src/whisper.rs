@@ -692,6 +692,13 @@ fn mha_attend<B: Backend>(
     out.swap_dims(0, 1).reshape([t_q, n_heads * head_dim])
 }
 
+/// Unmasked attention on `[T, n_heads * head_dim]` rows (the projections'
+/// layout): what [`mha_attend`] computes without a mask on the split heads,
+/// minus the split and the copy back.
+fn attend_rows<B: Backend>(q: Tensor<B, 2>, k: Tensor<B, 2>, v: Tensor<B, 2>, n_heads: usize, head_dim: usize) -> Tensor<B, 2> {
+    crate::fast_ops::attention(q, k, v, n_heads, 1.0 / (head_dim as f32).sqrt())
+}
+
 fn split_heads<B: Backend>(x: Tensor<B, 2>, n_heads: usize, head_dim: usize) -> Tensor<B, 3> {
     let [t, _] = x.dims();
     x.reshape([t, n_heads, head_dim]).swap_dims(0, 1)
@@ -746,12 +753,17 @@ fn encode_mel<B: Backend, D: Backend>(
     })
 }
 
+/// Cross-attention keys and values per layer, `[T_enc, d_model]` rows as the
+/// projections produce them: the attention takes that layout directly, so
+/// no per-step head split and copy back of `T_enc x d_model` per layer.
 struct CrossKv<B: Backend> {
-    layers: Vec<(Tensor<B, 3>, Tensor<B, 3>)>, // (k, v) each [n_heads, T_enc, head_dim]
+    layers: Vec<(Tensor<B, 2>, Tensor<B, 2>)>,
 }
 
+/// Self-attention cache per layer, `[n_past, d_model]` rows (appended per
+/// step).
 struct SelfKv<B: Backend> {
-    layers: Vec<Option<(Tensor<B, 3>, Tensor<B, 3>)>>,
+    layers: Vec<Option<(Tensor<B, 2>, Tensor<B, 2>)>>,
     n_past: usize,
 }
 
@@ -764,20 +776,12 @@ impl<B: Backend> SelfKv<B> {
     }
 }
 
-fn compute_cross_kv<B: Backend, D: Backend>(
-    w: &WhisperWeights<B, D>,
-    hp: &WhisperHParams,
-    enc_out: &Tensor<D, 2>,
-) -> CrossKv<D> {
-    let n_heads = hp.dec_n_heads;
-    let head_dim = hp.dec_d_model / n_heads;
+fn compute_cross_kv<B: Backend, D: Backend>(w: &WhisperWeights<B, D>, enc_out: &Tensor<D, 2>) -> CrossKv<D> {
     let layers = w
         .dec_blocks
         .iter()
         .map(|b| {
-            let k = split_heads(b.cross_k.forward(enc_out.clone()), n_heads, head_dim);
-            let v = split_heads(b.cross_v.forward(enc_out.clone()), n_heads, head_dim);
-            (k, v)
+            (b.cross_k.forward(enc_out.clone()), b.cross_v.forward(enc_out.clone()))
         })
         .collect();
     CrossKv { layers }
@@ -825,37 +829,31 @@ fn decode_step<B: Backend, D: Backend>(
     for (li, b) in w.dec_blocks.iter().enumerate() {
         // Self-attention
         let h = b.norm_self.forward(x.clone());
-        let q = split_heads(b.self_q.forward(h.clone()), n_heads, head_dim);
-        let k_new = split_heads(b.self_k.forward(h.clone()), n_heads, head_dim);
-        let v_new = split_heads(b.self_v.forward(h), n_heads, head_dim);
+        let q = b.self_q.forward(h.clone());
+        let k_new = b.self_k.forward(h.clone());
+        let v_new = b.self_v.forward(h);
         let (k_all, v_all) = match self_kv.layers[li].take() {
-            Some((k_prev, v_prev)) => (
-                Tensor::cat(vec![k_prev, k_new], 1),
-                Tensor::cat(vec![v_prev, v_new], 1),
-            ),
+            Some((k_prev, v_prev)) => (Tensor::cat(vec![k_prev, k_new], 0), Tensor::cat(vec![v_prev, v_new], 0)),
             None => (k_new, v_new),
         };
-        let self_out = b.self_out.forward(mha_attend(
-            q,
-            k_all.clone(),
-            v_all.clone(),
-            mask.clone(),
-            head_dim,
-        ));
+        let attn = match &mask {
+            Some(m) => mha_attend(
+                split_heads(q, n_heads, head_dim),
+                split_heads(k_all.clone(), n_heads, head_dim),
+                split_heads(v_all.clone(), n_heads, head_dim),
+                Some(m.clone()),
+                head_dim,
+            ),
+            None => attend_rows(q, k_all.clone(), v_all.clone(), n_heads, head_dim),
+        };
+        let self_out = b.self_out.forward(attn);
         self_kv.layers[li] = Some((k_all, v_all));
         x = x + self_out;
 
         // Cross-attention
         let h = b.norm_cross.forward(x.clone());
-        let q = split_heads(b.cross_q.forward(h), n_heads, head_dim);
         let (ref ck, ref cv) = cross_kv.layers[li];
-        let cross_out = b.cross_out.forward(mha_attend(
-            q,
-            ck.clone(),
-            cv.clone(),
-            None,
-            head_dim,
-        ));
+        let cross_out = b.cross_out.forward(attend_rows(b.cross_q.forward(h), ck.clone(), cv.clone(), n_heads, head_dim));
         x = x + cross_out;
 
         // FFN
@@ -899,17 +897,14 @@ fn decode_step_batch<B: Backend, D: Backend>(
         let v_all = b.self_v.forward(h);
         let mut outs = Vec::with_capacity(b_act);
         for (bi, &s) in live.iter().enumerate() {
-            let q = split_heads(q_all.clone().slice([bi..bi + 1, 0..d_model]), n_heads, head_dim);
-            let k_new = split_heads(k_all.clone().slice([bi..bi + 1, 0..d_model]), n_heads, head_dim);
-            let v_new = split_heads(v_all.clone().slice([bi..bi + 1, 0..d_model]), n_heads, head_dim);
+            let q = q_all.clone().slice([bi..bi + 1, 0..d_model]);
+            let k_new = k_all.clone().slice([bi..bi + 1, 0..d_model]);
+            let v_new = v_all.clone().slice([bi..bi + 1, 0..d_model]);
             let (k_cat, v_cat) = match self_kvs[s].layers[li].take() {
-                Some((k_prev, v_prev)) => (
-                    Tensor::cat(vec![k_prev, k_new], 1),
-                    Tensor::cat(vec![v_prev, v_new], 1),
-                ),
+                Some((k_prev, v_prev)) => (Tensor::cat(vec![k_prev, k_new], 0), Tensor::cat(vec![v_prev, v_new], 0)),
                 None => (k_new, v_new),
             };
-            let o = mha_attend(q, k_cat.clone(), v_cat.clone(), None, head_dim);
+            let o = attend_rows(q, k_cat.clone(), v_cat.clone(), n_heads, head_dim);
             self_kvs[s].layers[li] = Some((k_cat, v_cat));
             outs.push(o);
         }
@@ -921,9 +916,9 @@ fn decode_step_batch<B: Backend, D: Backend>(
         let q_all = b.cross_q.forward(h);
         let mut outs = Vec::with_capacity(b_act);
         for (bi, &s) in live.iter().enumerate() {
-            let q = split_heads(q_all.clone().slice([bi..bi + 1, 0..d_model]), n_heads, head_dim);
+            let q = q_all.clone().slice([bi..bi + 1, 0..d_model]);
             let (ref ck, ref cv) = cross_kvs[s].layers[li];
-            outs.push(mha_attend(q, ck.clone(), cv.clone(), None, head_dim));
+            outs.push(attend_rows(q, ck.clone(), cv.clone(), n_heads, head_dim));
         }
         let cross_out = b.cross_out.forward(Tensor::cat(outs, 0));
         x = x + cross_out;
@@ -1047,7 +1042,8 @@ fn collect_cross_attn_weights<B: Backend, D: Backend>(
         // Cross-attention
         let h = b.norm_cross.forward(x.clone());
         let q = split_heads(b.cross_q.forward(h), n_heads, head_dim);
-        let (ref ck, ref cv) = cross_kv.layers[li];
+        let (ck, cv) = &cross_kv.layers[li];
+        let (ck, cv) = (split_heads(ck.clone(), n_heads, head_dim), split_heads(cv.clone(), n_heads, head_dim));
         let layer_heads: Vec<usize> = align_heads
             .iter()
             .filter_map(|&(l, hh)| (l == li).then_some(hh))
@@ -2022,7 +2018,7 @@ impl<B: Backend> Session for Whisper<B> {
                 encode_mel(&self.weights, &self.hp, mel_t),
                 &self.dec_device,
             );
-            let cross_kv = compute_cross_kv(&self.weights, &self.hp, &enc_out);
+            let cross_kv = compute_cross_kv(&self.weights, &enc_out);
 
             // Language detection on first chunk if multilingual and no hint.
             if is_first_chunk && is_multilingual && lang_token < 0 && !self.lang_token_ids.is_empty() {
@@ -2627,7 +2623,7 @@ impl<B: Backend> Session for Whisper<B> {
                 encode_mel(&self.weights, &self.hp, mel_t),
                 &self.dec_device,
             );
-            let cross_kv = compute_cross_kv(&self.weights, &self.hp, &enc_out);
+            let cross_kv = compute_cross_kv(&self.weights, &enc_out);
 
             let mut lang_token = fixed_lang_token;
             let mut detected_language = None;
@@ -3075,7 +3071,7 @@ impl<A: Backend> crate::lora_train::LoraModel<A> for WhisperTrainer<A> {
         }
         let mel_t = Tensor::<A, 3>::from_data(TensorData::new(chunk, [1, n_mels, frames]), &self.device);
         let enc = encode_mel(&self.weights, hp, mel_t);
-        let cross = compute_cross_kv(&self.weights, hp, &enc);
+        let cross = compute_cross_kv(&self.weights, &enc);
         let mut self_kv = SelfKv::new(hp.dec_n_layers);
         let n_in = seq.len() - 1;
         let logits = decode_step(&self.weights, hp, &cross, &mut self_kv, &seq[..n_in], &self.device);
