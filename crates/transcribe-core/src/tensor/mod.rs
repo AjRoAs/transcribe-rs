@@ -248,6 +248,17 @@ impl<B: Backend, const D: usize> Tensor<B, D> {
         }
     }
 
+    /// This tensor on the host backend of `B`. When it is there already nothing is copied, and
+    /// the graph goes on through it.
+    pub fn to_host(self) -> Tensor<B::Host, D> {
+        let device = <B::Host as Backend>::Device::default();
+        let host = B::Host::open(&device);
+        let x = self.forja();
+        // `to_device` would detach it.
+        let y = if *x.device() == host { x } else { x.to_device(&host) };
+        Tensor::from_raw(y, &device)
+    }
+
     /// The elements as they are stored, for a backend in host memory.
     pub fn host(&self) -> Option<HostView<'_>> {
         let all = self.data.as_slice()?;

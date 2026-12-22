@@ -59,8 +59,10 @@ enum Rhs {
 /// `rows * vecs` vec4 accumulators. Edge blocks re-read the last valid
 /// row/column instead of branching, and only write what is in range.
 ///
+/// With `bias`, the third input is added to every row.
+///
 /// Parameters: m, k, n, batch strides of `a` and `b`, words per row of `b`.
-fn product(c: Cfg, rhs: Rhs) -> String {
+fn product(c: Cfg, rhs: Rhs, bias: bool) -> String {
     let (rows, vecs) = (c.rows, c.vecs);
     let cols = 4 * vecs;
     let mut s = String::new();
@@ -110,7 +112,8 @@ fn product(c: Cfg, rhs: Rhs) -> String {
         for v in 0..vecs {
             for e in 0..4 {
                 let j = 4 * v + e;
-                let _ = writeln!(s, "if (j0 + {j}u < n) {{ o[base + {j}u] = s{r}_{v}[{e}]; }}");
+                let add = if bias { format!(" + c[j0 + {j}u]") } else { String::new() };
+                let _ = writeln!(s, "if (j0 + {j}u < n) {{ o[base + {j}u] = s{r}_{v}[{e}]{add}; }}");
             }
         }
         s.push_str("}\n");
@@ -120,14 +123,17 @@ fn product(c: Cfg, rhs: Rhs) -> String {
 }
 
 /// Runs [`product`] and returns `[batches * m, n]` values shaped as `shape`.
-fn run_product(a: &forja::Tensor, b: &forja::Tensor, rhs: Rhs, [m, k, n]: [usize; 3], [na, nb]: [usize; 2], shape: &[usize]) -> forja::Tensor {
+#[allow(clippy::too_many_arguments)]
+fn run_product(a: &forja::Tensor, b: &forja::Tensor, bias: Option<&forja::Tensor>, rhs: Rhs, [m, k, n]: [usize; 3], [na, nb]: [usize; 2], shape: &[usize]) -> forja::Tensor {
     let c = Cfg::for_rows(m);
     let width = if rhs == Rhs::F16 { n.div_ceil(2) } else { n };
     let params = [m, k, n, if na == 1 { 0 } else { m * k }, if nb == 1 { 0 } else { k * width }, width].map(|v| v as u32);
-    let name = format!("product_{rhs:?}_{}x{}", c.rows, c.vecs);
-    let inputs = ["f32", if rhs == Rhs::F16 { "u32" } else { "f32" }];
-    let shader = Shader { name: &name, output: "f32", inputs: &inputs, source: &|| product(c, rhs) };
-    forja::Tensor::dispatch(&shader, &[a, b], &params, c.groups(m, n, na.max(nb)), shape, DType::F32).expect("a GPU tensor")
+    let name = format!("product_{rhs:?}_{}x{}_{}", c.rows, c.vecs, bias.is_some() as u8);
+    let types = ["f32", if rhs == Rhs::F16 { "u32" } else { "f32" }, "f32"];
+    let mut inputs = vec![a, b];
+    inputs.extend(bias);
+    let shader = Shader { name: &name, output: "f32", inputs: &types[..inputs.len()], source: &|| product(c, rhs, bias.is_some()) };
+    forja::Tensor::dispatch(&shader, &inputs, &params, c.groups(m, n, na.max(nb)), shape, DType::F32).expect("a GPU tensor")
 }
 
 /// `[.., m, k] x [.., k, n]`. Batch dims must match, or one side must hold a
@@ -144,7 +150,18 @@ pub(crate) fn matmul<B: Backend, const D: usize>(a: Tensor<B, D>, b: Tensor<B, D
     shape[D - 2] = m;
     shape[D - 1] = n;
     let device = a.device();
-    Tensor::from_forja(run_product(&a.forja(), &b.forja(), Rhs::F32, [m, k, n], [na, nb], &shape), &device)
+    Tensor::from_forja(run_product(&a.forja(), &b.forja(), None, Rhs::F32, [m, k, n], [na, nb], &shape), &device)
+}
+
+/// `a @ b + bias`, the bias added to every row in the same pass.
+pub(crate) fn matmul_bias<B: Backend>(a: Tensor<B, 2>, b: &Tensor<B, 2>, bias: &Tensor<B, 1>) -> Tensor<B, 2> {
+    let ([m, k], [bk, n]) = (a.dims(), b.dims());
+    assert_eq!((k, n), (bk, bias.dims()[0]), "product of {:?}, {:?} and a bias of {:?}", a.dims(), b.dims(), bias.dims());
+    let device = a.device();
+    if m * n * k == 0 {
+        return Tensor::zeros([m, n], &device);
+    }
+    Tensor::from_forja(run_product(&a.forja(), &b.forja(), Some(&bias.forja()), Rhs::F32, [m, k, n], [1, 1], &[m, n]), &device)
 }
 
 /// Whether GPU linear layers store eligible weights as packed F16
@@ -172,13 +189,13 @@ pub(crate) fn pack_f16_rhs(w_row_major: &[f32], out_dim: usize, in_dim: usize) -
 }
 
 /// `[m, k] x [k, n]` with the right operand as [`pack_f16_rhs`] stores it.
-pub(crate) fn matmul_f16<B: Backend>(a: Tensor<B, 2>, packed: &forja::Tensor, n: usize) -> Tensor<B, 2> {
+pub(crate) fn matmul_f16<B: Backend>(a: Tensor<B, 2>, packed: &forja::Tensor, n: usize, bias: Option<&Tensor<B, 1>>) -> Tensor<B, 2> {
     let [m, k] = a.dims();
     let device = a.device();
     if m * n * k == 0 {
         return Tensor::zeros([m, n], &device);
     }
-    Tensor::from_forja(run_product(&a.forja(), packed, Rhs::F16, [m, k, n], [1, 1], &[m, n]), &device)
+    Tensor::from_forja(run_product(&a.forja(), packed, bias.map(Tensor::forja).as_ref(), Rhs::F16, [m, k, n], [1, 1], &[m, n]), &device)
 }
 
 /// Queries per workgroup of the attention kernel.
@@ -293,7 +310,7 @@ mod tests {
             let x: Vec<f32> = (0..m * k).map(val).collect();
             let w: Vec<f32> = (0..n * k).map(|i| val(i + 3)).collect();
             let packed = forja::Tensor::from_i32(pack_f16_rhs(&w, n, k), &[k, n.div_ceil(2)], &Gpu::open(&device));
-            let got = matmul_f16(Tensor::<Gpu, 2>::from_data(TensorData::new(x.clone(), [m, k]), &device), &packed, n);
+            let got = matmul_f16(Tensor::<Gpu, 2>::from_data(TensorData::new(x.clone(), [m, k]), &device), &packed, n, None);
             let got: Vec<f32> = got.into_data().into_vec().unwrap();
             for i in 0..m {
                 for j in 0..n {

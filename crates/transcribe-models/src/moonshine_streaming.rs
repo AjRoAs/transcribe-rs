@@ -457,11 +457,12 @@ struct MoonshineStreamingWeights<B: Backend> {
     /// Optional `[enc_d_model, dec_d_model]`
     adapter_proj_t: Option<FastLinear<B>>,
     /// `[vocab, dec_d_model]`
-    token_embd_w: Tensor<B, 2>,
+    token_embd_w: Tensor<B::Host, 2>,
     /// Untied LM head, `dec_d_model -> vocab`
-    lm_head: crate::fast_linear::FastLinear<B>,
-    dec_blocks: Vec<DecBlock<B>>,
-    dec_final_norm_w: Tensor<B, 1>,
+    lm_head: FastLinear<B::Host>,
+    /// The decoder runs on the host, see [`Backend::Host`].
+    dec_blocks: Vec<DecBlock<B::Host>>,
+    dec_final_norm_w: Tensor<B::Host, 1>,
 }
 
 impl<B: Backend> MoonshineStreamingWeights<B> {
@@ -535,27 +536,28 @@ impl<B: Backend> MoonshineStreamingWeights<B> {
                 emb_data.len()
             )));
         }
+        let dec_device = &<B::Host as Backend>::Device::default();
         let token_embd_w =
-            Tensor::<B, 2>::from_data(TensorData::new(emb_data, [vocab, dec_h]), device);
-        let lm_head = crate::fast_linear::FastLinear::load(gguf, "dec.lm_head.weight", None, dec_h, vocab, device)?;
-        let dec_final_norm_w = load_1d(gguf, "dec.final_norm.weight", dec_h, device)?;
+            Tensor::<B::Host, 2>::from_data(TensorData::new(emb_data, [vocab, dec_h]), dec_device);
+        let lm_head = crate::fast_linear::FastLinear::load(gguf, "dec.lm_head.weight", None, dec_h, vocab, dec_device)?;
+        let dec_final_norm_w = load_1d(gguf, "dec.final_norm.weight", dec_h, dec_device)?;
 
         let mut dec_blocks = Vec::with_capacity(hp.dec_n_layers);
         for i in 0..hp.dec_n_layers {
             dec_blocks.push(DecBlock {
-                norm_self_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_self.weight"), dec_h, device)?,
-                self_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.q.weight"), None, dec_h, dec_h, device)?,
-                self_k: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.k.weight"), None, dec_h, dec_h, device)?,
-                self_v: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.v.weight"), None, dec_h, dec_h, device)?,
-                self_out: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.out.weight"), None, dec_h, dec_h, device)?,
-                norm_cross_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_cross.weight"), dec_h, device)?,
-                cross_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.cross_attn.q.weight"), None, dec_h, dec_h, device)?,
-                cross_k_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.k.weight"), dec_h, dec_h, device)?,
-                cross_v_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.v.weight"), dec_h, dec_h, device)?,
-                cross_out: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.cross_attn.out.weight"), None, dec_h, dec_h, device)?,
-                norm_ffn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_ffn.weight"), dec_h, device)?,
-                ffn_fc1: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.fc1.weight"), Some(&format!("dec.blocks.{i}.ffn.fc1.bias")), dec_h, 2 * dec_ff, device)?,
-                ffn_fc2: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.fc2.weight"), Some(&format!("dec.blocks.{i}.ffn.fc2.bias")), dec_ff, dec_h, device)?,
+                norm_self_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_self.weight"), dec_h, dec_device)?,
+                self_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.q.weight"), None, dec_h, dec_h, dec_device)?,
+                self_k: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.k.weight"), None, dec_h, dec_h, dec_device)?,
+                self_v: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.v.weight"), None, dec_h, dec_h, dec_device)?,
+                self_out: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.self_attn.out.weight"), None, dec_h, dec_h, dec_device)?,
+                norm_cross_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_cross.weight"), dec_h, dec_device)?,
+                cross_q: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.cross_attn.q.weight"), None, dec_h, dec_h, dec_device)?,
+                cross_k_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.k.weight"), dec_h, dec_h, dec_device)?,
+                cross_v_t: load_linear_t(gguf, &format!("dec.blocks.{i}.cross_attn.v.weight"), dec_h, dec_h, dec_device)?,
+                cross_out: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.cross_attn.out.weight"), None, dec_h, dec_h, dec_device)?,
+                norm_ffn_w: load_1d(gguf, &format!("dec.blocks.{i}.norm_ffn.weight"), dec_h, dec_device)?,
+                ffn_fc1: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.fc1.weight"), Some(&format!("dec.blocks.{i}.ffn.fc1.bias")), dec_h, 2 * dec_ff, dec_device)?,
+                ffn_fc2: crate::fast_linear::FastLinear::load(gguf, &format!("dec.blocks.{i}.ffn.fc2.weight"), Some(&format!("dec.blocks.{i}.ffn.fc2.bias")), dec_ff, dec_h, dec_device)?,
             });
         }
 
@@ -618,8 +620,8 @@ struct StreamState<B: Backend> {
     pcm_start_sample: usize,
     t_emitted: usize,
     last_decoded_t: usize,
-    cross_k_accum: Vec<Option<Tensor<B, 3>>>,
-    cross_v_accum: Vec<Option<Tensor<B, 3>>>,
+    cross_k_accum: Vec<Option<Tensor<B::Host, 3>>>,
+    cross_v_accum: Vec<Option<Tensor<B::Host, 3>>>,
     last_text: String,
 }
 
@@ -793,7 +795,8 @@ impl<B: Backend> MoonshineStreaming<B> {
         }
     }
 
-    fn project_cross_kv(&self, adapted: &Tensor<B, 2>) -> (Vec<Tensor<B, 3>>, Vec<Tensor<B, 3>>) {
+    fn project_cross_kv(&self, adapted: &Tensor<B, 2>) -> (Vec<Tensor<B::Host, 3>>, Vec<Tensor<B::Host, 3>>) {
+        let adapted = adapted.clone().to_host();
         let [t_enc, _] = adapted.dims();
         let n_heads = self.hp.dec_n_heads;
         let head_dim = self.hp.dec_head_dim;
@@ -818,12 +821,13 @@ impl<B: Backend> MoonshineStreaming<B> {
 
     fn decode_from_cross_kv(
         &self,
-        cross_k_cache: &[Tensor<B, 3>],
-        cross_v_cache: &[Tensor<B, 3>],
+        cross_k_cache: &[Tensor<B::Host, 3>],
+        cross_v_cache: &[Tensor<B::Host, 3>],
         max_tokens_override: Option<usize>,
         temperature: f32,
         abort: Option<&transcribe_core::session::AbortHook>,
     ) -> Result<(Vec<i32>, bool), SessionError> {
+        let device = <B::Host as Backend>::Device::default();
         let n_layers = self.hp.dec_n_layers;
         let d_model = self.hp.dec_d_model;
         let n_heads = self.hp.dec_n_heads;
@@ -833,15 +837,15 @@ impl<B: Backend> MoonshineStreaming<B> {
         let scale = 1.0 / (head_dim as f32).sqrt();
 
         // Compact the cross K^T / V operands once instead of on every token.
-        let cross_k_t: Vec<Tensor<B, 3>> = cross_k_cache
+        let cross_k_t: Vec<Tensor<B::Host, 3>> = cross_k_cache
             .iter()
             .map(|k| crate::contiguous(k.clone().swap_dims(1, 2)))
             .collect();
-        let cross_v: Vec<Tensor<B, 3>> =
+        let cross_v: Vec<Tensor<B::Host, 3>> =
             cross_v_cache.iter().map(|v| crate::contiguous(v.clone())).collect();
 
-        let mut self_k_cache: Vec<Option<Tensor<B, 3>>> = vec![None; n_layers];
-        let mut self_v_cache: Vec<Option<Tensor<B, 3>>> = vec![None; n_layers];
+        let mut self_k_cache: Vec<Option<Tensor<B::Host, 3>>> = vec![None; n_layers];
+        let mut self_v_cache: Vec<Option<Tensor<B::Host, 3>>> = vec![None; n_layers];
 
         let max_pos = match max_tokens_override {
             Some(m) if m > 0 => m.min(self.hp.dec_max_position_embeddings),
@@ -860,7 +864,7 @@ impl<B: Backend> MoonshineStreaming<B> {
                 break;
             }
             let idx =
-                Tensor::<B, 1, Int>::from_data(TensorData::new(vec![cur_token], [1]), &self.device);
+                Tensor::<B::Host, 1, Int>::from_data(TensorData::new(vec![cur_token], [1]), &device);
             let mut h = self.weights.token_embd_w.clone().select(0, idx);
 
             for (il, blk) in self.weights.dec_blocks.iter().enumerate() {
@@ -876,9 +880,9 @@ impl<B: Backend> MoonshineStreaming<B> {
                     .reshape([1, n_heads, head_dim])
                     .swap_dims(0, 1);
 
-                let q = apply_partial_rope(q, pos, rot_dim, self.hp.rope_theta, &self.device);
+                let q = apply_partial_rope(q, pos, rot_dim, self.hp.rope_theta, &device);
                 let k_new =
-                    apply_partial_rope(k_new, pos, rot_dim, self.hp.rope_theta, &self.device);
+                    apply_partial_rope(k_new, pos, rot_dim, self.hp.rope_theta, &device);
 
                 let k_all = match self_k_cache[il].take() {
                     Some(prev) => Tensor::cat(vec![prev, k_new], 1),
@@ -1012,7 +1016,7 @@ impl<B: Backend> MoonshineStreaming<B> {
     /// Decoder logits `[n, vocab]` for every position of `ids` (teacher
     /// forcing from position 0), over cross K/V from [`Self::project_cross_kv`].
     /// Same ops as the greedy step loop.
-    fn decode_all(&self, ids: &[i32], cross_k: &[Tensor<B, 3>], cross_v: &[Tensor<B, 3>]) -> Tensor<B, 2> {
+    fn decode_all(&self, ids: &[i32], cross_k: &[Tensor<B::Host, 3>], cross_v: &[Tensor<B::Host, 3>]) -> Tensor<B::Host, 2> {
         let n = ids.len();
         let d_model = self.hp.dec_d_model;
         let n_heads = self.hp.dec_n_heads;
@@ -1020,16 +1024,16 @@ impl<B: Backend> MoonshineStreaming<B> {
         let rot_dim = self.hp.dec_head_dim_rot();
         let ffn_dim = self.hp.dec_ffn_dim;
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let dev = &self.device;
+        let dev = &<B::Host as Backend>::Device::default();
         let mut mask = vec![0.0f32; n * n];
         for i in 0..n {
             for j in i + 1..n {
                 mask[i * n + j] = f32::NEG_INFINITY;
             }
         }
-        let mask = Tensor::<B, 3>::from_data(TensorData::new(mask, [1, n, n]), dev);
-        let heads = |x: Tensor<B, 2>| x.reshape([n, n_heads, head_dim]).swap_dims(0, 1);
-        let idx = Tensor::<B, 1, Int>::from_data(TensorData::new(ids.to_vec(), [n]), dev);
+        let mask = Tensor::<B::Host, 3>::from_data(TensorData::new(mask, [1, n, n]), dev);
+        let heads = |x: Tensor<B::Host, 2>| x.reshape([n, n_heads, head_dim]).swap_dims(0, 1);
+        let idx = Tensor::<B::Host, 1, Int>::from_data(TensorData::new(ids.to_vec(), [n]), dev);
         let mut h = self.weights.token_embd_w.clone().select(0, idx);
         for (il, blk) in self.weights.dec_blocks.iter().enumerate() {
             let y = layer_norm_no_bias(h.clone(), &blk.norm_self_w, 1e-5);
@@ -1055,9 +1059,9 @@ impl<B: Backend> MoonshineStreaming<B> {
     }
 }
 
-impl<B: Backend> MoonshineStreamingWeights<B> {
+impl MoonshineStreamingWeights<crate::qlora::Ad> {
     /// Every linear with its GGUF weight name (LoRA training).
-    fn linears_mut(&mut self) -> Vec<(String, &mut FastLinear<B>)> {
+    fn linears_mut(&mut self) -> Vec<(String, &mut FastLinear<crate::qlora::Ad>)> {
         let mut out = vec![("enc.embedder.linear.weight".to_string(), &mut self.embedder.linear_t)];
         for (i, b) in self.enc_blocks.iter_mut().enumerate() {
             let p = |s: &str| format!("enc.blocks.{i}.{s}.weight");
@@ -1241,13 +1245,13 @@ impl<B: Backend> StreamSession for MoonshineStreaming<B> {
 
             let min_step = self.stream_min_decode_interval_frames.max(1);
             if self.stream.t_emitted >= self.stream.last_decoded_t + min_step {
-                let cross_k: Vec<Tensor<B, 3>> = self
+                let cross_k: Vec<Tensor<B::Host, 3>> = self
                     .stream
                     .cross_k_accum
                     .iter()
                     .map(|opt| opt.clone().unwrap())
                     .collect();
-                let cross_v: Vec<Tensor<B, 3>> = self
+                let cross_v: Vec<Tensor<B::Host, 3>> = self
                     .stream
                     .cross_v_accum
                     .iter()
@@ -1301,13 +1305,13 @@ impl<B: Backend> StreamSession for MoonshineStreaming<B> {
             let full = if self.stream.t_emitted > self.stream.last_decoded_t
                 || self.stream.last_text.is_empty()
             {
-                let cross_k: Vec<Tensor<B, 3>> = self
+                let cross_k: Vec<Tensor<B::Host, 3>> = self
                     .stream
                     .cross_k_accum
                     .iter()
                     .map(|opt| opt.clone().unwrap())
                     .collect();
-                let cross_v: Vec<Tensor<B, 3>> = self
+                let cross_v: Vec<Tensor<B::Host, 3>> = self
                     .stream
                     .cross_v_accum
                     .iter()

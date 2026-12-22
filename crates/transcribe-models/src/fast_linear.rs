@@ -1737,6 +1737,8 @@ impl<B: Backend> FastLinear<B> {
                 });
                 Tensor::from_data(TensorData::new(y, [m, *out_dim]), &device)
             }
+            Self::Device { w_t, bias: Some(b), lora: None } if is_gpu_backend::<B>() => crate::gpu::matmul_bias(x, w_t, b),
+            Self::DeviceF16 { w_t_f16, out_dim, bias, lora: None, .. } => crate::gpu::matmul_f16(x, w_t_f16, *out_dim, bias.as_ref()),
             Self::Device { w_t, bias, lora } => {
                 let y = match lora {
                     Some(l) => {
@@ -1754,9 +1756,9 @@ impl<B: Backend> FastLinear<B> {
                 let y = match lora {
                     Some(l) => {
                         let low = crate::fast_ops::matmul(crate::fast_ops::matmul(x.clone(), l.a_t.clone()), l.b_t.clone());
-                        crate::gpu::matmul_f16(x, w_t_f16, *out_dim) + low * l.scale
+                        crate::gpu::matmul_f16(x, w_t_f16, *out_dim, None) + low * l.scale
                     }
-                    None => crate::gpu::matmul_f16(x, w_t_f16, *out_dim),
+                    None => unreachable!("handled above"),
                 };
                 match bias {
                     Some(b) => y + b.clone().unsqueeze_dim::<2>(0),

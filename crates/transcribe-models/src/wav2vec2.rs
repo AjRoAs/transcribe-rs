@@ -103,10 +103,7 @@ impl<B: Backend> Norm<B> {
 
     /// LayerNorm over the last dimension of `[T, D]`.
     fn layer(&self, x: Tensor<B, 2>, eps: f32) -> Tensor<B, 2> {
-        let mean = x.clone().mean_dim(1);
-        let diff = x - mean;
-        let var = diff.clone().powf_scalar(2.0).mean_dim(1);
-        diff / (var + eps).sqrt() * self.w.clone().unsqueeze_dim::<2>(0) + self.b.clone().unsqueeze_dim::<2>(0)
+        crate::fast_ops::layer_norm(x, &self.w, &self.b, eps)
     }
 }
 
@@ -263,10 +260,16 @@ impl<B: Backend> Wav2Vec2<B> {
                     if hp.group_norm {
                         // GroupNorm with one group per channel: normalize each
                         // channel over time.
-                        let mean = x.clone().mean_dim(2);
-                        let diff = x - mean;
-                        let var = diff.clone().powf_scalar(2.0).mean_dim(2);
-                        x = diff / (var + 1e-5).sqrt() * n.w.clone().reshape([1, n.w.dims()[0], 1]) + n.b.clone().reshape([1, n.b.dims()[0], 1]);
+                        let rows = x.squeeze::<2>(0); // [C, T]
+                        let z = match crate::fast_ops::layer_norm_rows(&rows, None, None, 1e-5, crate::fast_ops::LnScale::Div) {
+                            Some(z) => z,
+                            None => {
+                                let diff = rows.clone() - rows.mean_dim(1);
+                                let var = diff.clone().powf_scalar(2.0).mean_dim(1);
+                                diff / (var + 1e-5).sqrt()
+                            }
+                        };
+                        x = (z * n.w.clone().unsqueeze_dim::<2>(1) + n.b.clone().unsqueeze_dim::<2>(1)).unsqueeze();
                     } else {
                         let t = x.dims()[2];
                         let y = n.layer(x.squeeze::<2>(0).transpose(), 1e-5);

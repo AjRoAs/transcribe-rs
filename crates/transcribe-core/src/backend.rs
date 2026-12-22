@@ -12,6 +12,10 @@ use std::sync::OnceLock;
 pub trait Backend: Clone + Copy + Default + Debug + Send + Sync + 'static {
     /// Which device of this kind; the default is the one to use when nobody chose.
     type Device: Clone + Default + Debug + PartialEq + Send + Sync + 'static;
+    /// The backend for autoregressive decoders of a model on this one: host
+    /// memory. A decoder step is a few small products, which the CPU finishes
+    /// before a GPU has been told about them.
+    type Host: Backend<Host = Self::Host>;
     /// Whether operations record a graph, see [`Autodiff`].
     const AUTODIFF: bool = false;
     /// The forja device behind it. Panics when it cannot be opened: check with [`init_gpu`].
@@ -27,6 +31,7 @@ pub struct CpuDevice;
 
 impl Backend for Cpu {
     type Device = CpuDevice;
+    type Host = Cpu;
     fn open(_: &CpuDevice) -> forja::Device {
         forja::Device::cpu()
     }
@@ -42,6 +47,7 @@ pub struct GpuDevice(pub usize);
 
 impl Backend for Gpu {
     type Device = GpuDevice;
+    type Host = Cpu;
     fn open(device: &GpuDevice) -> forja::Device {
         open_gpu(*device).unwrap_or_else(|e| panic!("{e}"))
     }
@@ -53,6 +59,7 @@ pub struct Autodiff<B>(PhantomData<B>);
 
 impl<B: Backend> Backend for Autodiff<B> {
     type Device = B::Device;
+    type Host = Autodiff<B::Host>;
     const AUTODIFF: bool = true;
     fn open(device: &B::Device) -> forja::Device {
         B::open(device)
