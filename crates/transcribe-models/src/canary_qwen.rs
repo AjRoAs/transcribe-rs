@@ -158,7 +158,8 @@ pub struct CanaryQwen<B: Backend> {
     encoder: FastConformerEncoder<B>,
     /// Qwen3 LLM (shared with qwen3_asr / funasr_nano: host KV cache and
     /// integer-kernel linears on CPU).
-    decoder: Qwen3Decoder<B>,
+    /// Runs on the host, see [`Backend::Host`].
+    decoder: Qwen3Decoder<B::Host>,
     prompt_prefix_ids: Vec<i32>,
     prompt_suffix_ids: Vec<i32>,
 }
@@ -211,7 +212,7 @@ impl<B: Backend> CanaryQwen<B> {
                 variant: Default::default(),
             },
             "dec.blocks",
-            device,
+            &Default::default(),
         )?;
 
         Ok(Self {
@@ -243,7 +244,7 @@ impl<B: Backend> Session for CanaryQwen<B> {
     fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let eos = self.hp.eos_token_id;
-        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, params.temperature, params.spec_drafts, &|t| t == eos, params.abort.as_ref(), &self.device);
+        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, params.temperature, params.spec_drafts, &|t| t == eos, params.abort.as_ref(), &Default::default());
         done.into_iter()
             .map(|r| {
                 let (seq, (duration, t0)) = r?;
@@ -324,17 +325,17 @@ impl<B: Backend> CanaryQwen<B> {
 
     /// Encoder, prompt and prefill of one clip.
     #[allow(clippy::type_complexity)]
-    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (f64, std::time::Instant)), SessionError> {
+    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B::Host>, (f64, std::time::Instant)), SessionError> {
         let t0 = std::time::Instant::now();
         let (pieces, t_prompt) = self.prompt_pieces(audio, params)?;
-        let prompt_emb = crate::qwen3_asr::embed_prompt(&self.decoder, &pieces, 1.0, &self.device);
+        let prompt_emb = crate::qwen3_asr::embed_prompt(&self.decoder, &pieces, 1.0, &Default::default());
         let mut kv_cache = KvCache::new(self.hp.dec_n_layers);
         let max_new = params
             .max_tokens
             .unwrap_or(K_GEN_RESERVE)
             .min(self.hp.dec_max_position.saturating_sub(t_prompt));
 
-        let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv_cache, &self.device)?;
+        let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv_cache, &Default::default())?;
         let mut rng = crate::SampleRng::new(0x4341_4e51_5701);
         let next = crate::sample_f32(&logits, params.temperature, &mut rng);
         let seq = crate::qwen3_asr::BatchSeq { kv: kv_cache, pos: t_prompt, next, generated: Vec::new(), max_new };

@@ -512,7 +512,8 @@ struct MossWeights<B: Backend> {
     adaptor_norm_b: Tensor<B, 1>,
 
     /// Qwen3 causal LM (shared decoder: host KV cache, integer kernels).
-    decoder: Qwen3Decoder<B>,
+    /// Runs on the host, see [`Backend::Host`].
+    decoder: Qwen3Decoder<B::Host>,
 }
 
 impl<B: Backend> MossWeights<B> {
@@ -578,7 +579,7 @@ impl<B: Backend> MossWeights<B> {
                 variant: Default::default(),
             },
             "dec.blocks",
-            device,
+            &Default::default(),
         )?;
 
         Ok(Self {
@@ -794,7 +795,7 @@ impl<B: Backend> Session for Moss<B> {
     fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let eos = self.hp.eos_token_id as i32;
-        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.weights.decoder, prepared, 1.0, params.temperature, params.spec_drafts, &|t| t == eos, params.abort.as_ref(), &self.device);
+        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.weights.decoder, prepared, 1.0, params.temperature, params.spec_drafts, &|t| t == eos, params.abort.as_ref(), &Default::default());
         done.into_iter()
             .map(|r| {
                 let (seq, (audio_ms, t0)) = r?;
@@ -850,7 +851,7 @@ impl<B: Backend> Moss<B> {
         }
         let prompt_len = prompt_ids.len();
         let ids: Vec<i32> = prompt_ids.iter().map(|&id| id.min(i32::MAX as u32) as i32).collect();
-        let mut prompt_emb = crate::host_vec(&self.weights.decoder.embed_ids(&ids, &self.device));
+        let mut prompt_emb = crate::host_vec(&self.weights.decoder.embed_ids(&ids, &Default::default()));
         for (j, &pos) in audio_positions.iter().enumerate() {
             if j < audio_seq_len && pos < prompt_len {
                 prompt_emb[pos * dh..(pos + 1) * dh].copy_from_slice(&enc_host[j * dh..(j + 1) * dh]);
@@ -896,7 +897,7 @@ impl<B: Backend> Moss<B> {
     /// Encoder, prompt and prefill of one clip (`audio_ms < 0`: empty clip,
     /// nothing to decode).
     #[allow(clippy::type_complexity)]
-    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (i64, std::time::Instant)), SessionError> {
+    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B::Host>, (i64, std::time::Instant)), SessionError> {
         let t0 = std::time::Instant::now();
         // transcribe.cpp's budget: room for the [t]/[Sxx] markers, at least
         // K_MAX_NEW, within the context (set below once the prompt is known).
@@ -916,8 +917,8 @@ impl<B: Backend> Moss<B> {
         let max_new = max_new.unwrap_or_else(|| (2 * t_enc + 128).max(K_MAX_NEW)).min(ceiling - prompt_len);
 
         let mut cache = KvCache::new(self.hp.dec_n_layers);
-        let x0: Tensor<B, 2> = Tensor::from_data(TensorData::new(prompt_emb, [prompt_len, dh]), &self.device);
-        let logits = self.weights.decoder.forward_last_logits(x0, 0, &mut cache, &self.device)?;
+        let x0: Tensor<B::Host, 2> = Tensor::from_data(TensorData::new(prompt_emb, [prompt_len, dh]), &Default::default());
+        let logits = self.weights.decoder.forward_last_logits(x0, 0, &mut cache, &Default::default())?;
         let mut rng = crate::SampleRng::new(0x4d4f_5353_0001);
         let next = crate::sample_f32(&logits, params.temperature, &mut rng);
         let seq = crate::qwen3_asr::BatchSeq { kv: cache, pos: prompt_len, next, generated: Vec::new(), max_new };

@@ -178,7 +178,8 @@ pub struct FunasrNano<B: Backend> {
     tp_norm_w: Tensor<B, 1>,
     tp_norm_b: Tensor<B, 1>,
     adaptor: Adaptor<B>,
-    decoder: Qwen3Decoder<B>,
+    /// Runs on the host, see [`Backend::Host`].
+    decoder: Qwen3Decoder<B::Host>,
     /// ITN when the run leaves it to the model: on for the MLT variant
     /// (with it off it emits lowercase unpunctuated text), off for Nano
     /// (already cased and punctuated; ITN on can render English all caps),
@@ -339,7 +340,7 @@ impl<B: Backend> FunasrNano<B> {
             blocks: adaptor_blocks,
         };
 
-        let decoder = Qwen3Decoder::load(gguf, dec_cfg, "dec.layers", device)?;
+        let decoder = Qwen3Decoder::load(gguf, dec_cfg, "dec.layers", &Default::default())?;
 
         Ok(FunasrNano {
             default_itn: gguf.get_str("stt.variant") == Some("fun-asr-mlt-nano-2512"),
@@ -417,7 +418,7 @@ impl<B: Backend> Session for FunasrNano<B> {
     fn run_batch(&mut self, audios: &[&[f32]], params: &RunParams) -> Vec<Result<Transcript, SessionError>> {
         let prepared = audios.iter().map(|a| self.prepare(a, params)).collect();
         let (eos, im_end) = (self.hp.eos_token_id, self.im_end);
-        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, params.temperature, params.spec_drafts, &|t| t == eos || t == im_end, params.abort.as_ref(), &self.device);
+        let (done, aborted) = crate::qwen3_asr::decode_prepared(&self.decoder, prepared, 1.0, params.temperature, params.spec_drafts, &|t| t == eos || t == im_end, params.abort.as_ref(), &Default::default());
         done.into_iter()
             .map(|r| {
                 let (seq, (dur, t0)) = r?;
@@ -531,12 +532,12 @@ impl<B: Backend> FunasrNano<B> {
 
     /// Encoder, adaptor, prompt and prefill of one clip.
     #[allow(clippy::type_complexity)]
-    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B>, (f64, Instant)), SessionError> {
+    fn prepare(&mut self, audio: &[f32], params: &RunParams) -> Result<(crate::qwen3_asr::BatchSeq<B::Host>, (f64, Instant)), SessionError> {
         let t0 = Instant::now();
         let (pieces, t_prompt) = self.prompt_pieces(audio, params)?;
-        let prompt_emb = crate::qwen3_asr::embed_prompt(&self.decoder, &pieces, 1.0, &self.device);
+        let prompt_emb = crate::qwen3_asr::embed_prompt(&self.decoder, &pieces, 1.0, &Default::default());
                 let mut kv = KvCache::new(self.decoder.cfg.n_layers);
-                let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &self.device)?;
+                let logits = self.decoder.forward_last_logits(prompt_emb, 0, &mut kv, &Default::default())?;
                 let mut rng = crate::SampleRng::new(0x4655_4e41_5301);
                 let next_tok = crate::sample_f32(&logits, params.temperature, &mut rng);
 
