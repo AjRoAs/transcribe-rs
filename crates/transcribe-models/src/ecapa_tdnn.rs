@@ -14,11 +14,11 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use burn::tensor::activation::{leaky_relu, relu};
+use transcribe_core::tensor::activation::{leaky_relu, relu};
 use crate::fast_ops::sigmoid;
 use crate::fast_ops::softmax;
-use burn::tensor::backend::Backend;
-use burn::tensor::{Int, Tensor, TensorData};
+use transcribe_core::backend::Backend;
+use transcribe_core::tensor::{Int, Tensor, TensorData};
 
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::{GgufError, GgufFile, MetaValue};
@@ -981,7 +981,7 @@ impl<B: Backend> EcapaTdnn<B> {
         let emb = linear(pooled, &w.fc_w, &w.fc_b); // [1, emb]
 
         // Classifier (`cls.bn0` / `cls.bn1` folded in; LeakyReLU precedes each)
-        let slope = hp.leaky_slope as f64;
+        let slope = hp.leaky_slope;
         let e = leaky_relu(emb, slope);
         let hcls = leaky_relu(linear(e, &w.cls_l1_w, &w.cls_l1_b), slope);
         let logits = linear(hcls, &w.cls_out_w, &w.cls_out_b); // [1, n_labels]

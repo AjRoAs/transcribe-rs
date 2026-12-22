@@ -1,5 +1,5 @@
 //! GigaAM family (v3-ctc, v3-rnnt, v3-e2e-ctc, v3-e2e-rnnt, v4-e2e-rnnt,
-//! multilingual-v2-e2e-rnnt) — pure Rust + burn 0.18 port of
+//! multilingual-v2-e2e-rnnt) — pure Rust port of
 //! `transcribe.cpp/src/arch/gigaam/`.
 //!
 //! Supports both encoder architectures (Conformer with pre-projection rotary
@@ -9,12 +9,12 @@
 
 use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::Mm;
-use burn::tensor::activation::relu;
+use transcribe_core::tensor::activation::relu;
 use crate::fast_ops::{sigmoid, silu, softmax};
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use crate::{conv1d, conv2d};
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
     stamp_result, Feature, RunParams, Segment, Session, SessionError, Transcript, Word,
@@ -683,6 +683,9 @@ struct ZapformerEncoder<B: Backend> {
 /// burn-ndarray) and the scale multiplies into the `[T, 1]` factor's new
 /// output. Same operations, same results.
 fn zap_rms_norm<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>) -> Tensor<B, 2> {
+    if let Some(y) = crate::fast_ops::rms_norm_gpu(&x, w, ZAP_RMS_EPS) {
+        return y;
+    }
     let sq = if crate::fast_ops::use_fast(&x) { crate::fast_ops::map_par(x.clone(), |a| a * a) } else { x.clone().powf_scalar(2.0) };
     let ms = sq.mean_dim(1);
     (ms + ZAP_RMS_EPS).sqrt().recip() * x * w.clone().unsqueeze_dim::<2>(0)
@@ -1843,8 +1846,8 @@ mod tests {
                 println!("tensor {} dims={:?}", t.name, t.dims);
             }
         }
-        let device = <burn::backend::NdArray<f32> as Backend>::Device::default();
-        let s = Gigaam::<burn::backend::NdArray<f32>>::load(&gguf, &device).unwrap();
+        let device = <transcribe_core::backend::Cpu as Backend>::Device::default();
+        let s = Gigaam::<transcribe_core::backend::Cpu>::load(&gguf, &device).unwrap();
         let audio = transcribe_core::audio::Audio::load_16k_mono(std::path::Path::new(&wav)).unwrap();
         let (mel_buf, n_frames) = s.mel.compute(&audio.samples);
         println!("mel: n_frames={n_frames} len={} first5={:?}", mel_buf.len(), &mel_buf[..5.min(mel_buf.len())]);

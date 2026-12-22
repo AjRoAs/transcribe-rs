@@ -7,11 +7,11 @@
 
 use crate::fast_ops::Mm;
 use crate::fast_ops::{gelu, silu, softmax};
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use transcribe_core::backend::Cpu;
 use crate::conv2d;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::{GgmlType, GgufError, GgufFile};
 use std::time::Instant;
@@ -344,6 +344,9 @@ pub(crate) struct BatchSeq<B: Backend> {
 }
 
 pub(crate) fn rms_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B, 2> {
+    if let Some(y) = crate::fast_ops::rms_norm_gpu(&x, w, eps) {
+        return y;
+    }
     let ms = x.clone().powf_scalar(2.0).mean_dim(1);
     let inv = (ms + eps).sqrt().recip();
     x * inv * w.clone().unsqueeze::<2>()
@@ -352,7 +355,7 @@ pub(crate) fn rms_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, eps: f3
 pub(crate) fn rms_norm_3d<B: Backend>(x: Tensor<B, 3>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B, 3> {
     let ms = x.clone().powf_scalar(2.0).mean_dim(2);
     let inv = (ms + eps).sqrt().recip();
-    x * inv * w.clone().unsqueeze_dims::<3>(&[0, 1])
+    x * inv * w.clone().unsqueeze::<3>()
 }
 
 /// NeoX (`rotate_half`) RoPE on `[n_heads, T, head_dim]` starting at `pos_start`.

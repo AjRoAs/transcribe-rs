@@ -13,11 +13,11 @@
 use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::Mm;
 use crate::fast_ops::{gelu, silu, softmax};
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use transcribe_core::backend::Cpu;
 use crate::conv1d;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Int, Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Int, Tensor, TensorData};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
     Feature, RunParams, Segment, Session, SessionError, Transcript,

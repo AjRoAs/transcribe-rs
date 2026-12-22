@@ -11,7 +11,7 @@ pub mod cohere_v2;
 pub mod ecapa_tdnn;
 pub(crate) mod fast_linear;
 pub(crate) mod fast_ops;
-pub(crate) mod gpu_mm;
+pub(crate) mod gpu;
 pub(crate) mod quant_cpu;
 pub mod funasr_nano;
 pub mod gigaam;
@@ -41,15 +41,14 @@ pub mod whisper;
 
 use std::path::{Path, PathBuf};
 
-use burn::tensor::backend::Backend;
-use burn::tensor::{ops::ConvOptions, Tensor, TensorData};
+use transcribe_core::backend::Backend;
+use transcribe_core::tensor::{ConvOptions, Tensor, TensorData};
 use transcribe_core::backend::{BackendKind, Cpu, Gpu};
 use transcribe_core::gguf::{GgufError, GgufFile};
 use transcribe_core::session::{Session, SessionError};
 
-/// Contiguous `conv1d` wrapper working around a `burn-cubecl 0.18` bug where
-/// `conv_direct` returns a non-contiguous NHWC->NCHW view that corrupts
-/// subsequent unary ops (e.g. `gelu`, `tanh`, `relu`) on `wgpu`.
+/// 1-D convolution on the fastest path for its shape: host GEMM, matrix
+/// product, or the direct loops of [`transcribe_core::tensor::module`].
 #[inline]
 pub(crate) fn conv1d<B: Backend>(
     x: Tensor<B, 3>,
@@ -79,12 +78,12 @@ pub(crate) fn conv1d<B: Backend>(
         let [n, o, _, t_out] = y.dims();
         return y.reshape([n, o, t_out]);
     }
-    let y = burn::tensor::module::conv1d(x, weight, bias, options);
+    let y = transcribe_core::tensor::module::conv1d(x, weight, bias, options);
     let dims = y.dims();
     y.reshape(dims)
 }
 
-/// Contiguous `conv2d` wrapper (same `burn-cubecl 0.18` workaround as [`conv1d`]).
+/// 2-D convolution, see [`conv1d`].
 #[inline]
 pub(crate) fn conv2d<B: Backend>(
     x: Tensor<B, 4>,
@@ -106,7 +105,7 @@ pub(crate) fn conv2d<B: Backend>(
     if fast_ops::pointwise_as_matmul::<B>([wd[2], wd[3]], options.stride, options.padding, options.groups) {
         return fast_ops::pointwise_conv2d(x, weight, bias);
     }
-    let y = burn::tensor::module::conv2d(x, weight, bias, options);
+    let y = transcribe_core::tensor::module::conv2d(x, weight, bias, options);
     let dims = y.dims();
     y.reshape(dims)
 }
@@ -143,45 +142,15 @@ pub(crate) fn tensor_from_row_major_t<B: Backend>(
 
 /// Materialize a (possibly lazily permuted) tensor in standard layout.
 ///
-/// CPU: burn-ndarray compacts strided arrays through ndarray's
-/// dynamic-dimension iterator (several ns per element) whenever one is
-/// reshaped or concatenated; this does the same copy with raw strides and all
-/// cores, and is a no-op for tensors already in standard layout.
-///
-/// Other backends: a same-shape `reshape`, which burn-cubecl implements as
-/// "make contiguous". Weights left as lazy transposes get re-packed by every
-/// kernel that needs them contiguous.
+/// Weights left as lazy transposes get re-packed by every kernel that needs
+/// them contiguous.
 pub(crate) fn contiguous<const D: usize, B: Backend>(t: Tensor<B, D>) -> Tensor<B, D> {
-    if !fast_linear::is_cpu_backend::<B>() {
-        let dims = t.dims();
-        return t.reshape(dims);
-    }
-    let dims = t.dims();
-    let device = t.device();
-    let data = fast_linear::with_host_array(&t, |v| {
-        if v.is_standard_layout() {
-            None
-        } else {
-            Some(fast_ops::strided_to_vec(v))
-        }
-    });
-    match data {
-        Some(d) => Tensor::from_data(burn::tensor::TensorData::new(d, dims), &device),
-        None => t,
-    }
+    t.contiguous()
 }
 
 /// Copy a tensor's contents to a host `Vec`.
-///
-/// On the CPU backend this reads the ndarray storage directly: `to_data()`
-/// clones the tensor first, and burn-ndarray then walks the shared array one
-/// element at a time (a 51k-entry logits row per decoder step cost ~1 ms).
 pub(crate) fn host_vec<const D: usize, B: Backend>(t: &Tensor<B, D>) -> Vec<f32> {
-    if fast_linear::is_cpu_backend::<B>() {
-        fast_linear::with_host_slice(t, <[f32]>::to_vec)
-    } else {
-        t.to_data().into_vec().expect("host_vec: f32 tensor")
-    }
+    t.to_data().into_vec().expect("host_vec: f32 tensor")
 }
 
 /// Move a tensor to another backend through host memory.
@@ -199,34 +168,19 @@ pub(crate) fn to_backend<const D: usize, B1: Backend, B2: Backend>(
 
 /// `[cols, pad_l + rows + pad_r]`: the transpose of a `[rows, cols]` tensor
 /// with zero columns on each side (the input of a padded depthwise conv1d
-/// over time). On the CPU backend it is one parallel pass into the padded
-/// buffer; `Tensor::cat` of a transposed view walks it element by element.
+/// over time).
 pub(crate) fn transpose_pad_cols<B: Backend>(t: Tensor<B, 2>, pad_l: usize, pad_r: usize) -> Tensor<B, 2> {
-    let [rows, cols] = t.dims();
+    let cols = t.dims()[1];
     let device = t.device();
-    if !fast_linear::is_cpu_backend::<B>() {
-        let mut parts = Vec::with_capacity(3);
-        if pad_l > 0 {
-            parts.push(Tensor::zeros([cols, pad_l], &device));
-        }
-        parts.push(t.transpose());
-        if pad_r > 0 {
-            parts.push(Tensor::zeros([cols, pad_r], &device));
-        }
-        return Tensor::cat(parts, 1);
+    let mut parts = Vec::with_capacity(3);
+    if pad_l > 0 {
+        parts.push(Tensor::zeros([cols, pad_l], &device));
     }
-    use rayon::prelude::*;
-    let width = pad_l + rows + pad_r;
-    let out = fast_linear::with_host_array(&t, |v| {
-        let mut out = vec![0.0f32; cols * width];
-        out.par_chunks_mut(width).enumerate().for_each(|(c, o)| {
-            for (r, dst) in o[pad_l..pad_l + rows].iter_mut().enumerate() {
-                *dst = v[[r, c]];
-            }
-        });
-        out
-    });
-    Tensor::from_data(burn::tensor::TensorData::new(out, [cols, width]), &device)
+    parts.push(t.transpose());
+    if pad_r > 0 {
+        parts.push(Tensor::zeros([cols, pad_r], &device));
+    }
+    Tensor::cat(parts, 1)
 }
 
 /// Materialize a contiguous `[cols, rows]` transpose from a `[rows, cols]` tensor.
@@ -318,7 +272,7 @@ pub fn load_model_with(path: &Path, backend: BackendKind, opts: &LoadOptions) ->
     let session = match backend {
         BackendKind::Cpu => load_arch::<Cpu>(&gguf, &arch),
         BackendKind::Gpu => {
-            transcribe_core::backend::init_gpu();
+            transcribe_core::backend::init_gpu().map_err(SessionError::Other)?;
             load_arch::<Gpu>(&gguf, &arch)
         }
     };

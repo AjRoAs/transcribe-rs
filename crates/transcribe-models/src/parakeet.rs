@@ -13,13 +13,13 @@ use crate::fast_linear::FastLinear;
 use crate::fast_ops::Mm;
 use std::f32::consts::LN_10;
 
-use burn::tensor::activation::relu;
+use transcribe_core::tensor::activation::relu;
 use crate::fast_ops::{add_scaled, sigmoid};
 use crate::fast_ops::{silu, softmax};
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use crate::{conv1d, conv2d};
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Tensor, TensorData};
 
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::{GgufError, GgufFile, MetaValue};
@@ -1703,7 +1703,7 @@ impl<B: Backend> Parakeet<B> {
             &self.device,
         )
         .transpose()
-        .unsqueeze_dims::<4>(&[0, 1]);
+        .unsqueeze::<4>();
 
         let causal = self.hp.is_causal_pre_encode();
         let pad = if causal { 2 } else { 1 };
@@ -2020,7 +2020,7 @@ impl<B: Backend> Parakeet<B> {
                     if keep.is_empty() {
                         return Ok(None);
                     }
-                    let idx = Tensor::<B, 1, burn::tensor::Int>::from_data(
+                    let idx = Tensor::<B, 1, transcribe_core::tensor::Int>::from_data(
                         TensorData::new(keep.iter().map(|&i| i as i64).collect::<Vec<_>>(), [keep.len()]),
                         &self.device,
                     );

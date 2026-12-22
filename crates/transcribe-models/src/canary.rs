@@ -7,14 +7,14 @@
 use std::time::Instant;
 use crate::fast_linear::FastLinear;
 use crate::fast_ops::Mm;
-use burn::tensor::activation::relu;
+use transcribe_core::tensor::activation::relu;
 use crate::fast_ops::sigmoid;
 use crate::fast_ops::{silu, softmax};
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use transcribe_core::backend::Cpu;
 use crate::{conv1d, conv2d};
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Int, Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Int, Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{

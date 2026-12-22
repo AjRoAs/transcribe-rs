@@ -16,9 +16,9 @@
 
 use std::path::Path;
 
-use burn::backend::Autodiff;
-use burn::tensor::backend::Backend;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::backend::Autodiff;
+use transcribe_core::backend::Backend;
+use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::backend::Cpu;
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::lora::{LoraAdapter, LoraPair};
@@ -46,7 +46,7 @@ pub(crate) trait LoraModel<A: Backend> {
 pub(crate) fn target_xent<A: Backend>(logits: Tensor<A, 2>, first: usize, targets: &[i32], device: &A::Device) -> Tensor<A, 1> {
     let [_, vocab] = logits.dims();
     let n = targets.len();
-    let logp = burn::tensor::activation::log_softmax(logits.slice([first..first + n, 0..vocab]), 1);
+    let logp = transcribe_core::tensor::activation::log_softmax(logits.slice([first..first + n, 0..vocab]), 1);
     if std::env::var_os("TRANSCRIBE_LORA_CHECK").is_some() {
         let lp = crate::host_vec(&logp);
         let mut miss = 0;
@@ -62,7 +62,7 @@ pub(crate) fn target_xent<A: Backend>(logits: Tensor<A, 2>, first: usize, target
         let worst: Vec<String> = worst.iter().take(3).map(|(lp, j)| format!("#{j} {lp:.2}")).collect();
         eprintln!("  check: {miss}/{n} targets are not the model's top choice; least likely: {}", worst.join(", "));
     }
-    let idx = Tensor::<A, 2, burn::tensor::Int>::from_data(TensorData::new(targets.to_vec(), [n, 1]), device);
+    let idx = Tensor::<A, 2, transcribe_core::tensor::Int>::from_data(TensorData::new(targets.to_vec(), [n, 1]), device);
     logp.gather(1, idx).mean().neg()
 }
 

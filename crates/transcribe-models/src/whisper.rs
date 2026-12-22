@@ -10,10 +10,10 @@ use crate::fast_ops::Mm;
 use std::time::Instant;
 
 use crate::fast_ops::{gelu, softmax};
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use crate::conv1d;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Int, Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Int, Tensor, TensorData};
 
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::{GgufError, GgufFile, MetaValue};
@@ -272,9 +272,7 @@ struct LayerNormW<B: Backend> {
 
 impl<B: Backend> LayerNormW<B> {
     fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let (var, mean) = x.clone().var_mean_bias(1);
-        let norm = (x - mean) / (var + K_LN_EPS).sqrt();
-        norm * self.w.clone().unsqueeze::<2>() + self.b.clone().unsqueeze::<2>()
+        crate::fast_ops::layer_norm(x, &self.w, &self.b, K_LN_EPS)
     }
 }
 
@@ -3077,7 +3075,7 @@ impl<A: Backend> crate::lora_train::LoraModel<A> for WhisperTrainer<A> {
         let logits = decode_step(&self.weights, hp, &cross, &mut self_kv, &seq[..n_in], &self.device);
         // Row `i` predicts `seq[i + 1]`; score from the first text token on.
         let first = n_prompt - 1;
-        let logp = burn::tensor::activation::log_softmax(logits.slice([first..n_in, 0..hp.dec_vocab_size]), 1);
+        let logp = transcribe_core::tensor::activation::log_softmax(logits.slice([first..n_in, 0..hp.dec_vocab_size]), 1);
         let targets: Vec<i32> = seq[n_prompt..].to_vec();
         let n = targets.len();
         let idx = Tensor::<A, 2, Int>::from_data(TensorData::new(targets, [n, 1]), &self.device);

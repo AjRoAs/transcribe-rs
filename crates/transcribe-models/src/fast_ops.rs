@@ -1,21 +1,18 @@
-//! Multi-threaded CPU replacements for `burn-ndarray` hot spots.
+//! Multi-threaded CPU kernels for the hot spots of the encoders.
 //!
-//! `burn-ndarray 0.18` runs elementwise ops (`exp`, `erf`, ...) as scalar
-//! single-threaded `mapv` and convolutions as direct loops, which dominate
-//! encoder time on CPU. The functions here are drop-in replacements with the
-//! same signatures as `burn::tensor::activation::*`: on the CPU backend they
-//! run Rayon-parallel kernels on the host buffer, on every other backend (and
-//! for small tensors) they delegate to burn unchanged.
+//! On the CPU backend the functions here run Rayon-parallel kernels on the
+//! host buffer; on every other backend (and for small tensors) they delegate
+//! to [`transcribe_core::tensor`] or [`crate::gpu`].
 
-use burn::tensor::backend::Backend;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::backend::Backend;
+use transcribe_core::tensor::{ConvOptions, HostView, Tensor, TensorData};
 use rayon::prelude::*;
 
 use crate::fast_linear::{
-    gemm_block_rows, gemm_block_serial, has_avx2_fma, is_cpu_backend, with_host_array,
+    gemm_block_rows, gemm_block_serial, has_avx2_fma, is_cpu_backend, is_gpu_backend,
     with_host_slice, WRef, SERIAL_MAX_WORK,
 };
+use transcribe_core::tensor::wgsl::{norm_rows, Norm};
 
 /// Below this many elements the host round-trip costs more than it saves.
 const MIN_PAR_ELEMS: usize = 1 << 15;
@@ -74,14 +71,12 @@ pub(crate) fn add_scaled<const D: usize, B: Backend>(x: Tensor<B, D>, y: Tensor<
 /// result row-major `[(T + pad_l + pad_r - K) / stride + 1, C]`, then optionally
 /// `y * a + b` per channel (an inference BatchNorm).
 ///
-/// Per output it accumulates exactly as burn-ndarray's direct conv2d
-/// (which `conv1d` runs on): from 0, `+= x * w` over the taps in order,
-/// then `+= bias`. Taps on the padding are skipped: they add a signed zero
-/// to a sum that is never -0, which changes nothing. Saves the channel-major
-/// transposes around burn's conv and its per-channel serial loops.
+/// Per output it accumulates exactly as the direct `conv1d` does: from 0,
+/// `+= x * w` over the taps in order, then `+= bias`. Taps on the padding are
+/// skipped. Saves the channel-major transposes around `conv1d`.
 ///
 /// `None` off the CPU backend or on shape mismatch (the caller runs the
-/// burn path).
+/// tensor ops).
 pub(crate) fn depthwise_conv_rows<B: Backend>(
     x: &Tensor<B, 2>,
     w: &Tensor<B, 3>,
@@ -181,11 +176,14 @@ pub(crate) fn layer_norm_rows<B: Backend>(
     eps: f32,
     scale: LnScale,
 ) -> Option<Tensor<B, 2>> {
-    if !is_cpu_backend::<B>() {
+    let [rows, d] = x.dims();
+    if rows == 0 || d == 0 {
         return None;
     }
-    let [rows, d] = x.dims();
-    if rows == 0 || d == 0 || !crate::fast_linear::with_host_array(x, |v| v.is_standard_layout()) {
+    if is_gpu_backend::<B>() {
+        return Some(norm_gpu(x, w, b, eps, Norm::Layer));
+    }
+    if !is_cpu_backend::<B>() {
         return None;
     }
     let device = x.device();
@@ -249,6 +247,28 @@ pub(crate) fn layer_norm_rows<B: Backend>(
     Some(Tensor::from_data(TensorData::new(out, [rows, d]), &device))
 }
 
+fn norm_gpu<B: Backend>(x: &Tensor<B, 2>, w: Option<&Tensor<B, 1>>, b: Option<&Tensor<B, 1>>, eps: f32, norm: Norm) -> Tensor<B, 2> {
+    let (w, b) = (w.map(Tensor::forja), b.map(Tensor::forja));
+    Tensor::from_forja(norm_rows(&x.forja(), w.as_ref(), b.as_ref(), eps, norm), &x.device())
+}
+
+/// `x / sqrt(mean(x^2) + eps) * w` over the rows as one GPU dispatch; `None`
+/// (the caller runs its tensor form) on other backends.
+pub(crate) fn rms_norm_gpu<B: Backend>(x: &Tensor<B, 2>, w: &Tensor<B, 1>, eps: f32) -> Option<Tensor<B, 2>> {
+    let [rows, d] = x.dims();
+    (is_gpu_backend::<B>() && rows * d > 0).then(|| norm_gpu(x, Some(w), None, eps, Norm::Rms))
+}
+
+/// LayerNorm over the rows of `x` on any backend.
+pub(crate) fn layer_norm<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tensor<B, 1>, eps: f32) -> Tensor<B, 2> {
+    if let Some(y) = layer_norm_rows(&x, Some(w), Some(b), eps, LnScale::Div) {
+        return y;
+    }
+    let centered = x.clone() - x.mean_dim(1);
+    let var = centered.clone().powf_scalar(2.0).mean_dim(1);
+    centered / (var + eps).sqrt() * w.clone().unsqueeze::<2>() + b.clone().unsqueeze::<2>()
+}
+
 /// Logistic sigmoid with burn's formula, `exp(-log(1 + exp(-x)))`
 /// (burn-ndarray has no override: five element-wise passes, the first of
 /// which copies a shared input), as one parallel map on large CPU tensors.
@@ -256,7 +276,7 @@ pub(crate) fn layer_norm_rows<B: Backend>(
 /// element ops), so the same results.
 pub(crate) fn sigmoid<const D: usize, B: Backend>(x: Tensor<B, D>) -> Tensor<B, D> {
     if !use_fast(&x) {
-        return burn::tensor::activation::sigmoid(x);
+        return transcribe_core::tensor::activation::sigmoid(x);
     }
     map_par(x, |a| (-((-a).exp() + 1.0).ln()).exp())
 }
@@ -338,7 +358,7 @@ unsafe fn exp_shifted_avx2(dst: &mut [f32], src: &[f32], max: f32) -> (usize, f3
 /// Softmax along `dim` (fast path when `dim` is the last axis).
 pub(crate) fn softmax<const D: usize, B: Backend>(x: Tensor<B, D>, dim: usize) -> Tensor<B, D> {
     if dim != D - 1 || !use_fast(&x) {
-        return burn::tensor::activation::softmax(x, dim);
+        return transcribe_core::tensor::activation::softmax(x, dim);
     }
     let dims = x.dims();
     let device = x.device();
@@ -359,10 +379,10 @@ pub(crate) fn softmax<const D: usize, B: Backend>(x: Tensor<B, D>, dim: usize) -
     Tensor::from_data(TensorData::new(out, dims), &device)
 }
 
-/// Exact (erf-based) GELU, matching `burn::tensor::activation::gelu`.
+/// Exact (erf-based) GELU, matching `transcribe_core::tensor::activation::gelu`.
 pub(crate) fn gelu<const D: usize, B: Backend>(x: Tensor<B, D>) -> Tensor<B, D> {
     if !use_fast(&x) {
-        return burn::tensor::activation::gelu(x);
+        return transcribe_core::tensor::activation::gelu(x);
     }
     map_par(x, |a| {
         (a as f64 * 0.5 * (1.0 + libm::erf(a as f64 * std::f64::consts::FRAC_1_SQRT_2))) as f32
@@ -372,7 +392,7 @@ pub(crate) fn gelu<const D: usize, B: Backend>(x: Tensor<B, D>) -> Tensor<B, D> 
 /// SiLU / swish: `x * sigmoid(x)`.
 pub(crate) fn silu<const D: usize, B: Backend>(x: Tensor<B, D>) -> Tensor<B, D> {
     if !use_fast(&x) {
-        return burn::tensor::activation::silu(x);
+        return transcribe_core::tensor::activation::silu(x);
     }
     map_par(x, |a| a / (1.0 + (-a).exp()))
 }
@@ -389,26 +409,29 @@ struct MatRef {
 unsafe impl Send for MatRef {}
 unsafe impl Sync for MatRef {}
 
-fn collect_mats(v: ndarray::ArrayViewD<'_, f32>, out: &mut Vec<MatRef>) {
-    if v.ndim() == 2 {
-        let st = v.strides();
-        out.push(MatRef { ptr: v.as_ptr(), rs: st[0], cs: st[1] });
-    } else {
-        for sub in v.outer_iter() {
-            collect_mats(sub, out);
+/// The matrices of `v`, over its last two axes, in row-major order of the
+/// others. None of the axes is empty.
+fn collect_mats(v: &HostView, out: &mut Vec<MatRef>) {
+    fn walk(data: &[f32], shape: &[usize], strides: &[usize], out: &mut Vec<MatRef>) {
+        if let ([m, n], [rs, cs]) = (shape, strides) {
+            assert!((m - 1) * rs + (n - 1) * cs < data.len(), "matrix leaves its storage");
+            out.push(MatRef { ptr: data.as_ptr(), rs: *rs as isize, cs: *cs as isize });
+        } else {
+            for i in 0..shape[0] {
+                walk(&data[i * strides[0]..], &shape[1..], &strides[1..], out);
+            }
         }
     }
+    walk(v.data, v.shape, v.strides, out);
 }
 
 /// Batched matrix product, `[.., m, k] x [.., k, n] -> [.., m, n]`.
 ///
 /// On the CPU backend this runs the `gemm` crate's packed, multi-threaded
-/// kernels straight on the ndarray storage (the wgpu backend goes to
-/// [`crate::gpu_mm`]): lazily permuted operands are
-/// consumed through their strides instead of being re-packed, and all cores
-/// are used (burn-ndarray's `matrixmultiply` path measured 1.3-5x slower on
-/// encoder-sized products). Other backends, and broadcast batch dims, go to
-/// burn.
+/// kernels straight on the tensor storage (the GPU backend goes to
+/// [`crate::gpu`]): lazily permuted operands are consumed through their
+/// strides instead of being re-packed. Other backends, and broadcast batch
+/// dims, go to forja.
 pub(crate) fn matmul<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tensor<B, D>) -> Tensor<B, D> {
     matmul_scaled(a, b, 1.0)
 }
@@ -420,7 +443,7 @@ pub(crate) fn matmul_scaled<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tens
     let post = |t: Tensor<B, D>| if scale == 1.0 { t } else { t * scale };
     let (ad, bd) = (a.dims(), b.dims());
     if std::any::TypeId::of::<B>() == std::any::TypeId::of::<transcribe_core::backend::Gpu>() {
-        return post(crate::gpu_mm::matmul_dyn(a, b));
+        return post(crate::gpu::matmul(a, b));
     }
     if D < 2 || !is_cpu_backend::<B>() || ad[D - 1] != bd[D - 2] {
         return post(a.matmul(b));
@@ -441,96 +464,46 @@ pub(crate) fn matmul_scaled<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tens
     }
     let device = a.device();
     let mut out = vec![0.0f32; batches * m * n];
-    with_host_array(&a, |av| {
-        with_host_array(&b, |bv| {
-            let (mut am, mut bm) = (Vec::with_capacity(na), Vec::with_capacity(nb));
-            collect_mats(av, &mut am);
-            collect_mats(bv, &mut bm);
-            let am = |i: usize| am[if na == 1 { 0 } else { i }];
-            let bm = |i: usize| bm[if nb == 1 { 0 } else { i }];
-            let one = |dst: &mut [f32], x: MatRef, y: MatRef, par: gemm::Parallelism| {
-                // SAFETY: `dst` holds m*n elements; `x`/`y` describe live m*k and
-                // k*n matrices with the strides ndarray reported for them.
-                unsafe {
-                    gemm::gemm(
-                        m, n, k,
-                        dst.as_mut_ptr(), 1, n as isize, false,
-                        x.ptr, x.cs, x.rs,
-                        y.ptr, y.cs, y.rs,
-                        0.0f32, scale,
-                        false, false, false,
-                        par,
-                    );
-                }
-            };
-            let work = m * k * n;
-            if batches >= 4 && batches * work >= SERIAL_MAX_WORK {
-                out.par_chunks_mut(m * n)
-                    .enumerate()
-                    .for_each(|(i, dst)| one(dst, am(i), bm(i), gemm::Parallelism::None));
-            } else {
-                let par = if work >= SERIAL_MAX_WORK {
-                    gemm::Parallelism::Rayon(0)
-                } else {
-                    gemm::Parallelism::None
-                };
-                for (i, dst) in out.chunks_mut(m * n).enumerate() {
-                    one(dst, am(i), bm(i), par);
-                }
-            }
-        })
-    });
+    let (av, bv) = (a.host().expect("a host tensor"), b.host().expect("a host tensor"));
+    let (mut am, mut bm) = (Vec::with_capacity(na), Vec::with_capacity(nb));
+    collect_mats(&av, &mut am);
+    collect_mats(&bv, &mut bm);
+    let am = |i: usize| am[if na == 1 { 0 } else { i }];
+    let bm = |i: usize| bm[if nb == 1 { 0 } else { i }];
+    let one = |dst: &mut [f32], x: MatRef, y: MatRef, par: gemm::Parallelism| {
+        // SAFETY: `dst` holds m*n elements; `x`/`y` describe live m*k and
+        // k*n matrices, checked against their storage by `collect_mats`.
+        unsafe {
+            gemm::gemm(
+                m, n, k,
+                dst.as_mut_ptr(), 1, n as isize, false,
+                x.ptr, x.cs, x.rs,
+                y.ptr, y.cs, y.rs,
+                0.0f32, scale,
+                false, false, false,
+                par,
+            );
+        }
+    };
+    let work = m * k * n;
+    if batches >= 4 && batches * work >= SERIAL_MAX_WORK {
+        out.par_chunks_mut(m * n)
+            .enumerate()
+            .for_each(|(i, dst)| one(dst, am(i), bm(i), gemm::Parallelism::None));
+    } else {
+        let par = if work >= SERIAL_MAX_WORK {
+            gemm::Parallelism::Rayon(0)
+        } else {
+            gemm::Parallelism::None
+        };
+        for (i, dst) in out.chunks_mut(m * n).enumerate() {
+            one(dst, am(i), bm(i), par);
+        }
+    }
     let mut dims = lead;
     dims[D - 2] = m;
     dims[D - 1] = n;
     Tensor::from_data(TensorData::new(out, dims), &device)
-}
-
-/// Copy a strided ndarray view into a row-major `Vec`, in parallel over the
-/// outermost axis.
-pub(crate) fn strided_to_vec(v: ndarray::ArrayViewD<'_, f32>) -> Vec<f32> {
-    unsafe fn copy_rec(p: *const f32, shape: &[usize], strides: &[isize], dst: &mut [f32]) {
-        if shape.len() == 1 {
-            let s = strides[0];
-            if s == 1 {
-                std::ptr::copy_nonoverlapping(p, dst.as_mut_ptr(), shape[0]);
-            } else {
-                for (j, d) in dst.iter_mut().enumerate() {
-                    *d = *p.offset(j as isize * s);
-                }
-            }
-        } else {
-            let inner: usize = shape[1..].iter().product();
-            for (i, d) in dst.chunks_mut(inner.max(1)).enumerate() {
-                copy_rec(p.offset(i as isize * strides[0]), &shape[1..], &strides[1..], d);
-            }
-        }
-    }
-    let shape = v.shape().to_vec();
-    let strides = v.strides().to_vec();
-    let total: usize = shape.iter().product();
-    let mut out = vec![0.0f32; total];
-    if total == 0 || shape.is_empty() {
-        if let Some(x) = v.iter().next() {
-            out[0] = *x;
-        }
-        return out;
-    }
-    let base = v.as_ptr() as usize;
-    if shape.len() == 1 || total < MIN_PAR_ELEMS {
-        // SAFETY: shape/strides describe `v`, and `out` has `total` elements.
-        unsafe { copy_rec(base as *const f32, &shape, &strides, &mut out) };
-    } else {
-        let inner: usize = shape[1..].iter().product();
-        out.par_chunks_mut(inner).enumerate().for_each(|(i, d)| {
-            // SAFETY: as above; each task writes a disjoint outer slice.
-            unsafe {
-                let p = (base as *const f32).offset(i as isize * strides[0]);
-                copy_rec(p, &shape[1..], &strides[1..], d);
-            }
-        });
-    }
-    out
 }
 
 /// Shaw relative-position shift for block attention: from
@@ -735,10 +708,9 @@ pub(crate) fn attention<B: Backend>(
     let fused = *FUSED.get_or_init(|| std::env::var("TRANSCRIBE_ATTENTION").as_deref() != Ok("split"));
     if fused
         && std::any::TypeId::of::<B>() == std::any::TypeId::of::<transcribe_core::backend::Gpu>()
-        && crate::gpu_mm::attention_supported(hd)
+        && crate::gpu::attention_supported(hd)
     {
-        use crate::gpu_mm::{attention, cast};
-        return cast(attention(cast(q), cast(k), cast(v), n_heads, scale));
+        return crate::gpu::attention(q, k, v, n_heads, scale);
     }
     if fused && is_cpu_backend::<B>() && tq * tk * d >= SERIAL_MAX_WORK {
         let device = q.device();
@@ -1139,9 +1111,9 @@ mod tests {
     fn activations_match_burn() {
         let x = t([4, 96, 128], 1);
         assert!(use_fast(&x));
-        assert!(max_diff(softmax(x.clone(), 2), burn::tensor::activation::softmax(x.clone(), 2)) < 1e-6);
-        assert!(max_diff(gelu(x.clone()), burn::tensor::activation::gelu(x.clone())) < 1e-6);
-        assert!(max_diff(silu(x.clone()), burn::tensor::activation::silu(x)) < 1e-6);
+        assert!(max_diff(softmax(x.clone(), 2), transcribe_core::tensor::activation::softmax(x.clone(), 2)) < 1e-6);
+        assert!(max_diff(gelu(x.clone()), transcribe_core::tensor::activation::gelu(x.clone())) < 1e-6);
+        assert!(max_diff(silu(x.clone()), transcribe_core::tensor::activation::silu(x)) < 1e-6);
     }
 
     #[test]
@@ -1208,7 +1180,7 @@ mod tests {
     #[ignore]
     fn gpu_conv_rewrites_match_direct() {
         use transcribe_core::backend::Gpu;
-        transcribe_core::backend::init_gpu();
+        transcribe_core::backend::init_gpu().unwrap();
         let dev = Default::default();
         let g = |v: Tensor<Cpu, 4>| Tensor::<Gpu, 4>::from_data(v.into_data(), &dev);
         let diff = |a: Tensor<Gpu, 4>, b: Tensor<Gpu, 4>| {
@@ -1219,14 +1191,14 @@ mod tests {
         // Pointwise conv as matmul.
         let (x, w) = (g(t([1, 24, 30, 11], 51)), g(t([40, 24, 1, 1], 52)));
         let b = Tensor::<Gpu, 1>::from_data(t([40], 53).into_data(), &dev);
-        let want = burn::tensor::module::conv2d(x.clone(), w.clone(), Some(b.clone()), ConvOptions::new([1, 1], [0, 0], [1, 1], 1));
+        let want = transcribe_core::tensor::module::conv2d(x.clone(), w.clone(), Some(b.clone()), ConvOptions::new([1, 1], [0, 0], [1, 1], 1));
         let d = diff(pointwise_conv2d(x, w, Some(b)), want);
         assert!(d < 1e-3, "pointwise max diff {d}");
         // Narrow stem on the host.
         let (x, w) = (g(t([1, 1, 300, 80], 54)), g(t([64, 1, 3, 3], 55)));
         let opt = ConvOptions::new([2, 2], [1, 1], [1, 1], 1);
         assert!(conv_fast_path::<Gpu>(150 * 40, [64, 1, 3, 3], [1, 1], 1) == false);
-        let want = burn::tensor::module::conv2d(x.clone(), w.clone(), None, opt.clone());
+        let want = transcribe_core::tensor::module::conv2d(x.clone(), w.clone(), None, opt.clone());
         let d = diff(conv2d_host(x, w, None, &opt), want);
         assert!(d < 1e-3, "stem max diff {d}");
     }
@@ -1236,7 +1208,7 @@ mod tests {
     #[ignore]
     fn gpu_matmul_matches_burn() {
         use transcribe_core::backend::Gpu;
-        transcribe_core::backend::init_gpu();
+        transcribe_core::backend::init_gpu().unwrap();
         let dev = Default::default();
         fn g<const D: usize>(v: Tensor<Cpu, D>, dev: &<Gpu as Backend>::Device) -> Tensor<Gpu, D> {
             Tensor::from_data(v.into_data(), dev)
@@ -1287,7 +1259,7 @@ mod tests {
         let ([tq, d], [tk, _]) = (q.dims(), k.dims());
         let heads = |t: Tensor<B, 2>, len: usize| t.reshape([len, h, d / h]).swap_dims(0, 1);
         let scores = heads(q, tq).matmul(heads(k, tk).swap_dims(1, 2)) * scale;
-        let probs = burn::tensor::activation::softmax(scores, 2);
+        let probs = transcribe_core::tensor::activation::softmax(scores, 2);
         let o = probs.matmul(heads(v, tk)).swap_dims(0, 1).reshape([tq, d]);
         o.into_data().into_vec().unwrap()
     }
@@ -1341,7 +1313,7 @@ mod tests {
     #[ignore]
     fn gpu_attention_matches_reference() {
         use transcribe_core::backend::Gpu;
-        transcribe_core::backend::init_gpu();
+        transcribe_core::backend::init_gpu().unwrap();
         let dev = Default::default();
         let g = |v: Tensor<Cpu, 2>| Tensor::<Gpu, 2>::from_data(v.into_data(), &dev);
         let (q, k, v) = (g(t([70, 24], 91)), g(t([53, 24], 92)), g(t([53, 24], 93)));
@@ -1366,7 +1338,7 @@ mod tests {
         let w = t([7, 5, 3, 2], 3);
         let b = t([7], 4);
         let opt = ConvOptions::new([2, 1], [1, 2], [1, 1], 1);
-        let want = burn::tensor::module::conv2d(x.clone(), w.clone(), Some(b.clone()), opt.clone());
+        let want = transcribe_core::tensor::module::conv2d(x.clone(), w.clone(), Some(b.clone()), opt.clone());
         let d = max_diff(conv2d_host(x, w, Some(b), &opt), want);
         assert!(d < 1e-3, "conv2d max diff {d}");
 
@@ -1375,7 +1347,7 @@ mod tests {
         let w = t([40, 24, 3], 6);
         let opt = ConvOptions::new([2], [1], [1], 1);
         assert!(conv_fast_path::<Cpu>(450, [40, 24, 1, 3], [1, 1], 1));
-        let want = burn::tensor::module::conv1d(x.clone(), w.clone(), None, opt.clone());
+        let want = transcribe_core::tensor::module::conv1d(x.clone(), w.clone(), None, opt.clone());
         let d = max_diff(crate::conv1d(x, w, None, opt), want);
         assert!(d < 1e-3, "conv1d max diff {d}");
     }

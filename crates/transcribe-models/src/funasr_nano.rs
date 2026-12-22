@@ -6,9 +6,9 @@
 //! -> Qwen3-0.6B causal LM decoder.
 
 use crate::fast_linear::{FastLinear, LinExt};
-use burn::tensor::activation::relu;
-use burn::tensor::backend::Backend;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::tensor::activation::relu;
+use transcribe_core::backend::Backend;
+use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{KaldiFbankFrontend, KaldiFbankParams};
 use transcribe_core::gguf::{GgufError, GgufFile};
 use std::time::Instant;

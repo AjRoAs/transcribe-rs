@@ -8,13 +8,13 @@
 //! -> [8*T_cat, 8] (10 ms speaker activity).
 
 use crate::fast_linear::{FastLinear, LinExt};
-use burn::tensor::activation::relu;
+use transcribe_core::tensor::activation::relu;
 use crate::fast_ops::sigmoid;
 use crate::fast_ops::gelu;
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use crate::conv1d;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::{GgufError, GgufFile};
 use transcribe_core::session::{

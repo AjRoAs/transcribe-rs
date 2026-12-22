@@ -1,4 +1,4 @@
-//! MedASR (Google LASR-CTC) family — pure Rust + burn 0.18 port
+//! MedASR (Google LASR-CTC) family — pure Rust port
 //! of `transcribe.cpp/src/arch/medasr/`.
 //!
 //! Encoder-CTC Conformer with NeoX RoPE, 4x subsampling stem
@@ -7,13 +7,13 @@
 //! scaled macaron FF [1.5, 0.5] and conv [2.0, 1.0] residuals, and a k=1 CTC head.
 
 use crate::fast_linear::{FastLinear, LinExt};
-use burn::tensor::activation::relu;
+use transcribe_core::tensor::activation::relu;
 use crate::fast_ops::sigmoid;
 use crate::fast_ops::silu;
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use crate::conv1d;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{

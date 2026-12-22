@@ -1,4 +1,4 @@
-//! Inworld SAVA family (VAD + Turn detection) — pure Rust + burn 0.18 port
+//! Inworld SAVA family (VAD + Turn detection) — pure Rust port
 //! of `transcribe.cpp/src/arch/sava/`.
 //!
 //! Architecture per 640-sample (40 ms @ 16 kHz) frame:
@@ -14,8 +14,8 @@
 
 use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::silu;
-use burn::tensor::backend::Backend;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::backend::Backend;
+use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
     stamp_result, Feature, RunParams, Segment, Session, SessionError, Transcript,

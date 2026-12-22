@@ -23,6 +23,7 @@ pub mod phrase_boost;
 pub mod prompting;
 pub mod session;
 pub mod stream;
+pub mod tensor;
 pub mod timing;
 pub mod tokenizer;
 

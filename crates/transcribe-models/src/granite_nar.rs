@@ -9,10 +9,10 @@ use std::time::Instant;
 
 use crate::fast_ops::sigmoid;
 use crate::fast_ops::{gelu, silu, softmax};
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use crate::conv1d;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Int, Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Int, Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
@@ -263,6 +263,9 @@ impl<B: Backend> RmsNorm<B> {
     }
 
     fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+        if let Some(y) = crate::fast_ops::rms_norm_gpu(&x, &self.w, self.eps) {
+            return y;
+        }
         let ms = x.clone().powf_scalar(2.0).mean_dim(1);
         let norm = x / (ms + self.eps).sqrt();
         norm * self.w.clone().unsqueeze_dim::<2>(0)
@@ -816,8 +819,7 @@ impl<B: Backend> GraniteNar<B> {
             }
             let pooled_t = Tensor::<B, 2>::from_data(TensorData::new(pooled, [n_win, d]), &self.device);
             let logits = bpe_head.forward_2d(pooled_t);
-            let win_ids_i64: Vec<i64> = logits.argmax(1).reshape([n_win]).to_data().to_vec().unwrap_or_default();
-            let win_ids: Vec<i32> = win_ids_i64.into_iter().map(|v| v as i32).collect();
+            let win_ids = logits.argmax_rows();
             hyp_ids = collapse_bpe_window_ids(&win_ids, &masses, hp.enc_bpe_blank_id);
         }
 
@@ -1001,9 +1003,7 @@ impl<B: Backend> Session for GraniteNar<B> {
         if params.aborted() {
             return Err(SessionError::aborted_empty());
         }
-        let n_text = logits.dims()[0];
-        let row_ids_i64: Vec<i64> = logits.argmax(1).reshape([n_text]).to_data().to_vec().unwrap_or_default();
-        let row_ids: Vec<i32> = row_ids_i64.into_iter().map(|v| v as i32).collect();
+        let row_ids = logits.argmax_rows();
         let final_ids = collapse_drop_eos(&row_ids, hp.dec_eos_id);
         let text = self.tok.decode(&final_ids).trim().to_string();
 

@@ -8,11 +8,11 @@ use crate::qwen3_asr::{decode_prepared, embed_prompt, BatchSeq, DecVariant, KvCa
 use std::time::Instant;
 
 use crate::fast_ops::{attention, gelu};
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use transcribe_core::backend::Cpu;
 use crate::conv1d;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{

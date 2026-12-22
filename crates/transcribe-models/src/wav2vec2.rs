@@ -9,9 +9,9 @@
 //! (post-LN, or pre-LN with a final LayerNorm when `stable_layer_norm`) ->
 //! linear CTC head over characters.
 
-use burn::tensor::backend::Backend;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::backend::Backend;
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
     stamp_result, Feature, RunParams, Segment, Session, SessionError, Transcript, Word,

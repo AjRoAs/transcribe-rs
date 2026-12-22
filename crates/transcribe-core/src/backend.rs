@@ -1,16 +1,63 @@
-//! Backend selection: CPU (ndarray, threaded per batch) and GPU (wgpu →
-//! Vulkan/Metal/DX12 via cubecl). Mirrors transcribe.cpp's backend
-//! registry (Metal / Vulkan / CUDA / CPU) with two families: CPU and wgpu
-//! (Vulkan; Metal on macOS — burn's `AutoGraphicsApi`, never DX12 or GL).
+//! Backend selection: CPU and GPU (Vulkan; Metal on macOS), both through forja.
+//! Mirrors transcribe.cpp's backend registry (Metal / Vulkan / CUDA / CPU)
+//! with two families.
 
-use burn::backend::{NdArray, Wgpu};
-use wgpu::{AdapterInfo, Backends, DeviceType, Instance, InstanceDescriptor};
+use forja::DeviceKind;
+use std::fmt::Debug;
+use std::marker::PhantomData;
+use std::sync::OnceLock;
 
-/// CPU backend type (f32).
-pub type Cpu = NdArray<f32>;
-/// GPU backend type (f32 compute, i32 indices) — wgpu on Vulkan (Linux,
-/// Windows) or Metal (macOS).
-pub type Gpu = Wgpu<f32, i32>;
+/// Where the tensors of a model live, as a type: families are generic over it
+/// and pick host kernels at compile time.
+pub trait Backend: Clone + Copy + Default + Debug + Send + Sync + 'static {
+    /// Which device of this kind; the default is the one to use when nobody chose.
+    type Device: Clone + Default + Debug + PartialEq + Send + Sync + 'static;
+    /// Whether operations record a graph, see [`Autodiff`].
+    const AUTODIFF: bool = false;
+    /// The forja device behind it. Panics when it cannot be opened: check with [`init_gpu`].
+    fn open(device: &Self::Device) -> forja::Device;
+}
+
+/// The CPU, in f32.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cpu;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuDevice;
+
+impl Backend for Cpu {
+    type Device = CpuDevice;
+    fn open(_: &CpuDevice) -> forja::Device {
+        forja::Device::cpu()
+    }
+}
+
+/// A GPU through Vulkan (Linux, Windows) or Metal (macOS), in f32.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Gpu;
+
+/// Position among the hardware GPUs, best first (see [`list_devices`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuDevice(pub usize);
+
+impl Backend for Gpu {
+    type Device = GpuDevice;
+    fn open(device: &GpuDevice) -> forja::Device {
+        open_gpu(*device).unwrap_or_else(|e| panic!("{e}"))
+    }
+}
+
+/// Backend `B` recording a graph, for training.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Autodiff<B>(PhantomData<B>);
+
+impl<B: Backend> Backend for Autodiff<B> {
+    type Device = B::Device;
+    const AUTODIFF: bool = true;
+    fn open(device: &B::Device) -> forja::Device {
+        B::open(device)
+    }
+}
 
 /// Which backend a session runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -27,77 +74,63 @@ pub struct DeviceInfo {
     pub name: String,
 }
 
-/// The wgpu backends burn's `Gpu` actually runs on: cubecl's
-/// `AutoGraphicsApi` (Vulkan; Metal on macOS). Enumerating only these keeps
-/// the GL backend from loading: on Windows, AMD's OpenGL driver
-/// (atio6axx.dll) crashed adapter enumeration with 0xc0000005.
-fn gpu_backends() -> Backends {
-    use burn::backend::wgpu::graphics::{AutoGraphicsApi, GraphicsApi};
-    AutoGraphicsApi::backend().into()
+struct GpuEntry {
+    info: forja::DeviceInfo,
+    open: OnceLock<Result<forja::Device, String>>,
 }
 
-/// wgpu's `request_adapter(HighPerformance)` ranking (wgpu-core 25), which
-/// cubecl uses for `WgpuDevice::DefaultDevice`.
-fn adapter_rank(device_type: DeviceType) -> u8 {
-    match device_type {
-        DeviceType::DiscreteGpu => 1,
-        DeviceType::IntegratedGpu => 2,
-        DeviceType::Other => 3,
-        DeviceType::VirtualGpu => 4,
-        DeviceType::Cpu => 5,
+/// Discrete GPUs first, as wgpu's `HighPerformance` preference does.
+fn rank(kind: DeviceKind) -> Option<u8> {
+    match kind {
+        DeviceKind::DiscreteGpu => Some(0),
+        DeviceKind::IntegratedGpu => Some(1),
+        DeviceKind::Gpu => Some(2),
+        // Rasterizers (llvmpipe, SwiftShader) are slower than the CPU backend.
+        DeviceKind::Cpu | DeviceKind::SoftwareGpu | DeviceKind::Npu => None,
     }
 }
 
-/// Adapters on burn's backend, best first: element 0 is the one burn binds.
-fn gpu_adapters() -> Vec<AdapterInfo> {
-    let backends = gpu_backends();
-    let instance = Instance::new(&InstanceDescriptor {
-        backends,
-        ..Default::default()
-    });
-    let mut infos: Vec<AdapterInfo> = instance
-        .enumerate_adapters(backends)
-        .iter()
-        .map(|a| a.get_info())
-        .collect();
-    infos.sort_by_key(|i| adapter_rank(i.device_type)); // stable, like wgpu
-    infos
+/// The GPUs our kernels run on, best first. Windows offers each one twice,
+/// through Vulkan and DX12: only the first counts.
+fn usable(all: Vec<forja::DeviceInfo>) -> Vec<forja::DeviceInfo> {
+    let native = |d: &forja::DeviceInfo| d.name.ends_with("(Vulkan)") || d.name.ends_with("(Metal)");
+    let mut gpus: Vec<_> = all.into_iter().filter(|d| d.id.starts_with("gpu:") && native(d) && rank(d.kind).is_some()).collect();
+    gpus.sort_by_key(|d| rank(d.kind)); // stable: enumeration order within a kind
+    gpus
 }
 
-/// Enumerate available devices: always the CPU, then the hardware adapters
-/// burn can run on, the one it binds by default first. Software rasterizers
-/// (llvmpipe, SwiftShader) are left out: slower than the CPU backend.
+fn gpus() -> &'static [GpuEntry] {
+    static GPUS: OnceLock<Vec<GpuEntry>> = OnceLock::new();
+    GPUS.get_or_init(|| usable(forja::Device::list()).into_iter().map(|info| GpuEntry { info, open: OnceLock::new() }).collect())
+}
+
+fn open_gpu(device: GpuDevice) -> Result<forja::Device, String> {
+    let gpu = gpus().get(device.0).ok_or("no GPU found")?;
+    gpu.open.get_or_init(|| forja::Device::open(&gpu.info.id).map_err(|e| e.to_string())).clone()
+}
+
+/// Opens the default GPU before a model loads onto it.
+pub fn init_gpu() -> Result<GpuDevice, String> {
+    let device = GpuDevice::default();
+    open_gpu(device).map(|_| device)
+}
+
+/// Enumerate available devices: always the CPU, then the hardware GPUs, the
+/// default one first.
 pub fn list_devices() -> Vec<DeviceInfo> {
-    let mut out = Vec::new();
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    out.push(DeviceInfo {
-        kind: BackendKind::Cpu,
-        name: format!("cpu ({threads} threads)"),
-    });
-    for info in gpu_adapters() {
-        if info.device_type == DeviceType::Cpu {
-            continue;
-        }
-        out.push(DeviceInfo {
-            kind: BackendKind::Gpu,
-            name: format!("{} ({:?})", info.name, info.backend),
-        });
-    }
-    out
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let cpu = DeviceInfo { kind: BackendKind::Cpu, name: format!("cpu ({threads} threads)") };
+    let gpus = gpus().iter().map(|g| DeviceInfo { kind: BackendKind::Gpu, name: g.info.name.clone() });
+    std::iter::once(cpu).chain(gpus).collect()
 }
 
-/// Pick a backend: `Gpu` if the adapter burn would bind is hardware, else `Cpu`.
+/// Pick a backend: `Gpu` if there is a hardware one, else `Cpu`.
 pub fn pick_backend(prefer_gpu: bool) -> BackendKind {
-    if prefer_gpu
-        && gpu_adapters()
-            .first()
-            .is_some_and(|i| i.device_type != DeviceType::Cpu)
-    {
-        return BackendKind::Gpu;
+    if prefer_gpu && !gpus().is_empty() {
+        BackendKind::Gpu
+    } else {
+        BackendKind::Cpu
     }
-    BackendKind::Cpu
 }
 
 #[cfg(test)]
@@ -105,60 +138,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpu_enumeration_never_loads_gl() {
-        assert!(!gpu_backends().contains(Backends::GL));
-        assert!(!gpu_backends().is_empty());
-    }
-
-    #[test]
-    fn adapters_rank_like_wgpu_high_performance() {
-        let mut t = [
-            DeviceType::Cpu,
-            DeviceType::IntegratedGpu,
-            DeviceType::VirtualGpu,
-            DeviceType::Other,
-            DeviceType::DiscreteGpu,
+    fn gpus_are_ranked_and_rasterizers_left_out() {
+        let all = [
+            ("cpu", DeviceKind::Cpu, "CPU"),
+            ("gpu:0", DeviceKind::SoftwareGpu, "llvmpipe (Vulkan)"),
+            ("gpu:1", DeviceKind::IntegratedGpu, "a (Vulkan)"),
+            ("gpu:2", DeviceKind::DiscreteGpu, "b (Dx12)"),
+            ("gpu:3", DeviceKind::DiscreteGpu, "b (Vulkan)"),
+            ("cuda:0", DeviceKind::Gpu, "b (CUDA)"),
         ];
-        t.sort_by_key(|d| adapter_rank(*d));
-        assert_eq!(
-            t,
-            [
-                DeviceType::DiscreteGpu,
-                DeviceType::IntegratedGpu,
-                DeviceType::Other,
-                DeviceType::VirtualGpu,
-                DeviceType::Cpu,
-            ]
-        );
+        let all = all.map(|(id, kind, name)| forja::DeviceInfo { id: id.into(), kind, name: name.into(), status: forja::Status::Tested });
+        let ids: Vec<String> = usable(all.into()).into_iter().map(|d| d.id).collect();
+        assert_eq!(ids, ["gpu:3", "gpu:1"]);
     }
-}
-
-/// Initialize the default wgpu device once, before any tensor touches it.
-///
-/// cubecl's default `SubSlices` allocator carves tensors out of pages sized
-/// from `max_storage_buffer_binding_size` (GiB-scale on desktop Vulkan): one
-/// large weight pins a whole page, so a 3 GiB model reserved ~16 GiB of GPU
-/// memory (shared with system RAM on integrated GPUs). `ExclusivePages` gives
-/// each tensor a buffer of its own size instead (~3.6 GiB for that model).
-///
-/// `TRANSCRIBE_GPU_MEMORY=subslices` restores the cubecl default for A/B runs.
-pub fn init_gpu() {
-    use burn::backend::wgpu::graphics::AutoGraphicsApi;
-    use burn::backend::wgpu::{init_setup, MemoryConfiguration, RuntimeOptions, WgpuDevice};
-    use std::sync::Once;
-
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        let memory_config = match std::env::var("TRANSCRIBE_GPU_MEMORY").as_deref() {
-            Ok("subslices") => MemoryConfiguration::SubSlices,
-            _ => MemoryConfiguration::ExclusivePages,
-        };
-        let options = RuntimeOptions {
-            memory_config,
-            ..RuntimeOptions::default()
-        };
-        init_setup::<AutoGraphicsApi>(&WgpuDevice::default(), options);
-    });
 }
 
 /// Keep glibc from handing freed heap back to the kernel between ops.

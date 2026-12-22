@@ -12,10 +12,10 @@
 use crate::fast_linear::{FastLinear, LinExt};
 use crate::fast_ops::{gelu, silu};
 use crate::qwen3_asr::{KvCache, Qwen3DecConfig, Qwen3Decoder};
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use crate::conv1d;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::{GgufError, GgufFile};
 use transcribe_core::session::{

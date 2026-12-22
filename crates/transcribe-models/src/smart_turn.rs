@@ -17,10 +17,10 @@ use std::time::Instant;
 
 use crate::fast_ops::sigmoid;
 use crate::fast_ops::{gelu, softmax};
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use crate::conv1d;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Tensor, TensorData};
 
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::{GgufError, GgufFile};
@@ -251,9 +251,7 @@ struct LayerNormW<B: Backend> {
 
 impl<B: Backend> LayerNormW<B> {
     fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let (var, mean) = x.clone().var_mean_bias(1);
-        let norm = (x - mean) / (var + self.eps).sqrt();
-        norm * self.w.clone().unsqueeze::<2>() + self.b.clone().unsqueeze::<2>()
+        crate::fast_ops::layer_norm(x, &self.w, &self.b, self.eps)
     }
 }
 
@@ -816,9 +814,9 @@ impl<B: Backend> Session for SmartTurn<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
+    use transcribe_core::backend::Cpu;
 
-    type TestBackend = NdArray<f32>;
+    type TestBackend = Cpu;
 
     #[test]
     fn prepare_window_left_pads_and_normalizes() {

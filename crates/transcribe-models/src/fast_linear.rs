@@ -1,7 +1,7 @@
 //! Fast backend-aware linear layer.
 //!
-//! On GPU (`Wgpu`), delegates directly to contiguous `x.matmul(w_t)` (+ bias).
-//! On CPU (`NdArray`), stores weights as row-major `[out_dim, in_dim]` `f16`
+//! On GPU, runs the products of [`crate::gpu`] on contiguous transposed weights.
+//! On CPU, stores weights as row-major `[out_dim, in_dim]` `f16`
 //! (half the RAM bandwidth, bit-exact for F16 GGUF models) and executes a
 //! Rayon-parallelized GEMV/GEMM using hardware F16C + AVX2 + FMA intrinsics
 //! (`_mm256_cvtph_ps` + `_mm256_fmadd_ps`) on x86_64 with a portable fallback.
@@ -9,9 +9,8 @@
 use std::sync::Arc;
 use std::any::{Any, TypeId};
 
-use burn::tensor::backend::Backend;
-use burn::backend::ndarray::NdArrayTensorFloat;
-use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
+use transcribe_core::backend::Backend;
+use transcribe_core::tensor::{Int, Tensor, TensorData};
 use half::f16;
 use rayon::prelude::*;
 use transcribe_core::backend::{Cpu, Gpu};
@@ -41,44 +40,17 @@ pub(crate) fn is_gpu_backend<B: Backend>() -> bool {
     TypeId::of::<B>() == TypeId::of::<Gpu>()
 }
 
-/// Run `f` over the row-major `f32` contents of a CPU-backend tensor without
-/// going through `TensorData` (whose shared-array path iterates element by
-/// element). Zero-copy for standard-layout arrays; strided views are compacted
-/// once by ndarray.
+/// Run `f` over the row-major `f32` contents of a tensor in host memory.
+/// Zero-copy unless it is a strided view, which is compacted once.
 ///
-/// Panics if `B` is not the CPU backend: guard with [`is_cpu_backend`].
+/// Panics if `B` is not a host backend: guard with [`is_cpu_backend`].
 pub(crate) fn with_host_slice<const D: usize, B: Backend, R>(
     x: &Tensor<B, D>,
     f: impl FnOnce(&[f32]) -> R,
 ) -> R {
-    let any: &dyn Any = x;
-    let t = any
-        .downcast_ref::<Tensor<Cpu, D>>()
-        .expect("with_host_slice: CPU backend tensor");
-    match t.clone().into_primitive() {
-        TensorPrimitive::Float(NdArrayTensorFloat::F32(nd)) => {
-            let arr = nd.array.as_standard_layout();
-            f(arr.as_slice().expect("standard layout is contiguous"))
-        }
-        _ => panic!("with_host_slice: expected an f32 tensor"),
-    }
-}
-
-/// Borrow the ndarray storage of a CPU-backend tensor as-is (any strides).
-///
-/// Panics if `B` is not the CPU backend: guard with [`is_cpu_backend`].
-pub(crate) fn with_host_array<const D: usize, B: Backend, R>(
-    x: &Tensor<B, D>,
-    f: impl FnOnce(ndarray::ArrayViewD<'_, f32>) -> R,
-) -> R {
-    let any: &dyn Any = x;
-    let t = any
-        .downcast_ref::<Tensor<Cpu, D>>()
-        .expect("with_host_array: CPU backend tensor");
-    match t.clone().into_primitive() {
-        TensorPrimitive::Float(NdArrayTensorFloat::F32(nd)) => f(nd.array.view()),
-        _ => panic!("with_host_array: expected an f32 tensor"),
-    }
+    let t = x.clone().contiguous();
+    let v = t.host().expect("with_host_slice: CPU backend tensor");
+    f(&v.data[..v.shape.iter().product()])
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1375,7 +1347,8 @@ pub(crate) enum FastLinear<B: Backend> {
     /// in `i32` words), unpacked on the fly via standard WGSL `unpack2x16float`.
     /// Halves VRAM/GTT footprint and weight bandwidth vs `Device` F32.
     DeviceF16 {
-        w_t_f16: Tensor<B, 2, Int>,
+        w_t_f16: forja::Tensor,
+        device: B::Device,
         in_dim: usize,
         out_dim: usize,
         bias: Option<Tensor<B, 1>>,
@@ -1571,14 +1544,13 @@ impl<B: Backend> FastLinear<B> {
                 train: None,
             }
         } else if is_gpu_backend::<B>()
-            && crate::gpu_mm::use_f16_weights()
+            && crate::gpu::use_f16_weights()
             && (quantized_source || w.par_iter().all(|&v| f16::from_f32(v).to_f32() == v))
         {
-            let packed = crate::gpu_mm::pack_f16_rhs(w, out_dim, in_dim);
-            let n_u32 = out_dim.div_ceil(2);
-            let w_t_f16 = Tensor::<B, 2, Int>::from_data(TensorData::new(packed, [in_dim, n_u32]), device);
+            let packed = crate::gpu::pack_f16_rhs(w, out_dim, in_dim);
+            let w_t_f16 = forja::Tensor::from_i32(packed, &[in_dim, out_dim.div_ceil(2)], &B::open(device));
             let bias = bias.map(|b| Tensor::from_data(TensorData::new(b, [out_dim]), device));
-            Self::DeviceF16 { w_t_f16, in_dim, out_dim, bias, lora: None }
+            Self::DeviceF16 { w_t_f16, device: device.clone(), in_dim, out_dim, bias, lora: None }
         } else {
             let w_t = crate::tensor_from_row_major_t(w, out_dim, in_dim, device);
             let bias = bias.map(|b| Tensor::from_data(TensorData::new(b, [out_dim]), device));
@@ -1708,9 +1680,9 @@ impl<B: Backend> FastLinear<B> {
                 let xt = Tensor::from_data(TensorData::new(x.to_vec(), [m, k]), &w_t.device());
                 crate::host_vec(&self.forward(xt))
             }
-            Self::DeviceF16 { w_t_f16, .. } => {
+            Self::DeviceF16 { device, .. } => {
                 let k = x.len() / m;
-                let xt = Tensor::from_data(TensorData::new(x.to_vec(), [m, k]), &w_t_f16.device());
+                let xt = Tensor::from_data(TensorData::new(x.to_vec(), [m, k]), device);
                 crate::host_vec(&self.forward(xt))
             }
         }
@@ -1782,9 +1754,9 @@ impl<B: Backend> FastLinear<B> {
                 let y = match lora {
                     Some(l) => {
                         let low = crate::fast_ops::matmul(crate::fast_ops::matmul(x.clone(), l.a_t.clone()), l.b_t.clone());
-                        crate::gpu_mm::matmul_f16_rhs_dyn(x, w_t_f16.clone(), *out_dim) + low * l.scale
+                        crate::gpu::matmul_f16(x, w_t_f16, *out_dim) + low * l.scale
                     }
-                    None => crate::gpu_mm::matmul_f16_rhs_dyn(x, w_t_f16.clone(), *out_dim),
+                    None => crate::gpu::matmul_f16(x, w_t_f16, *out_dim),
                 };
                 match bias {
                     Some(b) => y + b.clone().unsqueeze_dim::<2>(0),

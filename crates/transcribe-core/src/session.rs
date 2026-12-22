@@ -2,7 +2,7 @@
 //!
 //! Mirrors transcribe.cpp's public C API (`transcribe.h`): load a GGUF
 //! model, run it over 16 kHz mono audio, get a transcript back. Rust
-//! flavor: families are generic over the burn backend; `load_model`
+//! flavor: families are generic over the backend; `load_model`
 //! dispatches Cpu/Gpu at the boundary and erases the backend behind
 //! `Box<dyn Session>`.
 

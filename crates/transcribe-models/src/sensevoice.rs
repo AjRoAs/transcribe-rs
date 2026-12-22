@@ -5,11 +5,11 @@
 //! (language / event+emotion / ITN), sinusoidal PE, and greedy CTC decoding.
 
 use crate::fast_linear::{FastLinear, LinExt};
-use burn::tensor::activation::relu;
-use burn::tensor::backend::Backend;
+use transcribe_core::tensor::activation::relu;
+use transcribe_core::backend::Backend;
 use crate::conv1d;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{KaldiFbankFrontend, KaldiFbankParams};
 use transcribe_core::gguf::{GgufError, GgufFile};
 use std::time::Instant;

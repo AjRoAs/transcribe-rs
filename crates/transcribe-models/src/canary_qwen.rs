@@ -4,7 +4,7 @@
 //! + Linear(1024 -> 2048) projection + Qwen3-1.7B causal LM decoder).
 
 use crate::qwen3_asr::{KvCache, Qwen3DecConfig, Qwen3Decoder};
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{

@@ -10,10 +10,10 @@ use crate::fast_ops::Mm;
 use std::time::Instant;
 
 use crate::fast_ops::{gelu, silu, softmax};
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use crate::conv1d;
-use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::tensor::ConvOptions;
+use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::fbank::{MelConfig, MelFrontend, NormalizeMode, PadMode, WindowType};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
@@ -343,6 +343,9 @@ fn load_conv1d<B: Backend>(
 // ---------------------------------------------------------------------------
 
 fn rms_norm_2d<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B, 2> {
+    if let Some(y) = crate::fast_ops::rms_norm_gpu(&x, w, eps) {
+        return y;
+    }
     let var = x.clone().powf_scalar(2.0).mean_dim(1);
     let normed = x / (var + eps).sqrt();
     let [_, d] = normed.dims();

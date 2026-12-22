@@ -10,7 +10,7 @@
 //!   p      = sigmoid(head . relu(h) + head_b)
 //!
 //! Everything up to the LSTM input projection (`W_ih x + b_ih + b_hh`) is
-//! independent of recurrent state and runs as a batched burn graph over blocks
+//! independent of recurrent state and runs as a batched graph over blocks
 //! of up to 256 frames. Each 1D convolution over the frame's short time axis is
 //! unrolled into a single dense matrix multiply at load time. The recurrent
 //! LSTMCell + sigmoid head runs on the host.
@@ -18,9 +18,9 @@
 use crate::fast_ops::Mm;
 use std::time::Instant;
 
-use burn::tensor::activation::relu;
-use burn::tensor::backend::Backend;
-use burn::tensor::{Tensor, TensorData};
+use transcribe_core::tensor::activation::relu;
+use transcribe_core::backend::Backend;
+use transcribe_core::tensor::{Tensor, TensorData};
 
 use transcribe_core::gguf::{GgufError, GgufFile};
 use transcribe_core::session::{
@@ -309,7 +309,7 @@ impl RecurrentState {
     }
 }
 
-/// Silero VAD session (burn backend for batched STFT + Conv1d encoder + LSTM
+/// Silero VAD session (tensor graph for batched STFT + Conv1d encoder + LSTM
 /// input projection; host f32 for the recurrent LSTMCell + sigmoid head).
 pub struct SileroVad<B: Backend> {
     hp: HParams,
@@ -952,9 +952,9 @@ impl<B: Backend> Session for SileroVad<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
+    use transcribe_core::backend::Cpu;
 
-    type TestBackend = NdArray<f32>;
+    type TestBackend = Cpu;
 
     fn standard_silero_hparams() -> HParams {
         HParams::validate_and_derive(

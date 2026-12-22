@@ -9,16 +9,12 @@
 
 use std::sync::Arc;
 
-use burn::backend::autodiff::checkpoint::base::Checkpointer;
-use burn::backend::autodiff::checkpoint::strategy::NoCheckpointing;
-use burn::backend::autodiff::grads::Gradients;
-use burn::backend::autodiff::ops::{unary, Backward, Ops};
-use burn::backend::Autodiff;
-use burn::tensor::{Tensor, TensorData, TensorPrimitive};
+use forja::custom::CustomOp;
 use rayon::prelude::*;
-use transcribe_core::backend::Cpu;
+use transcribe_core::backend::{Autodiff, Cpu};
+use transcribe_core::tensor::Tensor;
 
-use crate::fast_linear::{matmul_f32_f32_cpu, with_host_slice, HostW};
+use crate::fast_linear::{matmul_f32_f32_cpu, HostW};
 
 pub(crate) type Ad = Autodiff<Cpu>;
 
@@ -55,51 +51,41 @@ impl HostW {
     }
 }
 
-/// Backward of [`frozen_linear`]: `dx = dy W`.
+/// [`frozen_linear`] as an operation of the graph.
 struct FrozenLinear {
     w: Arc<HostW>,
-    in_dim: usize,
+    bias: Option<Vec<f32>>,
     out_dim: usize,
 }
 
-impl std::fmt::Debug for FrozenLinear {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "FrozenLinear[{} x {}]", self.out_dim, self.in_dim)
+impl CustomOp for FrozenLinear {
+    fn name(&self) -> &str {
+        "frozen_linear"
     }
-}
-
-impl Backward<Cpu, 1> for FrozenLinear {
-    type State = ();
-
-    fn backward(self, ops: Ops<Self::State, 1>, grads: &mut Gradients, _checkpointer: &mut Checkpointer) {
-        let (w, k, n) = (self.w, self.in_dim, self.out_dim);
-        unary::<Cpu, _>(ops.parents, ops.node, grads, |dy| {
-            let dy = Tensor::<Cpu, 2>::from_primitive(TensorPrimitive::Float(dy));
-            let m = dy.dims()[0];
-            let dx = with_host_slice(&dy, |s| w.matmul_t(s, m, n, k));
-            Tensor::<Cpu, 2>::from_data(TensorData::new(dx, [m, k]), &Default::default()).into_primitive().tensor()
-        });
+    fn forward(&self, x: &[forja::Tensor]) -> forja::Tensor {
+        let (m, k) = (x[0].shape()[0], x[0].shape()[1]);
+        let y = self.w.matmul(x[0].as_slice().expect("a host tensor"), m, k, self.out_dim, self.bias.as_deref());
+        forja::Tensor::from_vec(y, &[m, self.out_dim], x[0].device())
+    }
+    /// `dx = dy W`.
+    fn backward(&self, x: &[forja::Tensor], _: &forja::Tensor, dy: &forja::Tensor) -> Vec<Option<forja::Tensor>> {
+        let (m, k) = (x[0].shape()[0], x[0].shape()[1]);
+        let dx = self.w.matmul_t(dy.as_slice().expect("a host tensor"), m, self.out_dim, k);
+        vec![Some(forja::Tensor::from_vec(dx, &[m, k], dy.device()))]
     }
 }
 
 /// `x @ W^T + bias` with a frozen host weight, differentiable in `x`.
 pub(crate) fn frozen_linear(x: Tensor<Ad, 2>, w: &Arc<HostW>, bias: Option<&[f32]>, in_dim: usize, out_dim: usize) -> Tensor<Ad, 2> {
-    let [m, k] = x.dims();
-    debug_assert_eq!(k, in_dim);
-    let p = x.into_primitive().tensor();
-    let inner = Tensor::<Cpu, 2>::from_primitive(TensorPrimitive::Float(p.primitive.clone()));
-    let y = with_host_slice(&inner, |xs| w.matmul(xs, m, k, out_dim, bias));
-    let y = Tensor::<Cpu, 2>::from_data(TensorData::new(y, [m, out_dim]), &Default::default()).into_primitive().tensor();
-    let out = FrozenLinear { w: w.clone(), in_dim, out_dim }
-        .prepare::<NoCheckpointing>([p.node.clone()])
-        .compute_bound()
-        .stateless(y);
-    Tensor::from_primitive(TensorPrimitive::Float(out))
+    debug_assert_eq!(x.dims()[1], in_dim);
+    let op = FrozenLinear { w: w.clone(), bias: bias.map(<[f32]>::to_vec), out_dim };
+    Tensor::from_forja(forja::Tensor::custom(Arc::new(op), &[&x.forja()]), &x.device())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use transcribe_core::tensor::TensorData;
     use half::f16;
 
     fn rnd(n: usize, seed: u32) -> Vec<f32> {

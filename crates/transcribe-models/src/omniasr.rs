@@ -12,7 +12,7 @@
 use crate::fast_linear::FastLinear;
 use crate::qwen3_asr::{decode_prepared, embed_prompt, BatchSeq, DecVariant, KvCache, PromptPiece, Qwen3DecConfig, Qwen3Decoder};
 use crate::wav2vec2::Wav2Vec2;
-use burn::tensor::backend::Backend;
+use transcribe_core::backend::Backend;
 use std::collections::HashMap;
 use std::time::Instant;
 use transcribe_core::backend::Cpu;
