@@ -9,7 +9,6 @@
 use crate::fast_ops::Mm;
 use std::time::Instant;
 
-use crate::fast_ops::sigmoid;
 use crate::fast_ops::{silu, softmax};
 use transcribe_core::backend::Backend;
 use crate::conv1d;
@@ -424,15 +423,12 @@ impl<B: Backend> EncBlock<B> {
     }
 
     fn conv_module(&self, x: Tensor<B, 2>, hp: &Granite5CtcHParams, stride: usize) -> Tensor<B, 2> {
-        let [t_in, _] = x.dims();
         let inner_dim = hp.enc_hidden * hp.enc_conv_expansion;
         let padding = (hp.enc_conv_kernel_size - 1) / 2;
 
         let h = self.norm_conv.forward(x);
         let h = self.conv_pw1.forward(h);
-        let gate = h.clone().slice([0..t_in, 0..inner_dim]);
-        let val = h.slice([0..t_in, inner_dim..2 * inner_dim]);
-        let h = gate * sigmoid(val);
+        let h = crate::fast_ops::glu(h);
 
         // CPU: conv + BatchNorm in one host pass over the [T, inner] rows.
         let (scale, bias) = (self.conv_bn_scale.clone().reshape([inner_dim]), self.conv_bn_bias.clone().reshape([inner_dim]));

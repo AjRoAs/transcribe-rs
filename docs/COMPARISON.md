@@ -8,9 +8,9 @@ Side-by-side state of every family and runtime feature. Reference: `transcribe.c
 
 | Area | transcribe.cpp | transcribe-rs |
 |---|---|---|
-| Language / tensor runtime | C++17 + ggml | Rust + burn 0.18 (custom fused CPU kernels) |
-| CPU | ✅ ggml (AVX2/AVX-512/NEON) | ✅ NdArray + AVX2/AVX-512 kernels |
-| GPU | ✅ Vulkan, Metal, CUDA, ROCm | ✅ wgpu (Vulkan / Metal / DX12) — ❌ **no CUDA / ROCm** |
+| Language / tensor runtime | C++17 + ggml | Rust + forja (custom CPU and WGSL kernels) |
+| CPU | ✅ ggml (AVX2/AVX-512/NEON) | ✅ AVX2/AVX-512 kernels |
+| GPU | ✅ Vulkan, Metal, CUDA, ROCm | ✅ Vulkan, Metal — ❌ **no CUDA / ROCm** |
 | GGUF quantized weights | ✅ | ✅ (same files, interchangeable) |
 | Quantizer tool | ✅ `transcribe-quantize` | ✅ `transcribe-tools quantize` |
 | Benchmark tool | ✅ `transcribe-bench` | ✅ `transcribe-tools bench` |

@@ -879,8 +879,7 @@ fn rel_shift<B: Backend>(
     let [n_heads, _, _] = bd_raw.dims();
     let cpu = crate::fast_linear::is_cpu_backend::<B>();
     // Fast device-side path for full-context self-attention (avoids GPU<->CPU
-    // sync per layer). On the CPU the gather below is cheaper: burn's cat
-    // and strided reshapes copy element by element.
+    // sync per layer). On the CPU the gather below is cheaper.
     if !cpu && q_offset == 0 && t_q == t_kv && pos_len == 2 * t_kv - 1 && zero_index == (t_kv - 1) as i32 {
         let zeros = Tensor::<B, 3>::zeros([n_heads, t_q, 1], device);
         let y = Tensor::cat(vec![zeros, bd_raw], 2)
@@ -1871,9 +1870,7 @@ impl<B: Backend> Parakeet<B> {
         {
             let xn = layer_norm_2d(x.clone(), &blk.norm_conv_w, &blk.norm_conv_b);
             let pw1 = linear_2d(xn, &blk.conv_pw1_w_t, blk.conv_pw1_b.as_ref());
-            let gate = pw1.clone().slice([0..t_q, 0..d_model]);
-            let val = pw1.slice([0..t_q, d_model..2 * d_model]);
-            let glu = gate * sigmoid(val);
+            let glu = crate::fast_ops::glu(pw1);
 
             let k_sz = self.hp.enc_conv_kernel;
             let (pad_l, pad_r) = if self.hp.enc_conv_context_left >= 0 && self.hp.enc_conv_context_right >= 0 {

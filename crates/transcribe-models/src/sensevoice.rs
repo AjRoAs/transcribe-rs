@@ -4,7 +4,7 @@
 //! with Kaldi HTK fbank + LFR + CMVN frontend, 4-token prefix embedding
 //! (language / event+emotion / ITN), sinusoidal PE, and greedy CTC decoding.
 
-use crate::fast_linear::{FastLinear, LinExt};
+use crate::fast_linear::{FastLinear, LinBiasExt};
 use transcribe_core::tensor::activation::relu;
 use transcribe_core::backend::Backend;
 use crate::conv1d;
@@ -93,7 +93,7 @@ pub(crate) fn load_sanm_block<B: Backend>(
         )));
     }
     // GGUF stores [kernel, 1, d_model] -> row-major [d_model, 1, kernel],
-    // matching Burn's conv1d depthwise weight layout [out_channels, in_per_group, kernel].
+    // matching the conv1d depthwise weight layout [out_channels, in_per_group, kernel].
     let attn_fsmn_w =
         Tensor::from_data(TensorData::new(fsmn_data, [d_model, 1, kernel]), device);
 
@@ -174,7 +174,7 @@ pub(crate) fn sanm_attention<B: Backend>(
     let head_dim = d_model / n_heads;
     let scale = 1.0f32 / (head_dim as f32).sqrt();
 
-    let qkv = x.lin(&b.attn_qkv_w_t) + b.attn_qkv_b.clone().unsqueeze::<2>();
+    let qkv = x.lin_bias(&b.attn_qkv_w_t, &b.attn_qkv_b);
     let q = qkv.clone().slice([0..t, 0..d_model]);
     let k = qkv.clone().slice([0..t, d_model..(2 * d_model)]);
     let v = qkv.slice([0..t, (2 * d_model)..(3 * d_model)]);
@@ -196,15 +196,15 @@ pub(crate) fn sanm_attention<B: Backend>(
     let vh = v.reshape([t, n_heads, head_dim]).swap_dims(0, 1); // [H, T, D_h]
 
     let o = crate::fast_ops::attention_heads(qh, kh, vh, scale); // [T, d_model]
-    let o = o.lin(&b.attn_out_w_t) + b.attn_out_b.clone().unsqueeze::<2>();
+    let o = o.lin_bias(&b.attn_out_w_t, &b.attn_out_b);
 
     o + fsmn
 }
 
 pub(crate) fn sanm_ffn<B: Backend>(x: Tensor<B, 2>, b: &SanmBlock<B>) -> Tensor<B, 2> {
-    let h = x.lin(&b.ffn_fc1_w_t) + b.ffn_fc1_b.clone().unsqueeze::<2>();
+    let h = x.lin_bias(&b.ffn_fc1_w_t, &b.ffn_fc1_b);
     let h = relu(h);
-    h.lin(&b.ffn_fc2_w_t) + b.ffn_fc2_b.clone().unsqueeze::<2>()
+    h.lin_bias(&b.ffn_fc2_w_t, &b.ffn_fc2_b)
 }
 
 pub(crate) fn sanm_block_projection<B: Backend>(
@@ -539,7 +539,7 @@ impl<B: Backend> SenseVoice<B> {
                 x = sanm_block_residual(x, blk, heads, d_model, kernel);
             }
             x = sv_layer_norm(x, &self.tp_norm_w, &self.tp_norm_b);
-            Ok(x.lin(&self.ctc_head_w_t) + self.ctc_head_b.clone().unsqueeze::<2>())
+            Ok(x.lin_bias(&self.ctc_head_w_t, &self.ctc_head_b))
         })
     }
 

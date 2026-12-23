@@ -111,8 +111,8 @@ pub(crate) fn conv2d<B: Backend>(
 }
 
 /// Transpose a row-major `[out_dim, in_dim]` weight slice into a contiguous
-/// `[in_dim, out_dim]` tensor on `device`. Avoids the per-matmul contiguous
-/// copy that `burn-ndarray` and `burn-wgpu` incur on lazy `.transpose()` views.
+/// `[in_dim, out_dim]` tensor on `device`, so that products do not have to
+/// copy a lazy transpose every time.
 pub(crate) fn tensor_from_row_major_t<B: Backend>(
     v: &[f32],
     out_dim: usize,

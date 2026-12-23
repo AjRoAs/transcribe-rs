@@ -533,7 +533,7 @@ fn run_conformer_block<B: Backend>(
     // 1. Macaron FF1
     let h = layer_norm(x.clone(), &b.norm_ff1_w, &b.norm_ff1_b, LN_EPS);
     let h = linear(silu(linear(h, &b.ff1_lin1_w, &b.ff1_lin1_b)), &b.ff1_lin2_w, &b.ff1_lin2_b);
-    let x = x + h * 0.5;
+    let x = crate::fast_ops::add_scaled(x, h, 0.5);
 
     // 2. RelPos MHSA
     let h = layer_norm(x.clone(), &b.norm_attn_w, &b.norm_attn_b, LN_EPS);
@@ -565,9 +565,7 @@ fn run_conformer_block<B: Backend>(
     // 3. Convolution module
     let h = layer_norm(x.clone(), &b.norm_conv_w, &b.norm_conv_b, LN_EPS);
     let pw1 = linear(h, &b.conv_pw1_w, &b.conv_pw1_b);
-    let gate = pw1.clone().slice([0..t, 0..d]);
-    let val = pw1.slice([0..t, d..(2 * d)]);
-    let glu = gate * sigmoid(val);
+    let glu = crate::fast_ops::glu(pw1);
     let dw_in = glu.transpose().unsqueeze::<3>();
     let pad = (conv_kernel - 1) / 2;
     let dw_opt = ConvOptions::new([1], [pad], [1], d);
@@ -579,7 +577,7 @@ fn run_conformer_block<B: Backend>(
     // 4. Macaron FF2
     let h = layer_norm(x.clone(), &b.norm_ff2_w, &b.norm_ff2_b, LN_EPS);
     let h = linear(silu(linear(h, &b.ff2_lin1_w, &b.ff2_lin1_b)), &b.ff2_lin2_w, &b.ff2_lin2_b);
-    let x = x + h * 0.5;
+    let x = crate::fast_ops::add_scaled(x, h, 0.5);
 
     // 5. Final per-block LN
     layer_norm(x, &b.norm_out_w, &b.norm_out_b, LN_EPS)

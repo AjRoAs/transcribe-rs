@@ -514,19 +514,17 @@ impl<B: Backend> SileroVad<B> {
 
         // STFT: [n_win, n_fft] @ [n_fft, 2 * n_bins] -> [n_win, 2 * n_bins]
         let spec = win_t.mm(self.stft_basis_t.clone());
-        let re = spec.clone().slice([0..n_win, 0..n_bins]);
-        let im = spec.slice([0..n_win, n_bins..2 * n_bins]);
-        let mag = (re.clone() * re + im.clone() * im).sqrt();
+        let mag = magnitude(spec, n_bins);
 
         // 4 unrolled Conv1d (k=3, pad=1) + ReLU stages
         let mut x = mag.reshape([n, t0 * n_bins]);
         for i in 0..K_NUM_ENCODER {
-            x = x.mm(self.dense_w_t[i].clone()) + self.dense_b[i].clone();
+            x = crate::fast_ops::matmul_add(x, &self.dense_w_t[i], &self.dense_b[i]);
             x = relu(x);
         }
 
         // LSTM input projection: [n, C4] @ [C4, 4H] + [1, 4H] -> [n, 4H]
-        let gates_in = x.mm(self.lstm_w_ih_t.clone()) + self.lstm_b.clone();
+        let gates_in = crate::fast_ops::matmul_add(x, &self.lstm_w_ih_t, &self.lstm_b);
         gates_in
             .into_data()
             .to_vec::<f32>()
@@ -947,6 +945,25 @@ impl<B: Backend> Session for SileroVad<B> {
     }
 }
 
+
+/// `sqrt(re^2 + im^2)` of rows that hold `n_bins` real parts and then the imaginary ones.
+fn magnitude<B: Backend>(spec: Tensor<B, 2>, n_bins: usize) -> Tensor<B, 2> {
+    let [rows, _] = spec.dims();
+    if crate::fast_linear::is_gpu_backend::<B>() {
+        let y = transcribe_core::tensor::wgsl::elementwise(
+            "magnitude",
+            &[&spec.forja()],
+            &[n_bins as u32],
+            "",
+            "let at = i + i / param(0u) * param(0u);\nlet re = a[at]; let im = a[at + param(0u)];\no[i] = sqrt(re * re + im * im);",
+            &[rows, n_bins],
+        );
+        return Tensor::from_forja(y, &spec.device());
+    }
+    let re = spec.clone().slice([0..rows, 0..n_bins]);
+    let im = spec.slice([0..rows, n_bins..2 * n_bins]);
+    (re.clone() * re + im.clone() * im).sqrt()
+}
 // ---- Unit tests -------------------------------------------------------------
 
 #[cfg(test)]

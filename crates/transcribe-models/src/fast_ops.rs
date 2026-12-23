@@ -12,7 +12,7 @@ use crate::fast_linear::{
     gemm_block_rows, gemm_block_serial, has_avx2_fma, is_cpu_backend, is_gpu_backend,
     with_host_slice, WRef, SERIAL_MAX_WORK,
 };
-use transcribe_core::tensor::wgsl::{norm_rows, Norm};
+use transcribe_core::tensor::wgsl::{self, norm_rows, Norm};
 
 /// Below this many elements the host round-trip costs more than it saves.
 const MIN_PAR_ELEMS: usize = 1 << 15;
@@ -42,9 +42,20 @@ pub(crate) fn use_fast<const D: usize, B: Backend>(x: &Tensor<B, D>) -> bool {
 }
 
 /// `x + y * s` (`s = 1`: plain `x + y`) as one parallel pass on large CPU
-/// tensors of equal shape: the same multiply and add per element as burn's
-/// two ops (residual connections, where burn adds single-threaded).
+/// tensors of equal shape: the same multiply and add per element as the
+/// two ops (residual connections).
 pub(crate) fn add_scaled<const D: usize, B: Backend>(x: Tensor<B, D>, y: Tensor<B, D>, s: f32) -> Tensor<B, D> {
+    if is_gpu_backend::<B>() && s != 1.0 && x.dims() == y.dims() {
+        let z = wgsl::elementwise(
+            "add_scaled",
+            &[&x.forja(), &y.forja()],
+            &[s.to_bits()],
+            "",
+            "o[i] = a[i] + b[i] * bitcast<f32>(param(0u));",
+            &x.dims(),
+        );
+        return Tensor::from_forja(z, &x.device());
+    }
     if !use_fast(&x) || x.dims() != y.dims() {
         return if s == 1.0 { x + y } else { x + y * s };
     }
@@ -137,10 +148,10 @@ pub(crate) enum LnScale {
     MulRecip,
 }
 
-/// ndarray's `sum` of a contiguous lane (`numeric_util::unrolled_fold`):
+/// Sum of a row with a fixed order of additions, so results do not depend on the CPU:
 /// eight partial sums combined as `(p0 + p4), (p1 + p5), ...`, then the tail.
 #[inline]
-fn ndarray_sum(mut xs: &[f32]) -> f32 {
+fn row_sum(mut xs: &[f32]) -> f32 {
     let mut acc = 0.0f32;
     let mut p = [0.0f32; 8];
     while xs.len() >= 8 {
@@ -160,15 +171,13 @@ fn ndarray_sum(mut xs: &[f32]) -> f32 {
 }
 
 /// LayerNorm over the rows of a row-major CPU tensor, computed in one pass
-/// per row with exactly the operations of the burn form the families use:
-/// `mean_dim(1)` (ndarray's unrolled lane sum, then `/ n`), `x - mean`,
+/// per row with the operations of the tensor form the families use:
+/// `mean_dim(1)`, `x - mean`,
 /// `powf_scalar(2)` (`a * a`), `mean_dim(1)`, `+ eps`, `sqrt`, `/ s` or
-/// `* s.recip()` (burn's `recip`, so its rounding), `* w`, `+ b`. Same
-/// results; burn's form makes six to eight passes over the tensor and copies
-/// a shared input first.
+/// `* s.recip()`, `* w`, `+ b`, instead of six to eight passes over the
+/// tensor. On the GPU it is one dispatch.
 ///
-/// `None` (the caller runs its burn form) off the CPU backend or when `x` is
-/// not in standard layout: ndarray sums a strided axis in another order.
+/// `None` (the caller runs its tensor form) under autodiff.
 pub(crate) fn layer_norm_rows<B: Backend>(
     x: &Tensor<B, 2>,
     w: Option<&Tensor<B, 1>>,
@@ -192,7 +201,7 @@ pub(crate) fn layer_norm_rows<B: Backend>(
     let n = d as f32;
     // Per row: centered values into `out`, the scale factor returned.
     let center = |src: &[f32], o: &mut [f32]| -> f32 {
-        let mean = ndarray_sum(src) / n;
+        let mean = row_sum(src) / n;
         for (o, &a) in o.iter_mut().zip(src) {
             *o = a - mean;
         }
@@ -269,11 +278,8 @@ pub(crate) fn layer_norm<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tens
     centered / (var + eps).sqrt() * w.clone().unsqueeze::<2>() + b.clone().unsqueeze::<2>()
 }
 
-/// Logistic sigmoid with burn's formula, `exp(-log(1 + exp(-x)))`
-/// (burn-ndarray has no override: five element-wise passes, the first of
-/// which copies a shared input), as one parallel map on large CPU tensors.
-/// Same scalar operations (`f32::exp`/`f32::ln`, as burn-ndarray's f32
-/// element ops), so the same results.
+/// Logistic sigmoid as `exp(-log(1 + exp(-x)))`, as one parallel map on large
+/// CPU tensors.
 pub(crate) fn sigmoid<const D: usize, B: Backend>(x: Tensor<B, D>) -> Tensor<B, D> {
     if !use_fast(&x) {
         return transcribe_core::tensor::activation::sigmoid(x);
@@ -281,12 +287,8 @@ pub(crate) fn sigmoid<const D: usize, B: Backend>(x: Tensor<B, D>) -> Tensor<B, 
     map_par(x, |a| (-((-a).exp() + 1.0).ln()).exp())
 }
 
-/// `x * s` as a new tensor, `x` untouched.
+/// `x * s` as a new tensor, in parallel on large CPU tensors.
 ///
-/// `x.clone() * s` on a CPU tensor that other handles still share makes
-/// burn-ndarray copy it element by element through an `IxDyn` iterator
-/// before scaling in place; this reads the storage once and writes the
-/// products in parallel (same single multiply per element).
 pub(crate) fn mul_scalar_fresh<const D: usize, B: Backend>(x: &Tensor<B, D>, s: f32) -> Tensor<B, D> {
     if use_fast(x) {
         map_par(x.clone(), move |a| a * s)
@@ -398,7 +400,7 @@ pub(crate) fn silu<const D: usize, B: Backend>(x: Tensor<B, D>) -> Tensor<B, D> 
 }
 
 /// One matrix of a batched operand: base pointer plus row/column strides
-/// (in elements), exactly as ndarray stores it.
+/// (in elements).
 #[derive(Clone, Copy)]
 struct MatRef {
     ptr: *const f32,
@@ -504,6 +506,44 @@ pub(crate) fn matmul_scaled<const D: usize, B: Backend>(a: Tensor<B, D>, b: Tens
     dims[D - 2] = m;
     dims[D - 1] = n;
     Tensor::from_data(TensorData::new(out, dims), &device)
+}
+
+/// `x @ w + b` with `b: [1, n]`; on the GPU a single pass.
+pub(crate) fn matmul_add<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 2>, b: &Tensor<B, 2>) -> Tensor<B, 2> {
+    if is_gpu_backend::<B>() {
+        return crate::gpu::matmul_bias(x, w, &b.clone().squeeze::<1>(0));
+    }
+    matmul(x, w.clone()) + b.clone()
+}
+
+/// Gated linear unit over the columns: `[T, 2d]` to `left * sigmoid(right)`.
+pub(crate) fn glu<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
+    let [t, cols] = x.dims();
+    let d = cols / 2;
+    if is_gpu_backend::<B>() {
+        let body = "let at = i + i / param(0u) * param(0u);\no[i] = a[at] / (1.0 + exp(-a[at + param(0u)]));";
+        let y = wgsl::elementwise("glu", &[&x.forja()], &[d as u32], "", body, &[t, d]);
+        return Tensor::from_forja(y, &x.device());
+    }
+    x.clone().slice([0..t, 0..d]) * sigmoid(x.slice([0..t, d..2 * d]))
+}
+
+/// `relu(x) * scale + shift` with `scale`, `shift: [1, n]` (an inference
+/// BatchNorm after its activation); on the GPU a single pass.
+pub(crate) fn relu_affine<B: Backend>(x: Tensor<B, 2>, scale: &Tensor<B, 2>, shift: &Tensor<B, 2>) -> Tensor<B, 2> {
+    if is_gpu_backend::<B>() {
+        let [m, n] = x.dims();
+        let y = wgsl::elementwise(
+            "relu_affine",
+            &[&x.forja(), &scale.forja(), &shift.forja()],
+            &[n as u32],
+            "",
+            "let j = i % param(0u);\no[i] = max(a[i], 0.0) * b[j] + c[j];",
+            &[m, n],
+        );
+        return Tensor::from_forja(y, &x.device());
+    }
+    transcribe_core::tensor::activation::relu(x) * scale.clone() + shift.clone()
 }
 
 /// Shaw relative-position shift for block attention: from
@@ -849,8 +889,8 @@ impl<const D: usize, B: Backend> Mm for Tensor<B, D> {
     }
 }
 
-/// Multiply-adds above which a dense convolution leaves the GPU. cubecl runs
-/// a convolution as one direct-loop dispatch; at this size a single dispatch
+/// Multiply-adds above which a dense convolution leaves the GPU. As
+/// one dispatch, a convolution of this size
 /// ran long enough on RADV for the driver to reset the device (Qwen3-ASR's
 /// 480->480 3x3 stem is ~18e9). The host GEMM path has no such limit.
 const GPU_HOST_CONV_MADS: usize = 1 << 31;
@@ -871,10 +911,10 @@ pub(crate) fn conv_fast_path<B: Backend>(
     }
     let work = out_positions * o * c * kh * kw;
     if is_cpu_backend::<B>() {
-        // Narrow patches (e.g. a 3x3 stem over one channel) stay faster in burn's direct loop.
+        // Narrow patches (e.g. a 3x3 stem over one channel) stay faster in the direct loop.
         c * kh * kw >= 32 && work >= (1 << 20)
     } else {
-        // Narrow-patch stems (one input channel) crawl in cubecl's direct
+        // Narrow-patch stems (one input channel) crawl in a direct GPU
         // kernel: 48 ms for a 1->256 3x3 stride-2 stem over 1056x80, against
         // a few ms on the host including the upload of the result.
         work >= GPU_HOST_CONV_MADS
@@ -883,7 +923,7 @@ pub(crate) fn conv_fast_path<B: Backend>(
 }
 
 /// Whether GPU convolutions may be rewritten (narrow stems on the host,
-/// pointwise convs as matmul). `TRANSCRIBE_GPU_CONV=direct` keeps cubecl's
+/// pointwise convs as matmul). `TRANSCRIBE_GPU_CONV=direct` keeps the
 /// direct kernel for A/B runs.
 pub(crate) fn gpu_conv_rewrites() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1108,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn activations_match_burn() {
+    fn activations_match_tensor_ops() {
         let x = t([4, 96, 128], 1);
         assert!(use_fast(&x));
         assert!(max_diff(softmax(x.clone(), 2), transcribe_core::tensor::activation::softmax(x.clone(), 2)) < 1e-6);
@@ -1117,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn matmul_matches_burn() {
+    fn matmul_matches_tensor_ops() {
         // 2-D, with a lazily transposed right operand.
         let a = t([37, 64], 11);
         let b = t([50, 64], 12);
@@ -1203,10 +1243,10 @@ mod tests {
         assert!(d < 1e-3, "stem max diff {d}");
     }
 
-    /// Needs a GPU adapter: `cargo test -- --ignored gpu_matmul_matches_burn`.
+    /// Needs a GPU adapter: `cargo test -- --ignored gpu_matmul_matches_tensor_ops`.
     #[test]
     #[ignore]
-    fn gpu_matmul_matches_burn() {
+    fn gpu_matmul_matches_tensor_ops() {
         use transcribe_core::backend::Gpu;
         transcribe_core::backend::init_gpu().unwrap();
         let dev = Default::default();
@@ -1231,7 +1271,7 @@ mod tests {
         assert!(diff(matmul(q.clone(), e.clone()), q.matmul(e)) < 1e-3);
         let (e, q) = (g(t([1, 1, 39, 16], 67), &dev), g(t([3, 4, 16, 35], 68), &dev));
         assert!(diff(matmul(e.clone(), q.clone()), e.matmul(q)) < 1e-3);
-        // Few rows: delegated to burn.
+        // Few rows.
         let (a, b) = (g(t([3, 20], 69), &dev), g(t([20, 50], 70), &dev));
         assert!(diff(matmul(a.clone(), b.clone()), a.matmul(b)) < 1e-3);
     }
@@ -1332,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn conv_matches_burn() {
+    fn conv_matches_tensor_ops() {
         // conv2d: batch 2, stride 2, asymmetric kernel/padding.
         let x = t([2, 5, 19, 23], 2);
         let w = t([7, 5, 3, 2], 3);

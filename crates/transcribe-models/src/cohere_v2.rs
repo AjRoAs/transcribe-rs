@@ -13,7 +13,6 @@ use crate::fast_ops::Mm;
 use std::collections::{BinaryHeap, HashMap};
 use std::time::Instant;
 
-use crate::fast_ops::sigmoid;
 use crate::fast_ops::{gelu, silu, softmax};
 use transcribe_core::backend::Backend;
 use transcribe_core::backend::Cpu;
@@ -1623,9 +1622,7 @@ fn run_encoder<B: Backend, D: Backend>(
             {
                 let h = rms_norm_2d(x.clone(), &b.norm_conv_w, hp.enc_rms_eps);
                 let h = b.conv_pw1.forward(h);
-                let ca = h.clone().slice([0..t_full, 0..d]);
-                let cb = h.slice([0..t_full, d..(2 * d)]);
-                let mut c_act = ca * sigmoid(cb);
+                let mut c_act = crate::fast_ops::glu(h);
                 if let Some(ref cm) = conv_mask {
                     c_act = c_act * cm.clone();
                 }

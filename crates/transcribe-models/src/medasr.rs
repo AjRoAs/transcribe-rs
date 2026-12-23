@@ -8,7 +8,6 @@
 
 use crate::fast_linear::{FastLinear, LinExt};
 use transcribe_core::tensor::activation::relu;
-use crate::fast_ops::sigmoid;
 use crate::fast_ops::silu;
 use transcribe_core::backend::Backend;
 use crate::conv1d;
@@ -525,9 +524,7 @@ impl<B: Backend> MedAsr<B> {
         // Conv module (GLU + asymmetric-pad depthwise conv + fused BN + SiLU + pw2)
         let y = lasr_layer_norm(x.clone(), &b.norm_conv_w, eps);
         let pw1 = y.lin(&b.conv_pw1_t); // [T, 2*d]
-        let a = pw1.clone().slice([0..t, 0..d]);
-        let g = sigmoid(pw1.slice([0..t, d..2 * d]));
-        let gated = (a * g).transpose().unsqueeze_dim::<3>(0); // [1, d, T]
+        let gated = crate::fast_ops::glu(pw1).transpose().unsqueeze_dim::<3>(0); // [1, d, T]
 
         let k_sz = self.hp.enc_conv_kernel;
         let pad_l = (k_sz - 1) / 2;

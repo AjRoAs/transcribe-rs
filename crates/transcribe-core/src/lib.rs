@@ -3,7 +3,7 @@
 //! Modules:
 //! - [`gguf`]: pure-Rust GGUF reader + dequantization (f32/f16/bf16/Q*_0/
 //!   Q8_*/Q*_K) mirroring ggml-quants.c.
-//! - [`backend`]: CPU (ndarray) and GPU (wgpu → Vulkan/Metal/DX12) selection.
+//! - [`backend`]: CPU and GPU (Vulkan, Metal) selection, over forja.
 //! - [`audio`]: symphonia-based decoding to 16 kHz mono f32.
 //! - [`fbank`]: log-mel frontends (NeMo/Whisper/Voxtral/SpeechBrain configs
 //!   + Kaldi fbank with LFR/CMVN).

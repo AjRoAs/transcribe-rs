@@ -160,6 +160,15 @@ mod tests {
     }
 }
 
+/// Limits the freed tensors that forja keeps for reuse to
+/// `TRANSCRIBE_TENSOR_CACHE_MB` (default 0): with the allocator tuned as
+/// [`tune_allocator`] does, the heap already keeps them, and long clips would
+/// hold their largest activations twice.
+fn set_tensor_cache() {
+    let mb = std::env::var("TRANSCRIBE_TENSOR_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    forja::set_cpu_cache(mb << 20);
+}
+
 /// Keep glibc from handing freed heap back to the kernel between ops.
 ///
 /// Inference allocates and frees multi-megabyte temporaries on every tensor
@@ -174,6 +183,7 @@ mod tests {
 /// Called once from model loading. `TRANSCRIBE_MALLOC=default` leaves the
 /// allocator untouched; no-op on non-glibc targets.
 pub fn tune_allocator() {
+    set_tensor_cache();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         use std::sync::Once;

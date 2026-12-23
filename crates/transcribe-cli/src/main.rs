@@ -29,7 +29,7 @@ struct Cli {
     #[arg(short, long, global = true)]
     model: Option<PathBuf>,
 
-    /// Run on GPU (wgpu: Vulkan/Metal/DX12). Default: GPU if present.
+    /// Run on GPU (Vulkan, Metal). Default: GPU if present.
     #[arg(long, global = true)]
     gpu: bool,
 

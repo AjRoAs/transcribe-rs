@@ -8,7 +8,6 @@ use std::time::Instant;
 use crate::fast_linear::FastLinear;
 use crate::fast_ops::Mm;
 use transcribe_core::tensor::activation::relu;
-use crate::fast_ops::sigmoid;
 use crate::fast_ops::{silu, softmax};
 use transcribe_core::backend::Backend;
 use transcribe_core::backend::Cpu;
@@ -125,11 +124,7 @@ fn linear_2d<B: Backend>(
     w: &FastLinear<B>,
     bias: Option<&Tensor<B, 1>>,
 ) -> Tensor<B, 2> {
-    let y = w.forward(x);
-    match bias {
-        Some(b) => y + b.clone().unsqueeze_dim::<2>(0),
-        None => y,
-    }
+    w.forward_bias(x, bias)
 }
 
 pub(crate) fn drop_nemo_padding_frame(
@@ -468,7 +463,7 @@ impl<B: Backend> ConformerBlock<B> {
         let ff1_in = layer_norm_2d(x.clone(), &self.norm_ff1_w, &self.norm_ff1_b, K_LAYER_NORM_EPS);
         let ff1 = silu(linear_2d(ff1_in, &self.ff1_lin1_w_t, Some(&self.ff1_lin1_b)));
         let ff1 = linear_2d(ff1, &self.ff1_lin2_w_t, Some(&self.ff1_lin2_b));
-        let x = x + ff1 * 0.5;
+        let x = crate::fast_ops::add_scaled(x, ff1, 0.5);
 
         // 2. Rel-pos MHSA
         let attn_in = layer_norm_2d(x.clone(), &self.norm_attn_w, &self.norm_attn_b, K_LAYER_NORM_EPS);
@@ -499,9 +494,7 @@ impl<B: Backend> ConformerBlock<B> {
         // 3. Conv module: LN -> pw1 -> GLU -> dw -> fused BN -> SiLU -> pw2
         let conv_in = layer_norm_2d(x.clone(), &self.norm_conv_w, &self.norm_conv_b, K_LAYER_NORM_EPS);
         let pw1 = linear_2d(conv_in, &self.conv_pw1_w_t, Some(&self.conv_pw1_b)); // [T, 2*d]
-        let gate = pw1.clone().slice([0..t, 0..d]);
-        let val = pw1.slice([0..t, d..(2 * d)]);
-        let glu = gate * sigmoid(val); // [T, d]
+        let glu = crate::fast_ops::glu(pw1); // [T, d]
 
         let dw_in = glu.transpose().unsqueeze_dim::<3>(0); // [1, d, T]
         let pad = (self.conv_kernel - 1) / 2;
@@ -518,7 +511,7 @@ impl<B: Backend> ConformerBlock<B> {
         let ff2_in = layer_norm_2d(x.clone(), &self.norm_ff2_w, &self.norm_ff2_b, K_LAYER_NORM_EPS);
         let ff2 = silu(linear_2d(ff2_in, &self.ff2_lin1_w_t, Some(&self.ff2_lin1_b)));
         let ff2 = linear_2d(ff2, &self.ff2_lin2_w_t, Some(&self.ff2_lin2_b));
-        let x = x + ff2 * 0.5;
+        let x = crate::fast_ops::add_scaled(x, ff2, 0.5);
 
         // 5. Final block LN
         layer_norm_2d(x, &self.norm_out_w, &self.norm_out_b, K_LAYER_NORM_EPS)

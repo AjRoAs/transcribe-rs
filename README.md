@@ -1,10 +1,10 @@
 # transcribe-rs
 
-Pure-Rust port of [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp): GGUF speech-to-text, VAD, diarization, language ID, and turn detection on CPU (`NdArray`) and GPU (`wgpu` — Vulkan / Metal / DX12) using Burn 0.18.
+Pure-Rust port of [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp): GGUF speech-to-text, VAD, diarization, language ID, and turn detection on CPU and GPU (Vulkan / Metal) over [forja](../forja), our pure-Rust tensor library.
 
 ## Workspace
 
-- `crates/transcribe-core` — GGUF reader & dequantizer (F32/F16/BF16, Q4–Q6_K), audio decoding (`symphonia`), mel/Kaldi frontends, tokenizers, CPU/GPU backend selection, `Session` / `StreamSession` traits.
+- `crates/transcribe-core` — tensors (`tensor`: typed rank and backend, lazy views, over forja), GGUF reader & dequantizer (F32/F16/BF16, Q4–Q6_K), audio decoding (`symphonia`), mel/Kaldi frontends, tokenizers, CPU/GPU backend selection, `Session` / `StreamSession` traits.
 - `crates/transcribe-models` — All 25 model families plus `wav2vec2` (Hugging Face `Wav2Vec2ForCTC`; convert with `scripts/convert-wav2vec2.py`) and `omniasr` (Meta omniASR-LLM; `scripts/convert-omniasr.py`): (`whisper`, `parakeet`, `moonshine`, `moonshine_streaming`, `voxtral`, `voxtral_realtime`, `canary`, `canary_qwen`, `qwen3_asr`, `cohere`, `cohere_v2`, `granite`, `granite_nar`, `granite5_ctc`, `sensevoice`, `funasr_nano`, `gigaam`, `medasr`, `sava`, `sortformer`, `moss`, `nemotron3_diar`, `ecapa_tdnn`, `silero_vad`, `smart_turn`). See [docs/ASR-FAMILIES.md](docs/ASR-FAMILIES.md) for the full capability matrix, [docs/COMPARISON.md](docs/COMPARISON.md) for the side-by-side state vs transcribe.cpp, and [docs/TECHNICAL-DEBT.md](docs/TECHNICAL-DEBT.md) for tracked implementation gaps.
 - `crates/transcribe-cli` — `transcribe` binary (`asr`, `stream`, `vad`, `diarize`, `langid`, `turn`, `devices`).
 - `crates/transcribe-tools` — `transcribe-bench`, `transcribe-quantize` (reference per-tensor policy) and `transcribe-lora` (create, inspect, convert, merge, train adapters).
@@ -100,7 +100,7 @@ Measured on CPU against the `transformers` fp32 oracles (`scripts/verify/cmp.py`
 
 ## Performance
 
-CPU: `gemm` crate matmul, host linears with Rayon and AVX2 / AVX-512 VNNI integer kernels for every quant type the presets emit (`Q4_0/1`, `Q5_0/1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`; F16 kept as is), GGUF pages released once a tensor is converted, fused attention, decoders on the host. GPU (wgpu / Vulkan): custom WGSL matmul (`gpu_mm.rs`, packed-F16 `FastLinear::DeviceF16` enabled by default; `TRANSCRIBE_GPU_F16=0` to disable), fused attention kernel, conv rewrites, decoders on the host. Both match transcribe.cpp's text on the tested clips. Numbers vary with the machine; measure with `transcribe-bench`. A/B switches and internals: `CONTEXT-PARAFAMIGLIAS.md`.
+CPU: `gemm` crate matmul, host linears with Rayon and AVX2 / AVX-512 VNNI integer kernels for every quant type the presets emit (`Q4_0/1`, `Q5_0/1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`; F16 kept as is), GGUF pages released once a tensor is converted, fused attention, decoders on the host. GPU (Vulkan / Metal): custom WGSL products with the bias in the same pass (`gpu.rs`, packed-F16 `FastLinear::DeviceF16` enabled by default; `TRANSCRIBE_GPU_F16=0` to disable), fused attention kernel, conv rewrites, decoders on the host. Both match transcribe.cpp's text on the tested clips. Numbers vary with the machine; measure with `transcribe-bench`. A/B switches and internals: `CONTEXT-PARAFAMIGLIAS.md`.
 
 ### CPU benchmark: `transcribe-rs` vs `transcribe.cpp` (`jfk.wav`, 11.0 s, 20-thread Ryzen)
 
@@ -149,7 +149,7 @@ Non-ASR (`transcribe <subcmd> --cpu` vs `transcribe-cli --backend cpu`, wall tim
 Notes:
 - Rust beats C++ on `cohere-transcribe-2.0` (`BF16`, 0.89x time / 4.3 GB vs 11.8 GB RSS), `cohere-transcribe-2.0-nano` (`BF16`, 0.91x / 1.1 GB vs 2.8 GB), `SenseVoiceSmall` (0.96x), `voxtral-q4` (0.98x), `silero-vad` and `smart-turn`, and stays within 1.08x–1.35x on `odesa-1-mini` (`Q8_0`/`F16`), `musci-asr-1.7b`, `Qwen3-ASR-0.6B`, `whisper-tiny`, `moonshine` and `TranscribePsy2-0.6B` (`F32`). RSS is now at or below C++ on the `qwen3_asr` family (`Q8_0` 2.4 vs 2.6 GB, `F16` 4.1 vs 4.3 GB).
 - Quantized models run on native integer kernels (`Q5_K`/`Q6_K`/`Q8_0` used to be widened to F16 at load): `odesa-1-mini` `Q5_K_M` went from 4.41 s / 6.1 GB to 1.98 s / 2.5 GB, `Q8_0` from 4.18 s / 6.6 GB to 2.41 s / 2.4 GB, `voxtral-q4` from 6.43 s / 7.8 GB to 5.91 s / 4.9 GB. Activation sums for the block offsets follow ggml's `bsums`, so outputs match transcribe.cpp more closely than the old widened path (e.g. `odesa-1-mini` `Q4_K_M`). `TRANSCRIBE_QUANT_EXACT=1` restores the exact f32 path.
-- The largest remaining gaps (`gigaam`, `parakeet`/`TranscribePsy2`, `canary`, `sortformer`) are conformer encoders still built on burn's `load_linear_t` instead of `FastLinear`.
+- The largest remaining gaps (`gigaam`, `parakeet`/`TranscribePsy2`, `canary`, `sortformer`) are conformer encoders.
 
 ### GPU benchmark (`wgpu` / Vulkan vs `transcribe.cpp`)
 

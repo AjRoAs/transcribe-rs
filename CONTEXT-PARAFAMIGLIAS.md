@@ -1,6 +1,6 @@
 # transcribe-rs — contexto para portar una familia
 
-Port de `transcribe.cpp` (C++ → Rust puro, burn 0.18). El workspace vive en
+Port de `transcribe.cpp` (C++ → Rust puro, tensores de forja). El workspace vive en
 `~/proyectos/transcribe-rs`; el C++ original en `/tmp/transcribe.cpp`.
 
 ## Tu tarea
@@ -78,8 +78,13 @@ Reglas:
   Instruct,Prefix}` (declara en `supports()` lo que tu familia honra: la CLI
   avisa o falla según eso),
   `stamp_result(f, n_tokens)`.
-- `src/backend.rs`: `Cpu = NdArray<f32>`, `Gpu = Wgpu<f32,i32>`,
+- `src/backend.rs`: trait `Backend` y sus tipos `Cpu`, `Gpu`, `Autodiff<B>`;
+  `B::Host` es el backend de los decoders autoregresivos (siempre CPU);
   `BackendKind`, `list_devices`, `pick_backend`.
+- `src/tensor/`: `Tensor<B, D>` sobre forja. `permute`, `slice`, `transpose`...
+  solo cambian strides (menos en `Autodiff`); `host()` da el slice y los
+  strides en CPU, `forja()` el tensor de forja, `to_host()` lo baja de la GPU.
+  `tensor::wgsl` lanza kernels WGSL propios (`elementwise`, `norm_rows`).
 - `src/fbank.rs`: frontends mel (NeMo/Whisper/Voxtral/SpeechBrain) y fbank
   Kaldi ya portados — usa lo que exista ahí, no re-implementes.
 - `src/tokenizer.rs`: BPE byte-level, SentencePiece, charwise; pretokenizers
@@ -94,11 +99,11 @@ Reglas:
   entre pasos y devolver resultados parciales con `partial(..)`; si la familia
   es autoregresiva, implementa `run_batch` en lockstep.
 
-## Pitfalls conocidos (burn 0.18 / wgpu / port)
-- `Backend` es `burn::tensor::backend::Backend` (no `burn::backend::Backend`).
-- `Wgpu` es alias `Fusion<..>` sin `default_device()`; usa `Default::default()`.
-  `Tensor::matmul` consume self (clona). Lee datos con `.to_data()`.
-- `wgpu` no se reexporta: si enumeras adapters usa el crate `wgpu = "25"`.
+## Pitfalls conocidos
+- En GPU cada operación es un dispatch: no hay fusión automática. Una cadena
+  de operaciones elemento a elemento en un bucle caliente merece un kernel
+  (`gpu.rs`, `tensor::wgsl`). Un decoder token a token en GPU sale 5-10x más
+  lento que en CPU: usa `B::Host`.
 - Constructores genéricos en el registry necesitan `Family::<B>::load(..)`.
 - Regex con lookahead (`\s+(?!\S)`) necesita `fancy-regex`; `regex` la rechaza.
 - FFT con threads: cada thread su chunk de salida (`iter_mut().zip(ranges)`
@@ -111,10 +116,8 @@ Reglas:
   packets; `SignalSpec` usa `rate`/`channels`.
 - Piping de cargo por grep/tail esconde el exit status: lee las líneas
   `test result:`.
-- Release builds de burn+wgpu pueden pasar 600s: usa `cargo check`/debug y
-  background si hace falta.
-- KV cache: los decoders autoregresivos llevan cache por capas; en burn 0.18
-  con NdArray/Wgpu usa `Tensor` apilado `[layers, ...]` o cache por paso —
+- KV cache: los decoders autoregresivos llevan cache por capas;
+  usa `Tensor` apilado `[layers, ...]` o cache por paso —
   mira cómo lo hace el C++ (`decoder.cpp`) y elige lo más simple que funcione
   en ambos backends. Rendimiento > corrección aquí.
 
@@ -143,18 +146,17 @@ struct.
   (`madvise(MADV_DONTNEED)`) una vez convertido: el RSS no carga el archivo
   entero además de la copia.
 - `fast_ops.rs`: `matmul`, `mm`/`mm_scaled`, `softmax`, `gelu`, `attention_heads`
-  (atención fusionada), `conv2d_host`; `gpu_mm.rs`: matmul WGSL propio como
-  operación de fusión. Los decoders autoregresivos corren en host aunque el
-  encoder vaya en GPU (`host_vec`, `with_host_array`).
-- Variables de entorno de A/B: `TRANSCRIBE_GPU_MM=burn`, `TRANSCRIBE_NO_AVX512`,
-  `TRANSCRIBE_TIMINGS=1`, `TRANSCRIBE_GPU_MEMORY=subslices`,
+  (atención fusionada), `conv2d_host`; `gpu.rs`: productos (con sesgo) y
+  atención en WGSL. Los decoders autoregresivos corren en host aunque el
+  encoder vaya en GPU (`host_vec`, `with_host_slice`).
+- Variables de entorno de A/B: `TRANSCRIBE_NO_AVX512`,
+  `TRANSCRIBE_TIMINGS=1`, `TRANSCRIBE_TENSOR_CACHE_MB=512`,
   `TRANSCRIBE_GPU_CONV=direct`, `TRANSCRIBE_ATTENTION=split`,
   `TRANSCRIBE_MALLOC=default`, `TRANSCRIBE_QUANT_EXACT=1` (alias
   `TRANSCRIBE_Q4_EXACT`: todo peso cuantizado en f32, sin activaciones
   enteras: coincide con la ruta GPU), `TRANSCRIBE_QUANT_WIDEN=q6_k,q8_0`
   (solo esos tipos a f16; bisecta qué kernel mueve un resultado),
-  `TRANSCRIBE_KEEP_MAPPED=1` (no liberar páginas del mmap),
-  `CUBECL_WGPU_MAX_TASKS`.
+  `TRANSCRIBE_KEEP_MAPPED=1` (no liberar páginas del mmap).
 - Verificación: compara siempre contra el binario release de transcribe.cpp en
   clips cortos Y largos (>30 s); `product-names.wav`, `death.wav`,
   `cj-swimming-drop.wav` destaparon bugs que los clips cortos no.

@@ -1444,6 +1444,18 @@ impl<B: Backend, const D: usize> LinExt<B> for Tensor<B, D> {
     }
 }
 
+/// `x.lin_bias(&w, &b)`: [`FastLinear::forward_bias`] in method-chain position.
+pub(crate) trait LinBiasExt<B: Backend> {
+    fn lin_bias(self, w: &FastLinear<B>, b: &Tensor<B, 1>) -> Self;
+}
+
+impl<B: Backend> LinBiasExt<B> for Tensor<B, 2> {
+    #[inline]
+    fn lin_bias(self, w: &FastLinear<B>, b: &Tensor<B, 1>) -> Self {
+        w.forward_bias(self, Some(b))
+    }
+}
+
 /// Inference-time LoRA beside a host weight: `y += (x @ a^T) @ b^T` with
 /// `a: [rank, in]` and `b: [out, rank]` (scale and strength folded into `b`).
 /// Several adapters on one weight stack into one pair of summed rank.
@@ -1702,7 +1714,11 @@ impl<B: Backend> FastLinear<B> {
                 return Tensor::from_data(TensorData::new(y, [m, *out_dim]), &device);
             }
         }
-        self.forward(x) + extra.clone().unsqueeze::<2>()
+        match self {
+            Self::Device { w_t, bias: None, lora: None } if is_gpu_backend::<B>() => crate::gpu::matmul_bias(x, w_t, extra),
+            Self::DeviceF16 { w_t_f16, out_dim, bias: None, lora: None, .. } => crate::gpu::matmul_f16(x, w_t_f16, *out_dim, Some(extra)),
+            _ => self.forward(x) + extra.clone().unsqueeze::<2>(),
+        }
     }
 
     /// Forward `x: [m, in_dim]` -> `[m, out_dim]`.

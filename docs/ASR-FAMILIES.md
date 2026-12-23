@@ -1,6 +1,6 @@
 # Supported ASR Families & Capabilities
 
-All 20 ASR families run on CPU (`NdArray` + AVX2/AVX-512) and GPU (`wgpu` Vulkan/Metal/DX12), load quantized GGUF weights, apply LoRA adapters at inference (`--lora`, unmerged on quantized/half weights), and support windowed streaming (`Streamer` / LocalAgreement-2) when native streaming is unavailable.
+All 20 ASR families run on CPU (AVX2/AVX-512) and GPU (Vulkan/Metal), load quantized GGUF weights, apply LoRA adapters at inference (`--lora`, unmerged on quantized/half weights), and support windowed streaming (`Streamer` / LocalAgreement-2) when native streaming is unavailable.
 
 ## ASR Capability Matrix
 

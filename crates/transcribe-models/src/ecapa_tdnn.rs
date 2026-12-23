@@ -411,6 +411,8 @@ struct TdnnLayer<B: Backend> {
 struct Res2Sub<B: Backend> {
     /// `K` tap matrices, each `[c_chunk, c_chunk]` (transposed from ggml tap-major `ne = [c, c, K]`).
     w_taps: Vec<Tensor<B, 2>>,
+    /// The taps one below the other, `[K * c_chunk, c_chunk]`, for a single GPU product.
+    w_all: Tensor<B, 2>,
     /// `[1, c_chunk]`.
     b: Tensor<B, 2>,
     bn: BnAffine<B>,
@@ -444,6 +446,8 @@ struct EcapaWeights<B: Backend> {
 
     // Multi-layer feature aggregation (3C -> 3C split into three C -> Cm blocks).
     mfa_w: [Tensor<B, 2>; K_NUM_SE_BLOCKS],
+    /// `mfa_w` one below the other, for a single GPU product.
+    mfa_all: Tensor<B, 2>,
     mfa_b: Tensor<B, 2>,
     mfa_bn: BnAffine<B>,
 
@@ -587,7 +591,7 @@ fn load_res2_sub<B: Backend>(
     let w_taps = load_conv_taps(gguf, &format!("{prefix}.conv.weight"), c, c, k, device)?;
     let b = load_vec_1x(gguf, &format!("{prefix}.conv.bias"), c, device)?;
     let bn = load_bn(gguf, prefix, c, device)?;
-    Ok(Res2Sub { w_taps, b, bn })
+    Ok(Res2Sub { w_all: Tensor::cat(w_taps.clone(), 0), w_taps, b, bn })
 }
 
 fn load_se<B: Backend>(
@@ -672,6 +676,7 @@ impl<B: Backend> EcapaWeights<B> {
             blk0_b,
             blk0_bn,
             blocks,
+            mfa_all: Tensor::cat(mfa_w.to_vec(), 0),
             mfa_w,
             mfa_b,
             mfa_bn,
@@ -771,29 +776,36 @@ fn masked_softmax(logits: &[f32], mask: &[bool]) -> Vec<f32> {
     out
 }
 
-// ---- Burn graph ops (activations are `[T, C]` or `[1, C]`) ------------------
+// ---- Graph ops (activations are `[T, C]` or `[1, C]`) ------------------
 
 fn linear<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 2>, b: &Tensor<B, 2>) -> Tensor<B, 2> {
-    x.mm(w.clone()) + b.clone()
+    crate::fast_ops::matmul_add(x, w, b)
 }
 
-fn bn_affine<B: Backend>(x: Tensor<B, 2>, bn: &BnAffine<B>) -> Tensor<B, 2> {
-    x * bn.scale.clone() + bn.shift.clone()
+/// Activation and its BatchNorm.
+fn relu_bn<B: Backend>(x: Tensor<B, 2>, bn: &BnAffine<B>) -> Tensor<B, 2> {
+    crate::fast_ops::relu_affine(x, &bn.scale, &bn.shift)
 }
 
 fn tdnn_1x1<B: Backend>(x: Tensor<B, 2>, l: &TdnnLayer<B>) -> Tensor<B, 2> {
-    let y = relu(linear(x, &l.w, &l.b));
-    bn_affine(y, &l.bn)
+    relu_bn(linear(x, &l.w, &l.b), &l.bn)
 }
 
 fn conv_taps<B: Backend>(
     xpad: &Tensor<B, 2>,
-    w_taps: &[Tensor<B, 2>],
-    b: &Tensor<B, 2>,
+    sub: &Res2Sub<B>,
     dilation: usize,
     t: usize,
 ) -> Tensor<B, 2> {
-    let ic = xpad.dims()[1];
+    let (w_taps, b) = (&sub.w_taps, &sub.b);
+    let [rows, ic] = xpad.dims();
+    if crate::fast_linear::is_gpu_backend::<B>() && w_taps.len() > 1 {
+        // One product over `[t, K * ic]` windows instead of one per tap.
+        let k = w_taps.len();
+        assert!((k - 1) * dilation + t <= rows, "taps leave the padded input");
+        let windows = xpad.forja().as_strided(&[t, k, ic], &[ic, dilation * ic, 1], 0).reshape(&[t, k * ic]);
+        return crate::fast_ops::matmul_add(Tensor::from_forja(windows, &xpad.device()), &sub.w_all, b);
+    }
     let mut acc: Option<Tensor<B, 2>> = None;
     for (k, wk) in w_taps.iter().enumerate() {
         let start = k * dilation;
@@ -813,8 +825,7 @@ fn tdnn_conv<B: Backend>(
     dilation: usize,
     t: usize,
 ) -> Tensor<B, 2> {
-    let y = relu(conv_taps(xpad, &sub.w_taps, &sub.b, dilation, t));
-    bn_affine(y, &sub.bn)
+    relu_bn(conv_taps(xpad, sub, dilation, t), &sub.bn)
 }
 
 /// SpeechBrain Res2NetBlock with scale S = 8 over chunks `x0..x7` of width `C / S`:
@@ -921,7 +932,7 @@ impl<B: Backend> EcapaTdnn<B> {
             Tensor::from_data(TensorData::new(im2col, [t, cols0]), &self.device);
 
         // Stage 0: TDNNBlock n_mels -> C
-        let mut x = bn_affine(relu(linear(blk0_in, &w.blk0_w_im2col, &w.blk0_b)), &w.blk0_bn);
+        let mut x = relu_bn(linear(blk0_in, &w.blk0_w_im2col, &w.blk0_b), &w.blk0_bn);
 
         // Stages 1..=3: SERes2Net
         let chunk = hp.c_chunk();
@@ -945,11 +956,15 @@ impl<B: Backend> EcapaTdnn<B> {
         }
 
         // MFA: 1x1 over concat(blk.1..3), split into three C -> Cm blocks
-        let m = blk_out[0].clone().mm(w.mfa_w[0].clone())
-            + blk_out[1].clone().mm(w.mfa_w[1].clone())
-            + blk_out[2].clone().mm(w.mfa_w[2].clone())
-            + w.mfa_b.clone();
-        let m = bn_affine(relu(m), &w.mfa_bn); // [T, Cm]
+        let m = if crate::fast_linear::is_gpu_backend::<B>() {
+            crate::fast_ops::matmul_add(Tensor::cat(blk_out, 1), &w.mfa_all, &w.mfa_b)
+        } else {
+            blk_out[0].clone().mm(w.mfa_w[0].clone())
+                + blk_out[1].clone().mm(w.mfa_w[1].clone())
+                + blk_out[2].clone().mm(w.mfa_w[2].clone())
+                + w.mfa_b.clone()
+        };
+        let m = relu_bn(m, &w.mfa_bn); // [T, Cm]
 
         // Attentive statistics pooling
         // Uniform mean / biased std over T, std clamped at asp_eps.
@@ -963,7 +978,7 @@ impl<B: Backend> EcapaTdnn<B> {
             + sd.mm(w.asp_ws.clone())
             + w.asp_b.clone(); // [1, att]
         let a = m.mm(w.asp_wx.clone()) + cvec; // [T, att]
-        let a = bn_affine(relu(a), &w.asp_bn).tanh(); // [T, att]
+        let a = relu_bn(a, &w.asp_bn).tanh(); // [T, att]
 
         let al = linear(a, &w.asp_attn_w, &w.asp_attn_b); // [T, Cm]
         let attn = softmax(al, 0); // softmax over T, shape [T, Cm]
@@ -1182,6 +1197,7 @@ mod tests {
                     w_taps.push(det_tensor(chunk, chunk, base_seed + 4 + j * 3 + tap, &device));
                 }
                 res2.push(Res2Sub {
+                    w_all: Tensor::cat(w_taps.clone(), 0),
                     w_taps,
                     b: det_tensor(1, chunk, base_seed + 40 + j, &device),
                     bn: det_bn(chunk, base_seed + 50 + j, &device),
@@ -1256,6 +1272,7 @@ mod tests {
                 blk0_b,
                 blk0_bn,
                 blocks,
+                mfa_all: Tensor::cat(mfa_w.to_vec(), 0),
                 mfa_w,
                 mfa_b,
                 mfa_bn,

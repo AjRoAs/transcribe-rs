@@ -9,7 +9,6 @@
 use crate::fast_ops::Mm;
 use std::time::Instant;
 
-use crate::fast_ops::sigmoid;
 use crate::fast_ops::{gelu, silu, softmax};
 use transcribe_core::backend::Backend;
 use crate::conv1d;
@@ -312,7 +311,7 @@ impl<B: Backend> EncBlock<B> {
         device: &B::Device,
     ) -> Tensor<B, 2> {
         let y = self.ff1_down.forward_2d(silu(self.ff1_up.forward_2d(self.norm_ff1.forward_2d(x.clone()))));
-        let x = x + y * 0.5;
+        let x = crate::fast_ops::add_scaled(x, y, 0.5);
 
         let [t_enc, d_model] = x.dims();
         let ctx = hp.enc_context_size;
@@ -349,7 +348,7 @@ impl<B: Backend> EncBlock<B> {
         let conv_inner = hp.enc_hidden * hp.enc_conv_expansion;
         let padding = (hp.enc_conv_kernel_size - 1) / 2;
         let ch = self.conv_pw1.forward_2d(self.norm_conv.forward_2d(x.clone()));
-        let ch = ch.clone().slice([0..t_enc, 0..conv_inner]) * sigmoid(ch.slice([0..t_enc, conv_inner..2 * conv_inner]));
+        let ch = crate::fast_ops::glu(ch);
         let ch = conv1d(
             ch.transpose().unsqueeze_dim::<3>(0),
             self.conv_dw_w.clone(),
@@ -361,7 +360,7 @@ impl<B: Backend> EncBlock<B> {
         let x = x + ch;
 
         let y2 = self.ff2_down.forward_2d(silu(self.ff2_up.forward_2d(self.norm_ff2.forward_2d(x.clone()))));
-        self.norm_post.forward_2d(x + y2 * 0.5)
+        self.norm_post.forward_2d(crate::fast_ops::add_scaled(x, y2, 0.5))
     }
 }
 
