@@ -18,7 +18,6 @@
 use crate::fast_ops::Mm;
 use std::time::Instant;
 
-use transcribe_core::tensor::activation::relu;
 use transcribe_core::backend::Backend;
 use transcribe_core::tensor::{Tensor, TensorData};
 
@@ -519,8 +518,7 @@ impl<B: Backend> SileroVad<B> {
         // 4 unrolled Conv1d (k=3, pad=1) + ReLU stages
         let mut x = mag.reshape([n, t0 * n_bins]);
         for i in 0..K_NUM_ENCODER {
-            x = crate::fast_ops::matmul_add(x, &self.dense_w_t[i], &self.dense_b[i]);
-            x = relu(x);
+            x = crate::fast_ops::matmul_add_relu(x, &self.dense_w_t[i], &self.dense_b[i]);
         }
 
         // LSTM input projection: [n, C4] @ [C4, 4H] + [1, 4H] -> [n, 4H]

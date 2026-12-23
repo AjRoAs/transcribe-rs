@@ -5,7 +5,7 @@
 //! adaptor (linear1 -> ReLU -> linear2 -> MHA + bottleneck FFN blocks)
 //! -> Qwen3-0.6B causal LM decoder.
 
-use crate::fast_linear::{FastLinear, LinExt};
+use crate::fast_linear::{FastLinear, LinBiasExt};
 use transcribe_core::tensor::activation::relu;
 use transcribe_core::backend::Backend;
 use transcribe_core::tensor::{Tensor, TensorData};
@@ -370,32 +370,28 @@ impl<B: Backend> FunasrNano<B> {
         let scale = 1.0f32 / (hd as f32).sqrt();
 
         let mut x = relu(
-            enc_out.lin(&self.adaptor.linear1_w_t)
-                + self.adaptor.linear1_b.clone().unsqueeze::<2>(),
+            enc_out.lin_bias(&self.adaptor.linear1_w_t, &self.adaptor.linear1_b),
         );
-        x = x.lin(&self.adaptor.linear2_w_t)
-            + self.adaptor.linear2_b.clone().unsqueeze::<2>();
+        x = x.lin_bias(&self.adaptor.linear2_w_t, &self.adaptor.linear2_b);
 
         for blk in &self.adaptor.blocks {
             let y = layer_norm_eps(x.clone(), &blk.norm_attn_w, &blk.norm_attn_b, eps);
-            let q = (y.clone().lin(&blk.attn_q_w_t) + blk.attn_q_b.clone().unsqueeze::<2>())
+            let q = (y.clone().lin_bias(&blk.attn_q_w_t, &blk.attn_q_b))
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
-            let k = (y.clone().lin(&blk.attn_k_w_t) + blk.attn_k_b.clone().unsqueeze::<2>())
+            let k = (y.clone().lin_bias(&blk.attn_k_w_t, &blk.attn_k_b))
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
-            let v = (y.lin(&blk.attn_v_w_t) + blk.attn_v_b.clone().unsqueeze::<2>())
+            let v = (y.lin_bias(&blk.attn_v_w_t, &blk.attn_v_b))
                 .reshape([t, nh, hd])
                 .swap_dims(0, 1);
             let o = crate::fast_ops::attention_heads(q, k, v, scale)
-                .lin(&blk.attn_out_w_t)
-                + blk.attn_out_b.clone().unsqueeze::<2>();
+                .lin_bias(&blk.attn_out_w_t, &blk.attn_out_b);
             x = x + o;
 
             let z = layer_norm_eps(x.clone(), &blk.norm_ffn_w, &blk.norm_ffn_b, eps);
-            let ffn = relu(z.lin(&blk.ffn_fc1_w_t) + blk.ffn_fc1_b.clone().unsqueeze::<2>())
-                .lin(&blk.ffn_fc2_w_t)
-                + blk.ffn_fc2_b.clone().unsqueeze::<2>();
+            let ffn = relu(z.lin_bias(&blk.ffn_fc1_w_t, &blk.ffn_fc1_b))
+                .lin_bias(&blk.ffn_fc2_w_t, &blk.ffn_fc2_b);
             x = x + ffn;
         }
         x

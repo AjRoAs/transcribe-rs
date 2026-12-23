@@ -12,7 +12,7 @@
 //! - Turn head: `[rms(trunk) | embed(sigmoid(prev_on_time_logit))]` -> down-proj,
 //!   sliding-window attention, SwiGLU FFN, RMSNorm, multi-horizon readout.
 
-use crate::fast_linear::{FastLinear, LinExt};
+use crate::fast_linear::{FastLinear, LinBiasExt, LinExt};
 use crate::fast_ops::silu;
 use transcribe_core::backend::Backend;
 use transcribe_core::tensor::{Tensor, TensorData};
@@ -1048,13 +1048,11 @@ impl<B: Backend> Sava<B> {
             attn_idx += 1;
             let v = v.clone() + self.run_attn_layer(vad_li, v, &vad_attn_w, &vad_a_hp);
             let v = rms_norm(run_mlp(v, &self.w.vad_mlp, eps), &self.w.vad_norm_out, eps);
-            let logit: Vec<f32> = (v.clone().lin(&self.w.vad_ro_w_t)
-                + self.w.vad_ro_b.clone().unsqueeze_dim::<2>(0))
+            let logit: Vec<f32> = (v.clone().lin_bias(&self.w.vad_ro_w_t, &self.w.vad_ro_b))
             .to_data()
             .to_vec()
             .unwrap();
-            let logit_la: Vec<f32> = (v.lin(&self.w.vad_la_w_t)
-                + self.w.vad_la_b.clone().unsqueeze_dim::<2>(0))
+            let logit_la: Vec<f32> = (v.lin_bias(&self.w.vad_la_w_t, &self.w.vad_la_b))
             .to_data()
             .to_vec()
             .unwrap();
@@ -1081,8 +1079,7 @@ impl<B: Backend> Sava<B> {
             let turn_a_hp = self.hp.turn_attn.clone();
             let tt = tt.clone() + self.run_attn_layer(attn_idx, tt, &turn_attn_w, &turn_a_hp);
             let turn_hidden = rms_norm(run_mlp(tt, &self.w.turn_mlp, eps), &self.w.turn_norm_out, eps);
-            let turn_logits: Vec<f32> = (turn_hidden.lin(&self.w.turn_ro_w_t)
-                + self.w.turn_ro_b.clone().unsqueeze_dim::<2>(0))
+            let turn_logits: Vec<f32> = (turn_hidden.lin_bias(&self.w.turn_ro_w_t, &self.w.turn_ro_b))
             .to_data()
             .to_vec()
             .unwrap();

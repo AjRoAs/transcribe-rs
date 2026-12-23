@@ -456,7 +456,7 @@ fn layer_norm<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, b: &Tensor<B, 1>, e
 }
 
 fn linear<B: Backend>(x: Tensor<B, 2>, w: &FastLinear<B>, b: &Tensor<B, 1>) -> Tensor<B, 2> {
-    w.forward(x) + b.clone().unsqueeze::<2>()
+    w.forward_bias(x, Some(b))
 }
 
 /// Sinusoidal relative-position table `[pos_len, d_model]` (matches `fill_rel_pos_emb`).
@@ -555,10 +555,15 @@ fn run_conformer_block<B: Backend>(
     let q_v = (q + b.attn_pos_v.clone().unsqueeze::<3>()).swap_dims(0, 1);
 
     let matrix_ac = q_u.mm(k.swap_dims(1, 2));
-    let matrix_bd = rel_shift(q_v.mm(p.swap_dims(1, 2))).slice([0..n_heads, 0..t, 0..t]);
+    let matrix_bd = q_v.mm(p.swap_dims(1, 2));
 
     let scale = 1.0 / (hd as f32).sqrt();
-    let attn = softmax((matrix_ac + matrix_bd) * scale, 2);
+    let scores = if crate::fast_linear::is_gpu_backend::<B>() {
+        crate::fast_ops::rel_scores_gpu(&matrix_ac, &matrix_bd, t as i32 - 1, scale)
+    } else {
+        (matrix_ac + rel_shift(matrix_bd).slice([0..n_heads, 0..t, 0..t])) * scale
+    };
+    let attn = softmax(scores, 2);
     let ctx = attn.mm(v).swap_dims(0, 1).reshape([t, d]);
     let x = x + linear(ctx, &b.attn_out_w, &b.attn_out_b);
 

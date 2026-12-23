@@ -5,7 +5,7 @@
 //! Implements both `Session` (offline) and `StreamSession` (incremental streaming).
 
 use crate::qwen3_asr::{argmax_f32, DecVariant, KvCache, Qwen3DecConfig, Qwen3Decoder};
-use crate::fast_linear::{FastLinear, LinExt};
+use crate::fast_linear::{FastLinear, LinBiasExt, LinExt};
 use crate::fast_ops::Mm;
 use std::time::Instant;
 
@@ -728,10 +728,10 @@ impl<B: Backend> VoxtralRealtime<B> {
         };
         for (il, b) in blocks.iter().enumerate() {
             let y = rms_norm_2d(x.clone(), &b.norm_attn_w, self.hp.enc_rms_norm_eps);
-            let q = (y.clone().lin(&b.attn_q_w_t) + b.attn_q_b.clone().reshape([1, q_dim]))
+            let q = (y.clone().lin_bias(&b.attn_q_w_t, &b.attn_q_b))
                 .reshape([t, n_heads, hd]);
             let k = y.clone().lin(&b.attn_k_w_t).reshape([t, n_heads, hd]);
-            let v = (y.lin(&b.attn_v_w_t) + b.attn_v_b.clone().reshape([1, q_dim]))
+            let v = (y.lin_bias(&b.attn_v_w_t, &b.attn_v_b))
                 .reshape([t, n_heads, hd]);
 
             let q = apply_rope_neox(q, pos_start, self.hp.enc_rope_theta, &self.device)
@@ -747,14 +747,13 @@ impl<B: Backend> VoxtralRealtime<B> {
             let mask = sw_causal_mask(t, t_kv, pos_start, k_abs_start, self.hp.enc_sliding_window, &self.device);
             let probs = softmax(q.mm_scaled(k_all.swap_dims(1, 2), scale) + mask, 2);
             let attn = probs.mm(v_all).swap_dims(0, 1).reshape([t, q_dim]);
-            let o = attn.lin(&b.attn_out_w_t) + b.attn_out_b.clone().reshape([1, d_model]);
+            let o = attn.lin_bias(&b.attn_out_w_t, &b.attn_out_b);
             x = x + o;
 
             let y = rms_norm_2d(x.clone(), &b.norm_ffn_w, self.hp.enc_rms_norm_eps);
             let gate = silu(y.clone().lin(&b.ffn_gate_w_t));
             let up = y.lin(&b.ffn_up_w_t);
-            let ffn = (gate * up).lin(&b.ffn_down_w_t)
-                + b.ffn_down_b.clone().reshape([1, d_model]);
+            let ffn = (gate * up).lin_bias(&b.ffn_down_w_t, &b.ffn_down_b);
             x = x + ffn;
         }
 

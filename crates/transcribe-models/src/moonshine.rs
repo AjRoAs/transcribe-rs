@@ -10,7 +10,7 @@
 //!   encoder K/V, SwiGLU MLP `silu(gate) * x_proj`), final bias-less LN,
 //!   tied logits head, greedy decoding with repetition guard.
 
-use crate::fast_linear::{FastLinear, LinExt};
+use crate::fast_linear::{FastLinear, LinBiasExt, LinExt};
 use crate::fast_ops::Mm;
 use crate::fast_ops::{gelu, silu, softmax};
 use transcribe_core::backend::Backend;
@@ -779,9 +779,8 @@ fn encode_audio<B: Backend, D: Backend>(
         h = h + ctx;
 
         let y = layer_norm_no_bias(h.clone(), &blk.norm_ffn_w, 1e-5);
-        let ff = gelu(y.lin(&blk.ffn_fc1_t) + blk.ffn_fc1_b.clone().unsqueeze_dim(0))
-            .lin(&blk.ffn_fc2_t)
-            + blk.ffn_fc2_b.clone().unsqueeze_dim(0);
+        let ff = gelu(y.lin_bias(&blk.ffn_fc1_t, &blk.ffn_fc1_b))
+            .lin_bias(&blk.ffn_fc2_t, &blk.ffn_fc2_b);
         h = h + ff;
     }
 

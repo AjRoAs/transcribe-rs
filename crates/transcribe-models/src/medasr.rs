@@ -6,7 +6,7 @@
 //! bias=false LayerNorms/linears, load-time fused BatchNorm in the conv module,
 //! scaled macaron FF [1.5, 0.5] and conv [2.0, 1.0] residuals, and a k=1 CTC head.
 
-use crate::fast_linear::{FastLinear, LinExt};
+use crate::fast_linear::{FastLinear, LinBiasExt, LinExt};
 use transcribe_core::tensor::activation::relu;
 use crate::fast_ops::silu;
 use transcribe_core::backend::Backend;
@@ -454,7 +454,7 @@ impl<B: Backend> MedAsr<B> {
                 x = self.run_block(b, x, &cos, &sin);
             }
             x = lasr_layer_norm(x, &self.enc_out_norm_w, self.hp.enc_layer_norm_eps);
-            Some(x.lin(&self.ctc_proj_w_t) + self.ctc_proj_b.clone().unsqueeze_dim::<2>(0))
+            Some(x.lin_bias(&self.ctc_proj_w_t, &self.ctc_proj_b))
         })
     }
 
@@ -483,8 +483,7 @@ impl<B: Backend> MedAsr<B> {
 
     fn run_subsampling(&self, mel_t_major: Tensor<B, 2>) -> Tensor<B, 2> {
         let x = relu(
-            mel_t_major.lin(&self.sub.dense0_w_t)
-                + self.sub.dense0_b.clone().unsqueeze_dim::<2>(0),
+            mel_t_major.lin_bias(&self.sub.dense0_w_t, &self.sub.dense0_b),
         );
         // [T, d] -> [1, d, T]
         let x = x.transpose().unsqueeze_dim::<3>(0);
@@ -493,7 +492,7 @@ impl<B: Backend> MedAsr<B> {
         let x = relu(conv1d(x, self.sub.conv1_w.clone(), Some(self.sub.conv1_b.clone()), opts));
         // [1, sub_c, T_enc] -> [T_enc, sub_c]
         let x = x.squeeze::<2>(0).transpose();
-        x.lin(&self.sub.dense1_w_t) + self.sub.dense1_b.clone().unsqueeze_dim::<2>(0)
+        x.lin_bias(&self.sub.dense1_w_t, &self.sub.dense1_b)
     }
 
     fn run_block(&self, b: &ConformerBlock<B>, mut x: Tensor<B, 2>, cos: &Tensor<B, 3>, sin: &Tensor<B, 3>) -> Tensor<B, 2> {

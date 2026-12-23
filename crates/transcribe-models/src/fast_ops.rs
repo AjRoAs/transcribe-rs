@@ -516,6 +516,14 @@ pub(crate) fn matmul_add<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 2>, b: &Tens
     matmul(x, w.clone()) + b.clone()
 }
 
+/// `relu(x @ w + b)` with `b: [1, n]`; on the GPU a single pass.
+pub(crate) fn matmul_add_relu<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 2>, b: &Tensor<B, 2>) -> Tensor<B, 2> {
+    if is_gpu_backend::<B>() {
+        return crate::gpu::matmul_bias_relu(x, w, &b.clone().squeeze::<1>(0));
+    }
+    transcribe_core::tensor::activation::relu(matmul_add(x, w, b))
+}
+
 /// Gated linear unit over the columns: `[T, 2d]` to `left * sigmoid(right)`.
 pub(crate) fn glu<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
     let [t, cols] = x.dims();
@@ -1392,6 +1400,10 @@ mod tests {
         let s = one.clone().slice([0..1, 0..24]).squeeze::<1>(0);
         let b = one.slice([1..2, 0..24]).squeeze::<1>(0);
         near(crate::host_vec(&affine_silu(to2(&x), &to1(&s), &to1(&b))), crate::host_vec(&affine_silu(x.clone(), &s, &b)));
+        let w = t([24, 19], 10);
+        let c = t([1, 19], 11);
+        near(crate::host_vec(&matmul_add(to2(&x), &to2(&w), &to2(&c))), crate::host_vec(&matmul_add(x.clone(), &w, &c)));
+        near(crate::host_vec(&matmul_add_relu(to2(&x), &to2(&w), &to2(&c))), crate::host_vec(&matmul_add_relu(x.clone(), &w, &c)));
         near(crate::host_vec(&glu(to2(&x))), crate::host_vec(&glu(x.clone())));
         near(crate::host_vec(&add_scaled(to2(&x), to2(&y), 0.5)), crate::host_vec(&add_scaled(x.clone(), y, 0.5)));
         let (s2, b2) = (s.unsqueeze::<2>(), b.unsqueeze::<2>());
