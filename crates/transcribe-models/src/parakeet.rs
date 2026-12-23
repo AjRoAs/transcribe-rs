@@ -1851,10 +1851,12 @@ impl<B: Backend> Parakeet<B> {
 
             let ac = q_u.mm(k.swap_dims(1, 2));
             let bd_raw = q_v.mm(p.swap_dims(1, 2));
-            let bd = rel_shift(bd_raw, t_q, t_kv, pos_len, zero_index, q_offset, &self.device);
-
             let scale = 1.0 / (head_dim as f32).sqrt();
-            let mut scores = (ac + bd) * scale;
+            let mut scores = if crate::fast_linear::is_gpu_backend::<B>() {
+                crate::fast_ops::rel_scores_gpu(&ac, &bd_raw, zero_index - q_offset, scale)
+            } else {
+                (ac + rel_shift(bd_raw, t_q, t_kv, pos_len, zero_index, q_offset, &self.device)) * scale
+            };
             if let Some(m) = attn_mask {
                 scores = scores + m.clone();
             }
@@ -1893,8 +1895,8 @@ impl<B: Backend> Parakeet<B> {
                 ),
                 _ => None,
             };
-            let normed = if let Some(y) = fused {
-                y
+            let act = if let Some(y) = fused {
+                silu(y)
             } else {
                 let padded_2d = if let Some(tm_cache) = cache_tm.as_deref_mut() {
                     let dw_in_2d = glu.transpose();
@@ -1914,12 +1916,11 @@ impl<B: Backend> Parakeet<B> {
 
                 match self.hp.enc_conv_norm_type {
                     ConvNormType::BatchNorm => {
-                        dw_out * blk.conv_norm_w.clone().unsqueeze::<2>() + blk.conv_norm_b.clone().unsqueeze::<2>()
+                        crate::fast_ops::affine_silu(dw_out, &blk.conv_norm_w, &blk.conv_norm_b)
                     }
-                    ConvNormType::LayerNorm => layer_norm_2d(dw_out, &blk.conv_norm_w, &blk.conv_norm_b),
+                    ConvNormType::LayerNorm => silu(layer_norm_2d(dw_out, &blk.conv_norm_w, &blk.conv_norm_b)),
                 }
             };
-            let act = silu(normed);
             let pw2 = linear_2d(act, &blk.conv_pw2_w_t, blk.conv_pw2_b.as_ref());
             x = add_scaled(x, pw2, 1.0);
         }

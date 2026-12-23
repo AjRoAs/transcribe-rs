@@ -528,6 +528,33 @@ pub(crate) fn glu<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
     x.clone().slice([0..t, 0..d]) * sigmoid(x.slice([0..t, d..2 * d]))
 }
 
+/// `silu(x * scale + shift)` with `scale`, `shift: [n]` (a BatchNorm and the
+/// activation after it); on the GPU a single pass.
+pub(crate) fn affine_silu<B: Backend>(x: Tensor<B, 2>, scale: &Tensor<B, 1>, shift: &Tensor<B, 1>) -> Tensor<B, 2> {
+    if is_gpu_backend::<B>() {
+        let [m, n] = x.dims();
+        let body = "let j = i % param(0u);\nlet v = a[i] * b[j] + c[j];\no[i] = v / (1.0 + exp(-v));";
+        let y = wgsl::elementwise("affine_silu", &[&x.forja(), &scale.forja(), &shift.forja()], &[n as u32], "", body, &[m, n]);
+        return Tensor::from_forja(y, &x.device());
+    }
+    silu(x * scale.clone().unsqueeze::<2>() + shift.clone().unsqueeze::<2>())
+}
+
+/// Scores of relative-position attention on the GPU, in a single pass:
+/// `(content[h, q, k] + position[h, q, zero + k - q]) * scale`, where offsets
+/// outside `position: [H, Tq, P]` add nothing.
+pub(crate) fn rel_scores_gpu<B: Backend>(content: &Tensor<B, 3>, position: &Tensor<B, 3>, zero: i32, scale: f32) -> Tensor<B, 3> {
+    let ([h, tq, tk], [_, _, p]) = (content.dims(), position.dims());
+    let body = "let tq = param(0u); let tk = param(1u); let len = param(2u);\n\
+                let row = i / tk;\nlet at = bitcast<i32>(param(3u)) + i32(i % tk) - i32(row % tq);\n\
+                var v = a[i];\n\
+                if (at >= 0 && at < i32(len)) { v += b[row * len + u32(at)]; }\n\
+                o[i] = v * bitcast<f32>(param(4u));";
+    let params = [tq as u32, tk as u32, p as u32, zero as u32, scale.to_bits()];
+    let y = wgsl::elementwise("rel_scores", &[&content.forja(), &position.forja()], &params, "", body, &[h, tq, tk]);
+    Tensor::from_forja(y, &content.device())
+}
+
 /// `relu(x) * scale + shift` with `scale`, `shift: [1, n]` (an inference
 /// BatchNorm after its activation); on the GPU a single pass.
 pub(crate) fn relu_affine<B: Backend>(x: Tensor<B, 2>, scale: &Tensor<B, 2>, shift: &Tensor<B, 2>) -> Tensor<B, 2> {
@@ -1349,6 +1376,41 @@ mod tests {
     }
 
     /// Needs a GPU adapter: `cargo test -- --ignored gpu_attention_matches_reference`.
+    #[test]
+    #[ignore]
+    fn gpu_fused_passes_match_tensor_ops() {
+        use transcribe_core::backend::Gpu;
+        let (dev, _) = transcribe_core::backend::init_gpu(None).unwrap();
+        let to2 = |v: &Tensor<Cpu, 2>| Tensor::<Gpu, 2>::from_data(v.clone().into_data(), &dev);
+        let to1 = |v: &Tensor<Cpu, 1>| Tensor::<Gpu, 1>::from_data(v.clone().into_data(), &dev);
+        let near = |a: Vec<f32>, b: Vec<f32>| {
+            assert_eq!(a.len(), b.len());
+            let d = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+            assert!(d < 1e-5, "off by {d}");
+        };
+        let (x, y, one) = (t([37, 24], 5), t([37, 24], 6), t([2, 24], 7));
+        let s = one.clone().slice([0..1, 0..24]).squeeze::<1>(0);
+        let b = one.slice([1..2, 0..24]).squeeze::<1>(0);
+        near(crate::host_vec(&affine_silu(to2(&x), &to1(&s), &to1(&b))), crate::host_vec(&affine_silu(x.clone(), &s, &b)));
+        near(crate::host_vec(&glu(to2(&x))), crate::host_vec(&glu(x.clone())));
+        near(crate::host_vec(&add_scaled(to2(&x), to2(&y), 0.5)), crate::host_vec(&add_scaled(x.clone(), y, 0.5)));
+        let (s2, b2) = (s.unsqueeze::<2>(), b.unsqueeze::<2>());
+        near(crate::host_vec(&relu_affine(to2(&x), &to2(&s2), &to2(&b2))), crate::host_vec(&relu_affine(x, &s2, &b2)));
+        // Full context, a cache before the queries, and offsets that leave the table on both sides.
+        for (tq, tk, p, zero) in [(5, 5, 9, 4), (3, 8, 15, 2), (6, 6, 5, 2)] {
+            let (c, r) = (t([2 * tq, tk], 8), t([2 * tq, p], 9));
+            let got = rel_scores_gpu(&to2(&c).reshape([2, tq, tk]), &to2(&r).reshape([2, tq, p]), zero, 0.3);
+            let (c, r) = (crate::host_vec(&c), crate::host_vec(&r));
+            let want = (0..2 * tq * tk).map(|i| {
+                let (row, k) = (i / tk, (i % tk) as i32);
+                let at = zero + k - (row % tq) as i32;
+                let pos = if (0..p as i32).contains(&at) { r[row * p + at as usize] } else { 0.0 };
+                (c[i] + pos) * 0.3
+            });
+            near(crate::host_vec(&got), want.collect());
+        }
+    }
+
     #[test]
     #[ignore]
     fn gpu_attention_matches_reference() {

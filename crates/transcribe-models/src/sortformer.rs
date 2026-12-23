@@ -571,7 +571,7 @@ fn run_conformer_block<B: Backend>(
     let dw_opt = ConvOptions::new([1], [pad], [1], d);
     let dw = conv1d(dw_in, b.conv_dw_w.clone(), Some(b.conv_dw_b.clone()), dw_opt);
     let dw = dw.squeeze::<2>(0).transpose();
-    let dw = silu(dw * b.conv_bn_scale.clone().unsqueeze::<2>() + b.conv_bn_bias.clone().unsqueeze::<2>());
+    let dw = crate::fast_ops::affine_silu(dw, &b.conv_bn_scale, &b.conv_bn_bias);
     let x = x + linear(dw, &b.conv_pw2_w, &b.conv_pw2_b);
 
     // 4. Macaron FF2

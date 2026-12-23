@@ -191,11 +191,11 @@ mod tests {
 }
 
 /// Limits the freed tensors that forja keeps for reuse to
-/// `TRANSCRIBE_TENSOR_CACHE_MB` (default 0): with the allocator tuned as
-/// [`tune_allocator`] does, the heap already keeps them, and long clips would
-/// hold their largest activations twice.
+/// `TRANSCRIBE_TENSOR_CACHE_MB` (default 64). That covers the small ones, where
+/// allocating shows; with the allocator tuned as [`tune_allocator`] does, the
+/// heap already keeps the large activations of long clips.
 fn set_tensor_cache() {
-    let mb = std::env::var("TRANSCRIBE_TENSOR_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let mb = std::env::var("TRANSCRIBE_TENSOR_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
     forja::set_cpu_cache(mb << 20);
 }
 
