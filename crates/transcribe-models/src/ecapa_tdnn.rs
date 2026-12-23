@@ -890,6 +890,27 @@ fn se_block<B: Backend>(se: &SeBlock<B>, x: Tensor<B, 2>) -> Tensor<B, 2> {
     x * s
 }
 
+/// `weight * (m - mean)^power` for a power of 1 or 2, with `mean: [1, C]`; on the GPU a single pass.
+fn deviation<B: Backend>(m: &Tensor<B, 2>, mean: &Tensor<B, 2>, weight: Option<&Tensor<B, 2>>, power: u32) -> Tensor<B, 2> {
+    if crate::fast_linear::is_gpu_backend::<B>() {
+        let (x, mean, w) = (m.forja(), mean.forja(), weight.map(Tensor::forja));
+        let mut inputs = vec![&x, &mean];
+        inputs.extend(&w);
+        let square = if power == 2 { " * d" } else { "" };
+        let weigh = if w.is_some() { "c[i] * " } else { "" };
+        let body = format!("let d = a[i] - b[i % param(0u)];\no[i] = {weigh}(d{square});");
+        let name = format!("deviation_{power}_{}", w.is_some());
+        let y = transcribe_core::tensor::wgsl::elementwise(&name, &inputs, &[m.dims()[1] as u32], "", &body, &m.dims());
+        return Tensor::from_forja(y, &m.device());
+    }
+    let d = m.clone() - mean.clone();
+    let d = if power == 2 { d.clone() * d } else { d };
+    match weight {
+        Some(w) => w.clone() * d,
+        None => d,
+    }
+}
+
 // ---- Model ------------------------------------------------------------------
 
 /// ECAPA-TDNN language-identification session (`general.architecture = "ecapa_tdnn"`).
@@ -994,15 +1015,13 @@ impl<B: Backend> EcapaTdnn<B> {
         // Attentive statistics pooling
         // Uniform mean / biased std over T, std clamped at asp_eps.
         let mean = m.clone().mean_dim(0); // [1, Cm]
-        let d_mat = m.clone() - mean.clone(); // [T, Cm]
-        let d2 = d_mat.clone() * d_mat.clone(); // [T, Cm]
-        let var = d2.clone().mean_dim(0); // [1, Cm]
+        let var = deviation(&m, &mean, None, 2).mean_dim(0); // [1, Cm]
         let sd = var.clamp_min(hp.asp_eps).sqrt(); // [1, Cm]
 
         let cvec = mean.clone().mm(w.asp_wm.clone())
             + sd.mm(w.asp_ws.clone())
             + w.asp_b.clone(); // [1, att]
-        let a = m.mm(w.asp_wx.clone()) + cvec; // [T, att]
+        let a = m.clone().mm(w.asp_wx.clone()) + cvec; // [T, att]
         let a = relu_bn(a, &w.asp_bn).tanh(); // [T, att]
 
         let al = linear(a, &w.asp_attn_w, &w.asp_attn_b); // [T, Cm]
@@ -1011,8 +1030,8 @@ impl<B: Backend> EcapaTdnn<B> {
         // Weighted moments about the uniform mean (sum_t attn = 1):
         //   e1 = sum_t attn * d,  e2 = sum_t attn * d^2,
         //   mu = mean + e1,       sigma = sqrt(clamp(e2 - e1^2, asp_eps, inf))
-        let e1 = (attn.clone() * d_mat).sum_dim(0); // [1, Cm]
-        let e2 = (attn * d2).sum_dim(0); // [1, Cm]
+        let e1 = deviation(&m, &mean, Some(&attn), 1).sum_dim(0); // [1, Cm]
+        let e2 = deviation(&m, &mean, Some(&attn), 2).sum_dim(0); // [1, Cm]
         let mu = mean + e1.clone(); // [1, Cm]
         let sig = (e2 - e1.clone() * e1).clamp_min(hp.asp_eps).sqrt(); // [1, Cm]
         let pooled = Tensor::cat(vec![mu, sig], 1); // [1, 2*Cm]
