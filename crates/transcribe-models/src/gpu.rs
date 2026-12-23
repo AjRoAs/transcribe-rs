@@ -19,7 +19,7 @@ struct Cfg {
 
 /// Best of a sweep over rows {2,4,8} x vecs {1..4} x workgroup shapes on a
 /// Radeon 880M (RADV), on linear-layer and encoder shapes.
-const CFG: Cfg = Cfg { rows: 4, vecs: 2, wg_x: 8, wg_y: 8 };
+const CFG: Cfg = Cfg { rows: 8, vecs: 2, wg_x: 32, wg_y: 1 };
 
 /// For long encoders (`m >= BIG_ROWS`): a larger register tile and workgroups
 /// laid along the columns. On `[1500,1280]x[1280,{1280,5120}]` it reached
@@ -27,15 +27,17 @@ const CFG: Cfg = Cfg { rows: 4, vecs: 2, wg_x: 8, wg_y: 8 };
 /// in turn is 25-45% faster on 133-438 rows.
 const CFG_BIG: Cfg = Cfg { rows: 8, vecs: 4, wg_x: 32, wg_y: 1 };
 const BIG_ROWS: usize = 512;
+/// Columns that a workgroup of [`CFG_BIG`] covers; with fewer, some of it would idle.
+const BIG_COLS: usize = 512;
 
 /// A single row: a decoder step.
 const CFG_ROW: Cfg = Cfg { rows: 1, vecs: 2, wg_x: 32, wg_y: 1 };
 
 impl Cfg {
-    fn for_rows(m: usize) -> Cfg {
+    fn for_shape(m: usize, n: usize) -> Cfg {
         match m {
             1 => CFG_ROW,
-            m if m >= BIG_ROWS => CFG_BIG,
+            m if m >= BIG_ROWS && n >= BIG_COLS => CFG_BIG,
             _ => CFG,
         }
     }
@@ -125,7 +127,7 @@ fn product(c: Cfg, rhs: Rhs, bias: bool) -> String {
 /// Runs [`product`] and returns `[batches * m, n]` values shaped as `shape`.
 #[allow(clippy::too_many_arguments)]
 fn run_product(a: &forja::Tensor, b: &forja::Tensor, bias: Option<&forja::Tensor>, rhs: Rhs, [m, k, n]: [usize; 3], [na, nb]: [usize; 2], shape: &[usize]) -> forja::Tensor {
-    let c = Cfg::for_rows(m);
+    let c = Cfg::for_shape(m, n);
     let width = if rhs == Rhs::F16 { n.div_ceil(2) } else { n };
     let params = [m, k, n, if na == 1 { 0 } else { m * k }, if nb == 1 { 0 } else { k * width }, width].map(|v| v as u32);
     let name = format!("product_{rhs:?}_{}x{}_{}", c.rows, c.vecs, bias.is_some() as u8);

@@ -798,14 +798,7 @@ fn conv_taps<B: Backend>(
     t: usize,
 ) -> Tensor<B, 2> {
     let (w_taps, b) = (&sub.w_taps, &sub.b);
-    let [rows, ic] = xpad.dims();
-    if crate::fast_linear::is_gpu_backend::<B>() && w_taps.len() > 1 {
-        // One product over `[t, K * ic]` windows instead of one per tap.
-        let k = w_taps.len();
-        assert!((k - 1) * dilation + t <= rows, "taps leave the padded input");
-        let windows = xpad.forja().as_strided(&[t, k, ic], &[ic, dilation * ic, 1], 0).reshape(&[t, k * ic]);
-        return crate::fast_ops::matmul_add(Tensor::from_forja(windows, &xpad.device()), &sub.w_all, b);
-    }
+    let ic = xpad.dims()[1];
     let mut acc: Option<Tensor<B, 2>> = None;
     for (k, wk) in w_taps.iter().enumerate() {
         let start = k * dilation;
@@ -828,6 +821,30 @@ fn tdnn_conv<B: Backend>(
     relu_bn(conv_taps(xpad, sub, dilation, t), &sub.bn)
 }
 
+/// On the GPU, the input of a Res2Net convolution as a product: row `r` holds the `k` frames that
+/// its taps read from chunk `i` of `h` plus `prev`, reflected at both ends as
+/// [`build_reflect_indices`] does.
+fn res2_windows<B: Backend>(h: &Tensor<B, 2>, i: usize, prev: Option<&Tensor<B, 2>>, chunk: usize, k: usize, dilation: usize) -> Tensor<B, 2> {
+    let [t, c] = h.dims();
+    let pad = dilation * (k - 1) / 2;
+    let mut body = String::from(
+        "let ic = param(0u); let k = param(1u); let t = i32(param(3u));\n\
+         let j = i % ic; let tap = i / ic % k; let r = i / (ic * k);\n\
+         var s = abs(i32(r + tap * param(2u)) - i32(param(4u)));\n\
+         if (s >= t) { s = 2 * (t - 1) - s; }\n\
+         let v = a[u32(s) * param(5u) + param(6u) + j];\n",
+    );
+    let (device, h) = (h.device(), h.forja());
+    let prev = prev.map(Tensor::forja);
+    let mut inputs = vec![&h];
+    inputs.extend(&prev);
+    body += if prev.is_some() { "o[i] = v + b[u32(s) * ic + j];" } else { "o[i] = v;" };
+    let name = if prev.is_some() { "res2_windows_sum" } else { "res2_windows" };
+    let params = [chunk, k, dilation, t, pad, c, i * chunk].map(|p| p as u32);
+    let y = transcribe_core::tensor::wgsl::elementwise(name, &inputs, &params, "", &body, &[t, k * chunk]);
+    Tensor::from_forja(y, &device)
+}
+
 /// SpeechBrain Res2NetBlock with scale S = 8 over chunks `x0..x7` of width `C / S`:
 ///   `y0 = x0`, `y1 = B0(x1)`, `yi = B(i-1)(xi + y(i-1))`, `out = concat(y0..y7)`.
 fn res2net<B: Backend>(
@@ -844,13 +861,21 @@ fn res2net<B: Backend>(
 
     let mut prev: Option<Tensor<B, 2>> = None;
     for i in 1..K_RES2NET_SCALE {
+        let sub = &blk.res2[i - 1];
+        if crate::fast_linear::is_gpu_backend::<B>() {
+            let x = res2_windows(&h, i, prev.as_ref(), chunk, sub.w_taps.len(), dilation);
+            let yi = relu_bn(crate::fast_ops::matmul_add(x, &sub.w_all, &sub.b), &sub.bn);
+            prev = Some(yi.clone());
+            ys.push(yi);
+            continue;
+        }
         let ci = h.clone().slice([0..t, i * chunk..(i + 1) * chunk]);
         let inp = match prev {
             None => ci,
             Some(p) => ci + p,
         };
         let xpad = inp.select(0, idx.clone());
-        let yi = tdnn_conv(&xpad, &blk.res2[i - 1], dilation, t);
+        let yi = tdnn_conv(&xpad, sub, dilation, t);
         prev = Some(yi.clone());
         ys.push(yi);
     }
