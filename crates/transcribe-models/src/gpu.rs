@@ -306,7 +306,7 @@ mod tests {
     fn gpu_f16_product_matches_f32() {
         use transcribe_core::backend::Gpu;
         use transcribe_core::tensor::TensorData;
-        let device = transcribe_core::backend::init_gpu().unwrap();
+        let (device, _) = transcribe_core::backend::init_gpu(None).unwrap();
         for (m, k, n) in [(1usize, 20usize, 33usize), (7, 40, 64), (600, 24, 51)] {
             let val = |i: usize| ((i * 7919) % 41) as f32 * 0.125 - 2.5;
             let x: Vec<f32> = (0..m * k).map(val).collect();

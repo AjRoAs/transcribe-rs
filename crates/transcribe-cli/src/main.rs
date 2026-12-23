@@ -37,6 +37,11 @@ struct Cli {
     #[arg(long, global = true, conflicts_with = "gpu")]
     cpu: bool,
 
+    /// Device to run on, by its index in `transcribe devices` (0 = CPU).
+    /// TRANSCRIBE_GPU_DEVICE sets the default GPU the same way.
+    #[arg(long, global = true, value_name = "N", conflicts_with = "cpu")]
+    device: Option<usize>,
+
     /// Language hint (whisper-style, e.g. "es").
     #[arg(short, long, global = true)]
     language: Option<String>,
@@ -364,8 +369,9 @@ fn main() {
     let cmd = cli.command.unwrap_or(Command::Asr);
 
     if cmd == Command::Devices {
-        for d in backend::list_devices() {
-            println!("{:?}\t{}", d.kind, d.name);
+        for (i, d) in backend::list_devices().iter().enumerate() {
+            let memory = d.memory.map_or(String::new(), |m| format!("\t{} of {} MiB free", m.free >> 20, m.total >> 20));
+            println!("{i}\t{:?}\t{}{memory}", d.kind, d.name);
         }
         return;
     }
@@ -379,13 +385,15 @@ fn main() {
         std::process::exit(2);
     }
 
-    let prefer_gpu = cli.gpu || (!cli.cpu && backend::pick_backend(true) == BackendKind::Gpu);
-    let backend_kind = if cli.cpu {
-        BackendKind::Cpu
-    } else if prefer_gpu {
-        BackendKind::Gpu
-    } else {
-        BackendKind::Cpu
+    if cli.gpu && cli.device == Some(0) {
+        eprintln!("error: --device 0 es la CPU, incompatible con --gpu");
+        std::process::exit(2);
+    }
+    let backend_kind = match cli.device {
+        Some(0) => BackendKind::Cpu,
+        Some(_) => BackendKind::Gpu,
+        None if cli.gpu => BackendKind::Gpu,
+        None => backend::pick_backend(!cli.cpu),
     };
 
     // Expand batch files (one path per line) like the C++ CLI.
@@ -413,7 +421,7 @@ fn main() {
         }
     }
 
-    let mut opts = LoadOptions::default();
+    let mut opts = LoadOptions { gpu_device: cli.device.filter(|&i| i > 0), ..Default::default() };
     opts.kv_type = match cli.kv_type.as_str() {
         "auto" => transcribe_models::KvType::Auto,
         "f32" => transcribe_models::KvType::F32,

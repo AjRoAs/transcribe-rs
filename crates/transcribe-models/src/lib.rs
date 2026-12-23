@@ -203,6 +203,9 @@ pub struct LoadOptions {
     pub loras: Vec<(PathBuf, f32)>,
     /// Precision of the decoder KV caches (the host LLM decoders).
     pub kv_type: KvType,
+    /// Which GPU a `BackendKind::Gpu` load runs on: a position in
+    /// [`backend::list_devices`]. `None`: `TRANSCRIBE_GPU_DEVICE`, else the best one.
+    pub gpu_device: Option<usize>,
 }
 
 /// KV cache precision (`transcribe_kv_type`).
@@ -243,7 +246,7 @@ pub fn load_model(path: &Path, backend: BackendKind) -> Result<Box<dyn Session>,
 }
 
 /// [`load_model`] with adapters.
-pub fn load_model_with(path: &Path, backend: BackendKind, opts: &LoadOptions) -> Result<Box<dyn Session>, SessionError> {
+pub fn load_model_with(path: &Path, kind: BackendKind, opts: &LoadOptions) -> Result<Box<dyn Session>, SessionError> {
     transcribe_core::backend::tune_allocator();
     let mut gguf = GgufFile::open(path)?;
     let arch = gguf
@@ -268,20 +271,34 @@ pub fn load_model_with(path: &Path, backend: BackendKind, opts: &LoadOptions) ->
             )));
         }
     }
-    LOAD_KV_TYPE.with(|k| k.set(opts.kv_type));
-    let session = match backend {
-        BackendKind::Cpu => load_arch::<Cpu>(&gguf, &arch),
-        BackendKind::Gpu => {
-            transcribe_core::backend::init_gpu().map_err(SessionError::Other)?;
-            load_arch::<Gpu>(&gguf, &arch)
+    let mut gpu = Default::default();
+    if kind == BackendKind::Gpu {
+        let index = match opts.gpu_device {
+            Some(i) => Some(i),
+            None => backend::gpu_device_from_env().map_err(SessionError::InvalidArg)?,
+        };
+        let (device, memory) = backend::init_gpu(index).map_err(SessionError::InvalidArg)?;
+        gpu = device;
+        let size = std::fs::metadata(path).map_or(0, |m| m.len());
+        if let Some(m) = memory.filter(|m| size > m.free) {
+            eprintln!(
+                "warning: the model is {} MiB and the GPU has {} of {} MiB free; it may spill to system memory and run many times slower",
+                size >> 20,
+                m.free >> 20,
+                m.total >> 20
+            );
         }
+    }
+    LOAD_KV_TYPE.with(|k| k.set(opts.kv_type));
+    let session = match kind {
+        BackendKind::Cpu => load_arch::<Cpu>(&gguf, &arch, Default::default()),
+        BackendKind::Gpu => load_arch::<Gpu>(&gguf, &arch, gpu),
     };
     LOAD_KV_TYPE.with(|k| k.set(KvType::Auto));
     session
 }
 
-fn load_arch<B: Backend>(gguf: &GgufFile, arch: &str) -> Result<Box<dyn Session>, SessionError> {
-    let device = B::Device::default();
+fn load_arch<B: Backend>(gguf: &GgufFile, arch: &str, device: B::Device) -> Result<Box<dyn Session>, SessionError> {
     match arch {
         "whisper" => Ok(Box::new(whisper::Whisper::<B>::load(gguf, &device)?)),
         "parakeet" => Ok(Box::new(parakeet::Parakeet::<B>::load(gguf, &device)?)),

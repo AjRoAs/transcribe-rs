@@ -74,12 +74,17 @@ pub enum BackendKind {
     Gpu,
 }
 
-/// One enumerable compute device.
+/// One enumerable compute device. Its position in [`list_devices`] is the
+/// index `--device` and `TRANSCRIBE_GPU_DEVICE` take.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub kind: BackendKind,
     pub name: String,
+    /// Device-local memory, when the driver reports it.
+    pub memory: Option<GpuMemory>,
 }
+
+pub use forja::DeviceMemory as GpuMemory;
 
 struct GpuEntry {
     info: forja::DeviceInfo,
@@ -116,18 +121,37 @@ fn open_gpu(device: GpuDevice) -> Result<forja::Device, String> {
     gpu.open.get_or_init(|| forja::Device::open(&gpu.info.id).map_err(|e| e.to_string())).clone()
 }
 
-/// Opens the default GPU before a model loads onto it.
-pub fn init_gpu() -> Result<GpuDevice, String> {
-    let device = GpuDevice::default();
-    open_gpu(device).map(|_| device)
+/// Opens a GPU before a model loads onto it and returns it with its memory as
+/// it was before. `index` is a [`list_devices`] position; `None`, the best one.
+pub fn init_gpu(index: Option<usize>) -> Result<(GpuDevice, Option<GpuMemory>), String> {
+    let device = match index {
+        None => GpuDevice::default(),
+        Some(i) => i // 0 is the CPU
+            .checked_sub(1)
+            .filter(|&g| g < gpus().len())
+            .map(GpuDevice)
+            .ok_or_else(|| format!("device {i} is not a GPU (see `transcribe devices`)"))?,
+    };
+    let memory = gpus().get(device.0).and_then(|g| forja::Device::memory(&g.info.id));
+    open_gpu(device).map(|_| (device, memory))
+}
+
+/// The GPU `TRANSCRIBE_GPU_DEVICE` asks for, as a [`list_devices`] index.
+pub fn gpu_device_from_env() -> Result<Option<usize>, String> {
+    match std::env::var("TRANSCRIBE_GPU_DEVICE") {
+        Ok(v) if !v.trim().is_empty() => {
+            v.trim().parse().map(Some).map_err(|_| format!("TRANSCRIBE_GPU_DEVICE={v}: not a device index"))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Enumerate available devices: always the CPU, then the hardware GPUs, the
 /// default one first.
 pub fn list_devices() -> Vec<DeviceInfo> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let cpu = DeviceInfo { kind: BackendKind::Cpu, name: format!("cpu ({threads} threads)") };
-    let gpus = gpus().iter().map(|g| DeviceInfo { kind: BackendKind::Gpu, name: g.info.name.clone() });
+    let cpu = DeviceInfo { kind: BackendKind::Cpu, name: format!("cpu ({threads} threads)"), memory: None };
+    let gpus = gpus().iter().map(|g| DeviceInfo { kind: BackendKind::Gpu, name: g.info.name.clone(), memory: forja::Device::memory(&g.info.id) });
     std::iter::once(cpu).chain(gpus).collect()
 }
 
@@ -143,6 +167,12 @@ pub fn pick_backend(prefer_gpu: bool) -> BackendKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_index_must_name_a_gpu() {
+        assert!(init_gpu(Some(0)).is_err(), "0 is the CPU");
+        assert!(init_gpu(Some(list_devices().len())).is_err());
+    }
 
     #[test]
     fn gpus_are_ranked_and_rasterizers_left_out() {

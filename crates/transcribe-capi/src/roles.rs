@@ -37,7 +37,7 @@ fn open_role_inner(m: &Model, n_threads: i32) -> Result<Box<dyn Session>, transc
     let preloaded = m.preloaded.lock().ok().and_then(|mut g| g.take());
     match preloaded {
         Some(s) => Ok(s),
-        None => load(&m.path, m.backend, KvType::Auto),
+        None => load(&m.path, m.backend, m.gpu_device, KvType::Auto),
     }
 }
 
