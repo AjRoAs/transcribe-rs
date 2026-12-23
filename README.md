@@ -22,6 +22,9 @@ cargo build --release
 # List CPU/GPU devices
 ./target/release/transcribe devices
 
+# Pick one by its index in that list (0 = CPU); TRANSCRIBE_GPU_DEVICE sets the default GPU
+./target/release/transcribe --device 1 -m models/whisper-tiny-F16.gguf audio.wav
+
 # ASR (default subcommand)
 ./target/release/transcribe -m models/whisper-tiny-F16.gguf --gpu -l en audio.wav
 ./target/release/transcribe -m models/parakeet-tdt_ctc-110m-F16.gguf --cpu audio.wav
