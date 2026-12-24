@@ -15,7 +15,7 @@ license = "MIT"
 
 [workspace.dependencies]
 # Tensors and devices. Only its CPU and wgpu backends: our GPU kernels are WGSL.
-forja = { path = "../forja", default-features = false, features = ["gpu"] }
+forja = { package = "forja-rs", path = "../forja-rs", default-features = false, features = ["gpu"] }
 memmap2 = "0.9"
 half = "2"
 rayon = "1"

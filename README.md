@@ -1,6 +1,6 @@
 # transcribe-rs
 
-Pure-Rust port of [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp): GGUF speech-to-text, VAD, diarization, language ID, and turn detection on CPU and GPU (Vulkan / Metal) over [forja](../forja), our pure-Rust tensor library.
+Pure-Rust port of [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp): GGUF speech-to-text, VAD, diarization, language ID, and turn detection on CPU and GPU (Vulkan / Metal) over [forja-rs](../forja-rs), our pure-Rust tensor library.
 
 ## Workspace
 
