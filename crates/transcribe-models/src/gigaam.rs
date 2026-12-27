@@ -1820,6 +1820,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "needs a model and a recording: GIGAAM_GGUF, GIGAAM_WAV"]
     fn probe_zapformer_e2e() {
         let path = std::env::var("GIGAAM_GGUF")
             .unwrap_or_else(|_| "/home/ajroas/proyectos/transcribe-rs/models/gigaam-F16.gguf".into());

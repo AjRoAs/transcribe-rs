@@ -184,7 +184,7 @@ mod tests {
             ("gpu:3", DeviceKind::DiscreteGpu, "b (Vulkan)"),
             ("cuda:0", DeviceKind::Gpu, "b (CUDA)"),
         ];
-        let all = all.map(|(id, kind, name)| forja::DeviceInfo { id: id.into(), kind, name: name.into(), status: forja::Status::Tested });
+        let all = all.map(|(id, kind, name)| forja::DeviceInfo { id: id.into(), kind, name: name.into(), status: forja::Status::Tested, pci: None, driver: String::new(), architecture: String::new() });
         let ids: Vec<String> = usable(all.into()).into_iter().map(|d| d.id).collect();
         assert_eq!(ids, ["gpu:3", "gpu:1"]);
     }
