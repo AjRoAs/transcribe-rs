@@ -11,7 +11,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use burn::backend::wgpu::{KernelSource, SourceKernel, SourceTemplate, WgpuRuntime};
+use burn::backend::wgpu::{KernelSource, SourceKernel, SourceTemplate, WgpuDevice, WgpuRuntime};
 use burn::tensor::{DType, Int, Shape, Tensor, TensorPrimitive};
 use burn_cubecl::kernel::into_contiguous;
 use burn_cubecl::tensor::CubeTensor;
@@ -212,7 +212,7 @@ fn launch(lhs: CubeTensor<WgpuRuntime>, rhs: CubeTensor<WgpuRuntime>, out_shape:
         if na == 1 { 0 } else { (m * k) as u32 },
         if nb == 1 { 0 } else { (k * n) as u32 },
     ];
-    let info = param_buffer(info, |b| client.create(b));
+    let info = param_buffer(&lhs.device, info, |b| client.create(b));
     let out = client.empty(batches * m * n * core::mem::size_of::<f32>());
     let res = CubeTensor::new_contiguous(
         client.clone(),
@@ -241,13 +241,13 @@ fn launch(lhs: CubeTensor<WgpuRuntime>, rhs: CubeTensor<WgpuRuntime>, out_shape:
 }
 
 /// Small uniform block for a kernel. Uploading a buffer ends the current
-/// compute pass, so each distinct block is created once and reused.
-fn param_buffer(info: [u32; 5], create: impl FnOnce(&[u8]) -> cubecl::server::Handle) -> cubecl::server::Handle {
-    static INFO: Mutex<Option<HashMap<[u32; 5], cubecl::server::Handle>>> = Mutex::new(None);
+/// compute pass, so each distinct block is created once per device and reused.
+fn param_buffer(device: &WgpuDevice, info: [u32; 5], create: impl FnOnce(&[u8]) -> cubecl::server::Handle) -> cubecl::server::Handle {
+    static INFO: Mutex<Option<HashMap<(WgpuDevice, [u32; 5]), cubecl::server::Handle>>> = Mutex::new(None);
     INFO.lock()
         .expect("gpu_mm info cache")
         .get_or_insert_with(HashMap::new)
-        .entry(info)
+        .entry((device.clone(), info))
         .or_insert_with(|| create(bytemuck::cast_slice(&info)))
         .clone()
 }
@@ -379,7 +379,7 @@ impl Operation<Rt> for AttOp {
         let tk = k.shape.dims[0];
         let hd4 = (d / self.n_heads / 4) as u32;
         let client = q.client.clone();
-        let info = param_buffer([tq as u32, tk as u32, (d / 4) as u32, self.scale.to_bits(), 0], |b| client.create(b));
+        let info = param_buffer(&q.device, [tq as u32, tk as u32, (d / 4) as u32, self.scale.to_bits(), 0], |b| client.create(b));
         let buf = client.empty(tq * d * core::mem::size_of::<f32>());
         let res = CubeTensor::new_contiguous(
             client.clone(),
@@ -558,7 +558,7 @@ impl Operation<Rt> for MmF16Op {
             handles.register_float_tensor::<Inner>(&out.id, res);
             return;
         }
-        let info = param_buffer([m as u32, k as u32, n as u32, n_u32 as u32, 0], |b| client.create(b));
+        let info = param_buffer(&lhs.device, [m as u32, k as u32, n as u32, n_u32 as u32, 0], |b| client.create(b));
         let c = if m == 1 {
             CFG_SMALL
         } else if m >= BIG_ROWS {

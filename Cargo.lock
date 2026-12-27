@@ -3233,6 +3233,7 @@ dependencies = [
 name = "transcribe-core"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "burn",
  "fancy-regex",
  "half",

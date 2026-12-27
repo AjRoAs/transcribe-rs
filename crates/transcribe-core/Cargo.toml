@@ -21,3 +21,7 @@ unsafe_op_in_unsafe_fn = "warn"
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "0.2"
+
+# Same version wgpu-hal uses: only its types, for the VK_EXT_memory_budget query.
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+ash = { version = "0.38", default-features = false }

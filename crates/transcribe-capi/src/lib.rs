@@ -46,6 +46,8 @@ struct RegDevice {
     kind: CString,
     device_type: transcribe_device_type,
     backend: BackendKind,
+    /// Position in `list_devices` (a masked GPU leaves a gap here).
+    index: usize,
 }
 
 static DEVICES: OnceLock<Vec<RegDevice>> = OnceLock::new();
@@ -58,14 +60,16 @@ fn devices() -> &'static [RegDevice] {
         let gpu_ok = transcribe_allowed_backends() & TRANSCRIBE_BACKEND_MASK_VULKAN != 0;
         list_devices()
             .into_iter()
-            .filter(|d| gpu_ok || d.kind != BackendKind::Gpu)
-            .map(|d| match d.kind {
+            .enumerate()
+            .filter(|(_, d)| gpu_ok || d.kind != BackendKind::Gpu)
+            .map(|(index, d)| match d.kind {
                 BackendKind::Cpu => RegDevice {
                     name: cstring("CPU"),
                     description: cstring(&d.name),
                     kind: cstring("cpu"),
                     device_type: TRANSCRIBE_DEVICE_TYPE_CPU,
                     backend: BackendKind::Cpu,
+                    index,
                 },
                 BackendKind::Gpu => RegDevice {
                     name: cstring("Vulkan"),
@@ -73,6 +77,7 @@ fn devices() -> &'static [RegDevice] {
                     kind: cstring("vulkan"),
                     device_type: TRANSCRIBE_DEVICE_TYPE_GPU,
                     backend: BackendKind::Gpu,
+                    index,
                 },
             })
             .collect()
@@ -140,7 +145,7 @@ pub extern "C" fn transcribe_model_device(model: *const transcribe_model) -> tra
     };
     devices()
         .iter()
-        .find(|d| d.backend == m.backend)
+        .find(|d| d.backend == m.backend && m.gpu_device.is_none_or(|i| i == d.index))
         .map_or(std::ptr::null_mut(), |d| d as *const RegDevice as transcribe_device_t)
 }
 
@@ -151,6 +156,8 @@ pub extern "C" fn transcribe_model_device(model: *const transcribe_model) -> tra
 pub(crate) struct Model {
     pub(crate) path: PathBuf,
     pub(crate) backend: BackendKind,
+    /// The GPU it runs on (`LoadOptions::gpu_device`), fixed at load.
+    pub(crate) gpu_device: Option<usize>,
     pub(crate) arch: CString,
     /// `1 << transcribe_feature` for each supported feature.
     pub(crate) features: u32,
@@ -544,8 +551,8 @@ fn model_facts(path: &std::path::Path, arch: &str) -> (CString, std::collections
     (variant, meta, tok, transcribe_models::limits::model_limits(&g, arch))
 }
 
-pub(crate) fn load(path: &std::path::Path, backend: BackendKind, kv: KvType) -> Result<Box<dyn Session>, transcribe_status> {
-    let opts = LoadOptions { kv_type: kv, ..Default::default() };
+pub(crate) fn load(path: &std::path::Path, backend: BackendKind, gpu_device: Option<usize>, kv: KvType) -> Result<Box<dyn Session>, transcribe_status> {
+    let opts = LoadOptions { kv_type: kv, gpu_device, ..Default::default() };
     load_model_with(path, backend, &opts).map_err(|e| match e {
         SessionError::Gguf(transcribe_core::gguf::GgufError::Io(_)) => TRANSCRIBE_ERR_GGUF,
         e => status_of(&e),
@@ -569,7 +576,7 @@ pub unsafe extern "C" fn transcribe_model_load_file(
             Ok(p) => p,
             Err(st) => return st,
         };
-        let backend = match p.backend {
+        let mut backend = match p.backend {
             TRANSCRIBE_BACKEND_AUTO | TRANSCRIBE_BACKEND_CPU | TRANSCRIBE_BACKEND_CPU_ACCEL => BackendKind::Cpu,
             TRANSCRIBE_BACKEND_VULKAN => BackendKind::Gpu,
             _ => return TRANSCRIBE_ERR_BACKEND,
@@ -577,12 +584,28 @@ pub unsafe extern "C" fn transcribe_model_load_file(
         if backend == BackendKind::Gpu && !devices().iter().any(|d| d.backend == BackendKind::Gpu) {
             return TRANSCRIBE_ERR_BACKEND;
         }
+        let mut gpu_device = None;
+        if !p.device.is_null() {
+            let Some(d) = devices().iter().find(|d| (*d as *const RegDevice as transcribe_device_t) == p.device) else {
+                return TRANSCRIBE_ERR_INVALID_ARG;
+            };
+            if p.backend != TRANSCRIBE_BACKEND_AUTO && d.backend != backend {
+                return TRANSCRIBE_ERR_INVALID_ARG;
+            }
+            backend = d.backend;
+            gpu_device = (backend == BackendKind::Gpu).then_some(d.index);
+        } else if backend == BackendKind::Gpu {
+            gpu_device = match transcribe_core::backend::gpu_device_from_env() {
+                Ok(i) => i,
+                Err(_) => return TRANSCRIBE_ERR_INVALID_ARG,
+            };
+        }
         let path = PathBuf::from(CStr::from_ptr(path).to_string_lossy().into_owned());
         if !path.is_file() {
             return TRANSCRIBE_ERR_FILE_NOT_FOUND;
         }
         let t0 = Instant::now();
-        let mut session = match load(&path, backend, KvType::Auto) {
+        let mut session = match load(&path, backend, gpu_device, KvType::Auto) {
             Ok(s) => s,
             Err(st) => return st,
         };
@@ -604,6 +627,7 @@ pub unsafe extern "C" fn transcribe_model_load_file(
         let model = Box::new(Model {
             path,
             backend,
+            gpu_device,
             arch: cstring(session.arch()),
             features,
             supports_streaming,
@@ -660,7 +684,7 @@ pub unsafe extern "C" fn transcribe_session_init(
         let preloaded = if kv == KvType::Auto { m.preloaded.lock().ok().and_then(|mut g| g.take()) } else { None };
         let inner = match preloaded {
             Some(s) => s,
-            None => match load(&m.path, m.backend, kv) {
+            None => match load(&m.path, m.backend, m.gpu_device, kv) {
                 Ok(s) => s,
                 Err(st) => return st,
             },

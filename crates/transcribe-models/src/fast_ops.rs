@@ -1208,7 +1208,7 @@ mod tests {
     #[ignore]
     fn gpu_conv_rewrites_match_direct() {
         use transcribe_core::backend::Gpu;
-        transcribe_core::backend::init_gpu();
+        transcribe_core::backend::init_gpu(None).unwrap();
         let dev = Default::default();
         let g = |v: Tensor<Cpu, 4>| Tensor::<Gpu, 4>::from_data(v.into_data(), &dev);
         let diff = |a: Tensor<Gpu, 4>, b: Tensor<Gpu, 4>| {
@@ -1236,7 +1236,7 @@ mod tests {
     #[ignore]
     fn gpu_matmul_matches_burn() {
         use transcribe_core::backend::Gpu;
-        transcribe_core::backend::init_gpu();
+        transcribe_core::backend::init_gpu(None).unwrap();
         let dev = Default::default();
         fn g<const D: usize>(v: Tensor<Cpu, D>, dev: &<Gpu as Backend>::Device) -> Tensor<Gpu, D> {
             Tensor::from_data(v.into_data(), dev)
@@ -1341,7 +1341,7 @@ mod tests {
     #[ignore]
     fn gpu_attention_matches_reference() {
         use transcribe_core::backend::Gpu;
-        transcribe_core::backend::init_gpu();
+        transcribe_core::backend::init_gpu(None).unwrap();
         let dev = Default::default();
         let g = |v: Tensor<Cpu, 2>| Tensor::<Gpu, 2>::from_data(v.into_data(), &dev);
         let (q, k, v) = (g(t([70, 24], 91)), g(t([53, 24], 92)), g(t([53, 24], 93)));

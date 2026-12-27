@@ -3,8 +3,9 @@
 //! registry (Metal / Vulkan / CUDA / CPU) with two families: CPU and wgpu
 //! (Vulkan; Metal on macOS — burn's `AutoGraphicsApi`, never DX12 or GL).
 
+use burn::backend::wgpu::WgpuDevice;
 use burn::backend::{NdArray, Wgpu};
-use wgpu::{AdapterInfo, Backends, DeviceType, Instance, InstanceDescriptor};
+use wgpu::{Adapter, AdapterInfo, Backends, DeviceType, Instance, InstanceDescriptor};
 
 /// CPU backend type (f32).
 pub type Cpu = NdArray<f32>;
@@ -20,11 +21,22 @@ pub enum BackendKind {
     Gpu,
 }
 
-/// One enumerable compute device.
+/// One enumerable compute device. Its position in [`list_devices`] is the
+/// index `--device` and `TRANSCRIBE_GPU_DEVICE` take.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub kind: BackendKind,
     pub name: String,
+    /// Device-local memory, when the driver reports it.
+    pub memory: Option<GpuMemory>,
+}
+
+/// A GPU's device-local memory, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuMemory {
+    pub total: u64,
+    /// What this process can still allocate, other processes' use discounted.
+    pub free: u64,
 }
 
 /// The wgpu backends burn's `Gpu` actually runs on: cubecl's
@@ -48,44 +60,116 @@ fn adapter_rank(device_type: DeviceType) -> u8 {
     }
 }
 
+struct GpuAdapter {
+    adapter: Adapter,
+    info: AdapterInfo,
+    /// How cubecl names this adapter; `None` for `DeviceType::Other`, which it
+    /// can only bind as the default device.
+    device: Option<WgpuDevice>,
+}
+
+/// cubecl's name for each adapter: its position among those of the same type,
+/// in enumeration order.
+fn cubecl_devices(types: &[DeviceType]) -> Vec<Option<WgpuDevice>> {
+    types
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let n = types[..i].iter().filter(|p| *p == t).count();
+            match t {
+                DeviceType::DiscreteGpu => Some(WgpuDevice::DiscreteGpu(n)),
+                DeviceType::IntegratedGpu => Some(WgpuDevice::IntegratedGpu(n)),
+                DeviceType::VirtualGpu => Some(WgpuDevice::VirtualGpu(n)),
+                DeviceType::Cpu | DeviceType::Other => None,
+            }
+        })
+        .collect()
+}
+
 /// Adapters on burn's backend, best first: element 0 is the one burn binds.
-fn gpu_adapters() -> Vec<AdapterInfo> {
+fn gpu_adapters() -> Vec<GpuAdapter> {
     let backends = gpu_backends();
     let instance = Instance::new(&InstanceDescriptor {
         backends,
         ..Default::default()
     });
-    let mut infos: Vec<AdapterInfo> = instance
-        .enumerate_adapters(backends)
-        .iter()
-        .map(|a| a.get_info())
+    let found = instance.enumerate_adapters(backends);
+    let infos: Vec<AdapterInfo> = found.iter().map(|a| a.get_info()).collect();
+    let types: Vec<DeviceType> = infos.iter().map(|i| i.device_type).collect();
+    let mut out: Vec<GpuAdapter> = found
+        .into_iter()
+        .zip(infos)
+        .zip(cubecl_devices(&types))
+        .map(|((adapter, info), device)| GpuAdapter { adapter, info, device })
         .collect();
-    infos.sort_by_key(|i| adapter_rank(i.device_type)); // stable, like wgpu
-    infos
+    out.sort_by_key(|a| adapter_rank(a.info.device_type)); // stable, like wgpu
+    out
+}
+
+/// Largest device-local Vulkan heap and what `VK_EXT_memory_budget` says this
+/// process can still take from it.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn gpu_memory(adapter: &Adapter) -> Option<GpuMemory> {
+    use ash::{ext, vk};
+    // SAFETY: the raw handles are only used for property queries inside the
+    // callback, while wgpu keeps the adapter and its instance alive.
+    unsafe {
+        adapter.as_hal::<wgpu::hal::api::Vulkan, _, _>(|hal| {
+            let hal = hal?;
+            let instance = hal.shared_instance().raw_instance();
+            let physical = hal.raw_physical_device();
+            let extensions = instance.enumerate_device_extension_properties(physical).ok()?;
+            if !extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(ext::memory_budget::NAME)) {
+                return None;
+            }
+            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+            instance.get_physical_device_memory_properties2(physical, &mut props);
+            let heaps = props.memory_properties;
+            (0..heaps.memory_heap_count as usize)
+                .filter(|&i| heaps.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .max_by_key(|&i| heaps.memory_heaps[i].size)
+                .map(|i| GpuMemory {
+                    total: heaps.memory_heaps[i].size,
+                    free: budget.heap_budget[i].saturating_sub(budget.heap_usage[i]),
+                })
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn gpu_memory(_: &Adapter) -> Option<GpuMemory> {
+    None
 }
 
 /// Enumerate available devices: always the CPU, then the hardware adapters
 /// burn can run on, the one it binds by default first. Software rasterizers
 /// (llvmpipe, SwiftShader) are left out: slower than the CPU backend.
 pub fn list_devices() -> Vec<DeviceInfo> {
-    let mut out = Vec::new();
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    out.push(DeviceInfo {
+    let cpu = DeviceInfo {
         kind: BackendKind::Cpu,
         name: format!("cpu ({threads} threads)"),
+        memory: None,
+    };
+    let gpus = gpu_adapters().into_iter().filter(|a| a.info.device_type != DeviceType::Cpu).map(|a| DeviceInfo {
+        kind: BackendKind::Gpu,
+        name: format!("{} ({:?})", a.info.name, a.info.backend),
+        memory: gpu_memory(&a.adapter),
     });
-    for info in gpu_adapters() {
-        if info.device_type == DeviceType::Cpu {
-            continue;
+    std::iter::once(cpu).chain(gpus).collect()
+}
+
+/// The GPU `TRANSCRIBE_GPU_DEVICE` asks for, as a [`list_devices`] index.
+pub fn gpu_device_from_env() -> Result<Option<usize>, String> {
+    match std::env::var("TRANSCRIBE_GPU_DEVICE") {
+        Ok(v) if !v.trim().is_empty() => {
+            v.trim().parse().map(Some).map_err(|_| format!("TRANSCRIBE_GPU_DEVICE={v}: not a device index"))
         }
-        out.push(DeviceInfo {
-            kind: BackendKind::Gpu,
-            name: format!("{} ({:?})", info.name, info.backend),
-        });
+        _ => Ok(None),
     }
-    out
 }
 
 /// Pick a backend: `Gpu` if the adapter burn would bind is hardware, else `Cpu`.
@@ -93,7 +177,7 @@ pub fn pick_backend(prefer_gpu: bool) -> BackendKind {
     if prefer_gpu
         && gpu_adapters()
             .first()
-            .is_some_and(|i| i.device_type != DeviceType::Cpu)
+            .is_some_and(|a| a.info.device_type != DeviceType::Cpu)
     {
         return BackendKind::Gpu;
     }
@@ -108,6 +192,28 @@ mod tests {
     fn gpu_enumeration_never_loads_gl() {
         assert!(!gpu_backends().contains(Backends::GL));
         assert!(!gpu_backends().is_empty());
+    }
+
+    #[test]
+    fn cubecl_indices_count_per_type() {
+        use DeviceType::*;
+        assert_eq!(
+            cubecl_devices(&[IntegratedGpu, DiscreteGpu, Cpu, DiscreteGpu, Other, VirtualGpu]),
+            [
+                Some(WgpuDevice::IntegratedGpu(0)),
+                Some(WgpuDevice::DiscreteGpu(0)),
+                None,
+                Some(WgpuDevice::DiscreteGpu(1)),
+                None,
+                Some(WgpuDevice::VirtualGpu(0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn gpu_index_must_name_a_gpu() {
+        assert!(init_gpu(Some(0)).is_err(), "0 is the CPU");
+        assert!(init_gpu(Some(list_devices().len())).is_err());
     }
 
     #[test]
@@ -133,7 +239,9 @@ mod tests {
     }
 }
 
-/// Initialize the default wgpu device once, before any tensor touches it.
+/// Initialize a GPU before any tensor touches it (once per device) and return
+/// it with its memory as it was before this load. `index` is a
+/// [`list_devices`] position; `None` binds wgpu's high-performance default.
 ///
 /// cubecl's default `SubSlices` allocator carves tensors out of pages sized
 /// from `max_storage_buffer_binding_size` (GiB-scale on desktop Vulkan): one
@@ -142,13 +250,28 @@ mod tests {
 /// each tensor a buffer of its own size instead (~3.6 GiB for that model).
 ///
 /// `TRANSCRIBE_GPU_MEMORY=subslices` restores the cubecl default for A/B runs.
-pub fn init_gpu() {
+pub fn init_gpu(index: Option<usize>) -> Result<(WgpuDevice, Option<GpuMemory>), String> {
     use burn::backend::wgpu::graphics::AutoGraphicsApi;
-    use burn::backend::wgpu::{init_setup, MemoryConfiguration, RuntimeOptions, WgpuDevice};
-    use std::sync::Once;
+    use burn::backend::wgpu::{init_setup, MemoryConfiguration, RuntimeOptions};
+    use std::sync::Mutex;
 
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    let adapters = gpu_adapters();
+    let (device, adapter) = match index {
+        None => (WgpuDevice::default(), adapters.first().ok_or("no GPU found")?),
+        Some(i) => {
+            let a = i
+                .checked_sub(1) // 0 is the CPU
+                .and_then(|i| adapters.iter().filter(|a| a.info.device_type != DeviceType::Cpu).nth(i))
+                .ok_or_else(|| format!("device {i} is not a GPU (see `transcribe devices`)"))?;
+            let device = a.device.clone().ok_or_else(|| format!("{} can only be used as the default GPU", a.info.name))?;
+            (device, a)
+        }
+    };
+    let memory = gpu_memory(&adapter.adapter);
+
+    static READY: Mutex<Vec<WgpuDevice>> = Mutex::new(Vec::new());
+    let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+    if !ready.contains(&device) {
         let memory_config = match std::env::var("TRANSCRIBE_GPU_MEMORY").as_deref() {
             Ok("subslices") => MemoryConfiguration::SubSlices,
             _ => MemoryConfiguration::ExclusivePages,
@@ -157,8 +280,10 @@ pub fn init_gpu() {
             memory_config,
             ..RuntimeOptions::default()
         };
-        init_setup::<AutoGraphicsApi>(&WgpuDevice::default(), options);
-    });
+        init_setup::<AutoGraphicsApi>(&device, options);
+        ready.push(device.clone());
+    }
+    Ok((device, memory))
 }
 
 /// Keep glibc from handing freed heap back to the kernel between ops.
