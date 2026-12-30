@@ -444,6 +444,7 @@ impl GgufFile {
                 items
                     .iter()
                     .filter_map(|v| match v {
+                        MetaValue::U8(v) => Some(*v as u32),
                         MetaValue::U32(v) => Some(*v),
                         MetaValue::U64(v) => Some(*v as u32),
                         MetaValue::I32(v) => Some(*v as u32),

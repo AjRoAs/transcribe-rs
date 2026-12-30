@@ -1,6 +1,6 @@
 # Supported ASR Families & Capabilities
 
-All 20 ASR families run on CPU (AVX2/AVX-512) and GPU (Vulkan/Metal), load quantized GGUF weights, apply LoRA adapters at inference (`--lora`, unmerged on quantized/half weights), and support windowed streaming (`Streamer` / LocalAgreement-2) when native streaming is unavailable.
+All ASR families run on CPU (AVX2/AVX-512) and, except `tinyasr`, GPU (Vulkan/Metal), load quantized GGUF weights, apply LoRA adapters at inference (`--lora`, unmerged on quantized/half weights), and support windowed streaming (`Streamer` / LocalAgreement-2) when native streaming is unavailable.
 
 ## ASR Capability Matrix
 
@@ -27,6 +27,7 @@ All 20 ASR families run on CPU (AVX2/AVX-512) and GPU (Vulkan/Metal), load quant
 | `moss` | Whisper-Med + VQAdaptor + LLM | Segment | — | Fixed | Prompt, Vocab* | Joint diarization, Abort, Spec (opt-in) | Yes | Yes |
 | `wav2vec2` *(Rust-only)* | CNN raw PCM + Transformer CTC (HF; also omniASR CTC) | Word, Token | — | Multi* (`-l`) | Vocab (phrase boost) | — | — | Yes |
 | `omniasr` *(Rust-only)* | wav2vec2 encoder + Llama decoder (omniASR-LLM) | Segment (30 s chunks) | — | 1,600+ (`-l` ISO 639-1 / `xxx_Xxxx`, auto) | — | — | Yes | Yes |
+| `tinyasr` *(Rust-only)* | Zipformer2 + RNN-T / TDT, beam 4 (audio.cpp GGUFs, `general.architecture = audiocpp`) | Word, Token | — | Multi (`-l`; not detected, English or the first of the pack by default) | — | CPU only; the Zapformer packs are not supported; longer audio is cut into segments of up to 20 s | — | — |
 
 `*` Depends on model-variant capability flags stored in the GGUF metadata.
 

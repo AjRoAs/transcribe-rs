@@ -805,7 +805,7 @@ pub unsafe extern "C" fn transcribe_model_get_capabilities(
     let mut c: transcribe_capabilities = zeroed();
     c.native_sample_rate = 16000;
     c.max_timestamp_kind = match arch {
-        "whisper" | "parakeet" | "granite5_ctc" | "medasr" | "gigaam" | "wav2vec2" => TRANSCRIBE_TIMESTAMPS_TOKEN,
+        "whisper" | "parakeet" | "granite5_ctc" | "medasr" | "gigaam" | "wav2vec2" | "tinyasr" => TRANSCRIBE_TIMESTAMPS_TOKEN,
         "sensevoice" | "canary" => TRANSCRIBE_TIMESTAMPS_WORD,
         _ => TRANSCRIBE_TIMESTAMPS_NONE,
     };

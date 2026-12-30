@@ -13,3 +13,4 @@ rayon = { workspace = true }
 libm = { workspace = true }
 gemm = { workspace = true }
 fancy-regex = "0.14"
+serde_json = "1"

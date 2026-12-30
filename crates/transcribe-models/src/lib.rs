@@ -21,6 +21,7 @@ pub mod granite_nar;
 pub mod lora_train;
 mod qlora;
 pub mod medasr;
+pub mod tinyasr;
 pub mod moonshine;
 pub mod moonshine_streaming;
 pub mod limits;
@@ -254,8 +255,13 @@ pub fn load_model_with(path: &Path, kind: BackendKind, opts: &LoadOptions) -> Re
         .map_err(|e| match e {
             GgufError::MissingKey(_) => SessionError::UnknownArch("<missing general.architecture>".into()),
             other => SessionError::Gguf(other),
-        })?
-        .to_string();
+        })?;
+    // audio.cpp puts its own name there and the family in a key of its own.
+    let arch = match arch {
+        "audiocpp" => gguf.get_str("audiocpp.model_spec.family").unwrap_or(arch),
+        arch => arch,
+    }
+    .to_string();
     for (lora, strength) in &opts.loras {
         let adapter = transcribe_core::lora::LoraAdapter::load(lora, Some(&arch))?;
         if let Some(base) = adapter.base_arch.as_deref().filter(|b| *b != arch) {
@@ -324,6 +330,7 @@ fn load_arch<B: Backend>(gguf: &GgufFile, arch: &str, device: B::Device) -> Resu
         "funasr_nano" => Ok(Box::new(funasr_nano::FunasrNano::<B>::load(gguf, &device)?)),
         "gigaam" => Ok(Box::new(gigaam::Gigaam::<B>::load(gguf, &device)?)),
         "medasr" => Ok(Box::new(medasr::MedAsr::<B>::load(gguf, &device)?)),
+        "tinyasr" => Ok(Box::new(tinyasr::TinyAsr::load(gguf)?)),
         "wav2vec2" => Ok(Box::new(wav2vec2::Wav2Vec2::<B>::load(gguf, &device)?)),
         "omniasr" => Ok(Box::new(omniasr::OmniAsr::<B>::load(gguf, &device)?)),
         "sava" => Ok(Box::new(sava::Sava::<B>::load(gguf, &device)?)),

@@ -261,7 +261,7 @@ fn mixed_radix_fft_f32(
 }
 
 /// In-place radix-2 Cooley-Tukey FFT (fp64). n must be a power of 2.
-fn fft_radix2(data: &mut [f64], n: usize) {
+pub fn fft_radix2(data: &mut [f64], n: usize) {
     // Bit-reversal permutation.
     let mut j = 0usize;
     for i in 1..n {
