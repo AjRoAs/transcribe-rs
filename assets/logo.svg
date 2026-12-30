@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1091 256" role="img" aria-label="transcribe">
+  <clipPath id="field-transcribe"><path d="M128 18 222 47V126C222 184 182 221 128 239 74 221 34 184 34 126V47Z"/></clipPath>
+  <path fill="#DC5033" d="M128 6 233 38V126C233 191 188 231 128 251 68 231 23 191 23 126V38Z"/>
+  <g clip-path="url(#field-transcribe)">
+    <path fill="#141414" d="M0 0H256V256H0Z"/>
+    <!-- Tongs: the origin is the rivet -->
+    <g transform="translate(128 58) rotate(180)">
+      <path fill="none" stroke="#5c5c5c" stroke-width="17" transform="scale(-1 1)" d="M-56-122Q-70-106 -70-82C-70-34-16-26 0 0L46 130"/>
+      <path fill="none" stroke="#b8b8b8" stroke-width="17" d="M-56-122Q-70-106 -70-82C-70-34-16-26 0 0L46 130"/>
+      <path fill="none" stroke="#fff" stroke-width="5" d="M-61-126Q-76-107 -76-82C-76-30-20-21-6 2L40 131"/>
+      <circle r="14" fill="#DC5033"/><circle r="6" fill="#141414"/>
+    </g>
+    <!-- Microphone -->
+    <g transform="translate(128 138) scale(.92)">
+      <path fill="#DC5033" d="M-33-23A33 33 0 0 1 33-23V-9A33 33 0 0 1-33-9Z"/>
+      <path fill="none" stroke="#141414" stroke-width="6" d="M-34-29H-13M-34-16H-13M-34-3H-13M34-29H13M34-16H13M34-3H13"/>
+      <path fill="none" stroke="#b8b8b8" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" d="M-57-18V-12A57 53 0 0 0 57-12V-18M0 41V60M-27 60H27"/>
+    </g>
+    <!-- Anvil face -->
+    <path fill="#b8b8b8" d="M0 200H256V256H0Z"/>
+    <path fill="#fff" d="M0 200H256V210H0Z"/>
+  </g>
+  <!-- The word "transcribe", drawn so that it needs no font -->
+  <g fill="none" stroke="#DC5033" stroke-width="20">
+    <path d="M298 60V162A20 20 0 0 0 318 182H328M276 104H328"/>
+    <path d="M358 182V94M358 138A34 34 0 0 1 392 104H400"/>
+    <path d="M423 138A34 34 0 1 1 491 138A34 34 0 1 1 423 138M491 94V182"/>
+    <path d="M531 94V182M531 134A30 30 0 0 1 591 134V182"/>
+    <path d="M674 117C669 108 660 104 649 104 635 104 626 111 626 121 626 145 676 131 676 155 676 166 665 172 651 172 638 172 628 167 622 157"/>
+    <path d="M763 115A34 34 0 1 0 763 161"/>
+    <path d="M793 182V94M793 138A34 34 0 0 1 827 104H835"/>
+    <path d="M865 94V182"/>
+    <path d="M905 48V182M905 138A34 34 0 1 1 973 138A34 34 0 1 1 905 138"/>
+    <path d="M1001 140H1069M1069 146V138A34 34 0 1 0 1058 163"/>
+  </g>
+  <circle cx="865" cy="68" r="12" fill="#DC5033"/>
+</svg>
