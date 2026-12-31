@@ -908,7 +908,8 @@ impl QuantBlocks {
     }
 }
 
-fn q4_blocks_from_bytes(dtype: GgmlType, bytes: &[u8]) -> Option<Q4Blocks> {
+/// Q4_0, Q4_1, Q5_0, Q5_1, Q4_K or Q5_K bytes in the integer kernels' layout; `None` for others.
+pub fn q4_blocks_from_bytes(dtype: GgmlType, bytes: &[u8]) -> Option<Q4Blocks> {
     let mut q = Q4Blocks::default();
     match dtype {
         GgmlType::Q4_0 => {

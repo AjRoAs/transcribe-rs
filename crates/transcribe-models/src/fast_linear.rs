@@ -11,6 +11,7 @@ use std::any::{Any, TypeId};
 
 use transcribe_core::backend::Backend;
 use transcribe_core::tensor::{Int, Tensor, TensorData};
+use forja::backend::Backend as _;
 use half::f16;
 use rayon::prelude::*;
 use transcribe_core::backend::{Cpu, Gpu};
@@ -672,9 +673,18 @@ fn unpack_q4_rows(w: &Q4Blocks, r0: usize, rows: usize, k: usize, dst: &mut [u8]
 }
 
 /// [`matmul_f32_q4_cpu`] for Q4_K/Q5_K weights with AVX-512 VNNI and at
-/// least eight activation and weight rows (encoders, LLM prefill).
+/// least eight activation and weight rows (encoders, LLM prefill). `unpack(r0, rows, dst)` writes
+/// the codes of those weight rows, one per byte.
 #[cfg(target_arch = "x86_64")]
-fn matmul_f32_q4k_vnni(x: &[f32], m: usize, k: usize, w: &Q4Blocks, n: usize, bias: Option<&[f32]>) -> Vec<f32> {
+fn matmul_f32_q4k_vnni(
+    x: &[f32],
+    m: usize,
+    k: usize,
+    w: &Q4Blocks,
+    unpack: impl Fn(usize, usize, &mut [u8]) + Sync,
+    n: usize,
+    bias: Option<&[f32]>,
+) -> Vec<f32> {
     let (nb, n_sb) = (k / 32, k / 256);
     crate::quant_cpu::band_matmul_vnni(
         x,
@@ -684,11 +694,81 @@ fn matmul_f32_q4k_vnni(x: &[f32], m: usize, k: usize, w: &Q4Blocks, n: usize, bi
         bias,
         256,
         |xq| q4_offset_term(&xq.sum, &w.offsets(0, n * nb), m, n, nb),
-        |r0, rows, dst| unpack_q4_rows(w, r0, rows, k, dst),
+        unpack,
         // SAFETY: VNNI was detected by the caller; the band holds rows
         // `r..r + 8` and `sc`/`d` are consecutive rows of `w`.
         |wu, r, xt, dxt, res| unsafe { q4k_band_vnni(wu.as_ptr(), k, w.k_sc[r * nb..].as_ptr(), w.k_d[r * n_sb..].as_ptr(), xt, dxt, res) },
     )
+}
+
+/// Q4_K weights as the GGUF stores them, for CPUs with AVX-512 VNNI: forja multiplies a few rows by
+/// them (decoder steps), [`matmul_f32_q4k_vnni`] many. Qwen3-ASR-0.6B takes 23 % less
+/// time so on 4 threads, about half of it because forja uses all of them and [`step_pool`] two.
+pub(crate) struct Q4KStored {
+    /// Superblocks of 36 words; the last 32 hold the codes.
+    words: forja::backend::Buf,
+    /// Scales and offsets, without the codes.
+    head: Q4Blocks,
+}
+
+impl Q4KStored {
+    /// Words of a superblock of 256 weights.
+    const SUPER: usize = 36;
+
+    fn new(bytes: &[u8], mut head: Q4Blocks) -> Self {
+        let words = bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        head.codes = Vec::new();
+        Self { words: forja::backend::cpu::Cpu.upload(words), head }
+    }
+
+    /// Rows `r0..r0 + rows` of `k` weights, one byte per code in element order.
+    fn unpack(&self, r0: usize, rows: usize, k: usize, dst: &mut [u8]) {
+        let row = k / 256 * Self::SUPER;
+        let words = forja::backend::cpu::Cpu.host(&self.words).expect("host memory");
+        for (sb, out) in words[r0 * row..(r0 + rows) * row].chunks_exact(Self::SUPER).zip(dst.chunks_exact_mut(256)) {
+            // Eight words hold two blocks of 32: one in the low nibbles, the next in the high ones.
+            for (pair, out) in sb[4..].chunks_exact(8).zip(out.chunks_exact_mut(64)) {
+                let (lo, hi) = out.split_at_mut(32);
+                let mut bytes = [0u8; 32];
+                bytes.chunks_exact_mut(4).zip(pair).for_each(|(b, w)| b.copy_from_slice(&w.to_le_bytes()));
+                for j in 0..32 {
+                    lo[j] = bytes[j] & 0x0F;
+                    hi[j] = bytes[j] >> 4;
+                }
+            }
+        }
+    }
+
+    fn row_into(&self, r: usize, k: usize, out: &mut Vec<f32>) {
+        let mut codes = vec![0u8; k];
+        self.unpack(r, 1, k, &mut codes);
+        for (i, codes) in codes.chunks_exact(32).enumerate() {
+            let b = r * (k / 32) + i;
+            let (scale, offset) = (self.head.block_scale(b), self.head.block_offset(b));
+            out.extend(codes.iter().map(|&c| scale * c as f32 - offset));
+        }
+    }
+
+    fn matmul(&self, x: &[f32], m: usize, k: usize, n: usize, bias: Option<&[f32]>) -> Vec<f32> {
+        #[cfg(target_arch = "x86_64")]
+        if m >= 8 && n >= 8 {
+            return matmul_f32_q4k_vnni(x, m, k, &self.head, |r0, rows, dst| self.unpack(r0, rows, k, dst), n, bias);
+        }
+        let cpu = forja::backend::cpu::Cpu;
+        let product = || {
+            let x = cpu.upload(x[..m * k].iter().map(|v| v.to_bits()).collect());
+            let y = cpu.matmul_packed(&x, &self.words, forja::DType::Q4K, [m, k, n]).expect("forja's CPU multiplies Q4_K");
+            cpu.host(&y).expect("host memory")[..m * n].iter().map(|&b| f32::from_bits(b)).collect::<Vec<_>>()
+        };
+        // forja has its own threads, one per core, unless the caller is in a pool.
+        static LIMITED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let limited = *LIMITED.get_or_init(|| std::env::var_os("TRANSCRIBE_STEP_THREADS").is_some());
+        let mut y = if limited { step_pool().install(product) } else { product() };
+        if let Some(b) = bias {
+            y.chunks_mut(n).for_each(|row| row.iter_mut().zip(b).for_each(|(o, b)| *o += b));
+        }
+        y
+    }
 }
 
 /// `-sum_b offset[r][b] * xsum[i][b]` for every output, as `[m, n]`: a small
@@ -810,7 +890,7 @@ pub(crate) fn matmul_f32_q4_cpu(
     #[cfg(target_arch = "x86_64")]
     if k % 256 == 0 && w.k_sc.len() * 32 == n * k && w.k_m.len() == w.k_sc.len() && use_avx2 {
         if m >= 8 && n >= 8 && has_avx512_vnni() {
-            return matmul_f32_q4k_vnni(x, m, k, w, n, bias);
+            return matmul_f32_q4k_vnni(x, m, k, w, |r0, rows, dst| unpack_q4_rows(w, r0, rows, k, dst), n, bias);
         }
         return matmul_f32_q4k_avx2(x, m, k, w, n, bias);
     }
@@ -1213,6 +1293,8 @@ pub(crate) enum HostW {
     /// fast the weights stream through memory, so this is 2-3x less traffic
     /// than f16.
     Q4(Q4Blocks),
+    /// Q4_K on CPUs with AVX-512 VNNI.
+    Q4K(Q4KStored),
     /// Q6_K codes (~0.82 byte per weight), see [`crate::quant_cpu`].
     Q6K(Q6KBlocks),
     /// Q8_0 bytes (~1.06 byte per weight), see [`crate::quant_cpu`].
@@ -1241,6 +1323,7 @@ impl HostW {
                 out.resize(start + k, 0.0);
                 q.dequantize_into(r * k, &mut out[start..]);
             }
+            HostW::Q4K(q) => q.row_into(r, k, out),
             HostW::Q6K(q) => {
                 out.resize(start + k, 0.0);
                 q.dequantize_into(r * k, &mut out[start..]);
@@ -1261,6 +1344,7 @@ impl HostW {
             HostW::F16(w) => matmul_f32_f16_cpu(x, m, k, w, n, bias),
             HostW::F32(w) => matmul_f32_f32_cpu(x, m, k, w, n, bias),
             HostW::Q4(q) => matmul_f32_q4_cpu(x, m, k, q, n, bias),
+            HostW::Q4K(q) => q.matmul(x, m, k, n, bias),
             HostW::Q6K(q) => crate::quant_cpu::matmul_f32_q6k_cpu(x, m, k, q, n, bias),
             HostW::Q8(q) => crate::quant_cpu::matmul_f32_q8_cpu(x, m, k, q, n, bias),
         }
@@ -1304,6 +1388,11 @@ impl HostW {
         let avx2 = has_avx2_fma();
         let q = if unmerged { gguf.load_quant_unmerged(name)? } else { gguf.load_quant(name)? };
         Ok(match q {
+            Some(QuantBlocks::Q4(q)) if t.dtype == GgmlType::Q4K && in_dim % 256 == 0 && has_avx512_vnni() => {
+                let stored = Q4KStored::new(gguf.tensor_bytes(name)?, q);
+                gguf.release(name);
+                Some(HostW::Q4K(stored))
+            }
             Some(QuantBlocks::Q4(q)) => Some(HostW::Q4(q)),
             Some(QuantBlocks::Q6K(q)) if avx2 && in_dim % 256 == 0 => Some(HostW::Q6K(q)),
             Some(QuantBlocks::Q8(q)) if avx2 => Some(HostW::Q8(q)),
@@ -1926,6 +2015,43 @@ mod tests {
             let d = got.iter().zip(&want).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
             let peak = want.iter().fold(0.0f32, |a, v| a.max(v.abs()));
             assert!(d < 0.01 * peak, "m={m} max diff {d} (peak {peak})");
+        }
+    }
+
+    /// Q4_K read as the GGUF stores it, on both sides of the row counts where the kernel changes.
+    #[test]
+    fn stored_q4k_matches_dequantized_weights() {
+        if !has_avx512_vnni() {
+            return;
+        }
+        for (k, n) in [(512usize, 37usize), (256, 5)] {
+            let mut bytes: Vec<u8> = (0..n * k / 256 * 144).map(|i| (i * 37 % 251) as u8).collect();
+            for (i, b) in bytes.chunks_exact_mut(144).enumerate() {
+                b[..2].copy_from_slice(&f16::from_f32(0.002 + (i % 5) as f32 * 0.0007).to_le_bytes());
+                b[2..4].copy_from_slice(&f16::from_f32(0.001 + (i % 3) as f32 * 0.0004).to_le_bytes());
+            }
+            let blocks = transcribe_core::gguf::q4_blocks_from_bytes(GgmlType::Q4K, &bytes).unwrap();
+            let mut w = vec![0.0f32; n * k];
+            blocks.dequantize_into(0, &mut w);
+            let q = Q4KStored::new(&bytes, blocks.clone());
+            let mut rows = Vec::new();
+            (0..n).for_each(|r| q.row_into(r, k, &mut rows));
+            assert_eq!(rows, w);
+            let b: Vec<f32> = (0..n).map(|i| i as f32 * 0.01).collect();
+            for m in [1usize, 2, 7, 8, 13, 49] {
+                let x: Vec<f32> = (0..m * k).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05).collect();
+                let want = matmul_f32_f32_cpu(&x, m, k, &w, n, Some(&b));
+                let got = q.matmul(&x, m, k, n, Some(&b));
+                let other = matmul_f32_q4_cpu(&x, m, k, &blocks, n, Some(&b));
+                assert_eq!(got.len(), m * n);
+                for (i, ((got, want), other)) in got.iter().zip(&want).zip(&other).enumerate() {
+                    // Activations up to 0.7 rounded to 1/127 of that: half a step per weight at most.
+                    let most = w[i % n * k..][..k].iter().map(|w| w.abs()).sum::<f32>() * 0.7 / 254.0;
+                    assert!((got - want).abs() <= most * 1.01, "{k}x{n} m={m} at {i}: {got} against {want}");
+                    // Both kernels round alike: the rest is f32 noise.
+                    assert!((got - other).abs() <= most * 1e-3, "{k}x{n} m={m} at {i}: {got} against {other}");
+                }
+            }
         }
     }
 
