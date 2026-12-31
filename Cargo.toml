@@ -28,3 +28,21 @@ clap = { version = "4", features = ["derive"] }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# To try a change at full speed while developing: `--profile quick`. Rebuilds many times sooner than
+# release; measure final speed with release only.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 256
+incremental = true
+
+# Every model family for three backends: most of the build. It runs about as fast.
+[profile.quick.package.transcribe-models]
+opt-level = 1
+
+[profile.dev]
+debug = "line-tables-only" # Enough for backtraces; full debug info takes long to write and link.
+
+[profile.dev.package."*"]
+debug = false

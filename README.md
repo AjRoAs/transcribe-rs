@@ -16,6 +16,7 @@ Pure-Rust port of [transcribe.cpp](https://github.com/handy-computer/transcribe.
 ```bash
 cargo test --workspace
 cargo build --release
+cargo build --profile quick   # while developing: near release speed, rebuilds in seconds
 ```
 
 `forja-rs` is a path dependency: clone it next to this repository. The last version on Burn is the branch `archivo/burn`; [docs/BURN-VS-FORJA.md](docs/BURN-VS-FORJA.md) compares both.
