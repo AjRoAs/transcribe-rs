@@ -10,6 +10,10 @@ name = "transcribe-quantize"
 path = "src/quantize.rs"
 
 [[bin]]
+name = "transcribe-import"
+path = "src/import.rs"
+
+[[bin]]
 name = "transcribe-lora"
 path = "src/lora.rs"
 

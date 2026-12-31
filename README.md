@@ -2,14 +2,14 @@
 
 <img src="assets/logo.svg" alt="transcribe logo: a shield with tongs lowering a red-hot microphone onto the anvil" width="420">
 
-Pure-Rust port of [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp): GGUF speech-to-text, VAD, diarization, language ID, and turn detection on CPU and GPU (Vulkan / Metal) over [forja-rs](https://github.com/AjRoAs/forja-rs), our pure-Rust tensor library.
+Pure-Rust speech engine inspired by [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp): GGUF speech-to-text, VAD, diarization, language ID, and turn detection on CPU and GPU (Vulkan / Metal) over [forja-rs](https://github.com/AjRoAs/forja-rs), our pure-Rust tensor library.
 
 ## Workspace
 
 - `crates/transcribe-core` — tensors (`tensor`: typed rank and backend, lazy views, over forja), GGUF reader & dequantizer (F32/F16/BF16, Q4–Q6_K), audio decoding (`symphonia`), mel/Kaldi frontends, tokenizers, CPU/GPU backend selection, `Session` / `StreamSession` traits.
 - `crates/transcribe-models` — All 25 model families plus `wav2vec2` (Hugging Face `Wav2Vec2ForCTC`; convert with `scripts/convert-wav2vec2.py`) and `omniasr` (Meta omniASR-LLM; `scripts/convert-omniasr.py`) and `tinyasr` (Telegram TinyASR, Zipformer2 packs in audio.cpp's GGUF format): (`whisper`, `parakeet`, `moonshine`, `moonshine_streaming`, `voxtral`, `voxtral_realtime`, `canary`, `canary_qwen`, `qwen3_asr`, `cohere`, `cohere_v2`, `granite`, `granite_nar`, `granite5_ctc`, `sensevoice`, `funasr_nano`, `gigaam`, `medasr`, `sava`, `sortformer`, `moss`, `nemotron3_diar`, `ecapa_tdnn`, `silero_vad`, `smart_turn`). See [docs/ASR-FAMILIES.md](docs/ASR-FAMILIES.md) for the full capability matrix, [docs/COMPARISON.md](docs/COMPARISON.md) for the side-by-side state vs transcribe.cpp, and [docs/TECHNICAL-DEBT.md](docs/TECHNICAL-DEBT.md) for tracked implementation gaps.
 - `crates/transcribe-cli` — `transcribe` binary (`asr`, `stream`, `vad`, `diarize`, `langid`, `turn`, `devices`).
-- `crates/transcribe-tools` — `transcribe-bench`, `transcribe-quantize` (reference per-tensor policy) and `transcribe-lora` (create, inspect, convert, merge, train adapters).
+- `crates/transcribe-tools` — `transcribe-bench`, `transcribe-quantize` (reference per-tensor policy), `transcribe-import` (Whisper folders from Hugging Face to GGUF) and `transcribe-lora` (create, inspect, convert, merge, train adapters).
 
 ## Build & Test
 
@@ -76,7 +76,7 @@ Fine-tunes that only need converting (checked 2026-12-30 on CPU with one Spanish
 
 | Model | Family | Convert |
 |---|---|---|
-| Whisper fine-tunes in `transformers` format, bitsandbytes 8-bit included (`yaracostas/DOSPI-Whisper-Medium-Mixed`, `Jbautistas/whisper-large-v3-lora-medical-TTS-aug`) | `whisper` | `uv run scripts/convert-whisper-hf.py MODEL_DIR out.gguf --name NAME` |
+| Whisper fine-tunes in `transformers` format, bitsandbytes 8-bit included (`yaracostas/DOSPI-Whisper-Medium-Mixed`, `Jbautistas/whisper-large-v3-lora-medical-TTS-aug`) | `whisper` | `transcribe-import MODEL_DIR out.gguf --name NAME` (no Python; weights in one file or several, Q8_0 or `--f16`) |
 | `qvac/TranscribePsy2-250M-EU-sub` | `parakeet` | `python scripts/convert-nemo.py MODEL.nemo out.gguf --languages en,es,de,fr,it,nl,pl,pt` |
 | `nvidia/stt_es_fastconformer_hybrid_large_pc` (its RNN-T head) | `parakeet` | `python scripts/convert-nemo.py MODEL.nemo out.gguf --languages es` |
 

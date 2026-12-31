@@ -3,7 +3,7 @@ name = "transcribe-models"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Model families for the pure-Rust transcribe port (port of transcribe.cpp's src/arch/*)."
+description = "Model families of transcribe-rs, inspired by transcribe.cpp."
 
 [dependencies]
 transcribe-core = { path = "../transcribe-core" }

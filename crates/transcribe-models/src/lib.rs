@@ -18,6 +18,7 @@ pub mod gigaam;
 pub mod granite;
 pub mod granite5_ctc;
 pub mod granite_nar;
+pub mod import;
 pub mod lora_train;
 mod qlora;
 pub mod medasr;
