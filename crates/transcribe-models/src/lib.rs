@@ -246,10 +246,8 @@ pub fn load_model(path: &Path, backend: BackendKind) -> Result<Box<dyn Session>,
     load_model_with(path, backend, &LoadOptions::default())
 }
 
-/// [`load_model`] with adapters.
-pub fn load_model_with(path: &Path, kind: BackendKind, opts: &LoadOptions) -> Result<Box<dyn Session>, SessionError> {
-    transcribe_core::backend::tune_allocator();
-    let mut gguf = GgufFile::open(path)?;
+fn open_with_arch(path: &Path) -> Result<(GgufFile, String), SessionError> {
+    let gguf = GgufFile::open(path)?;
     let arch = gguf
         .require_str("general.architecture")
         .map_err(|e| match e {
@@ -262,8 +260,12 @@ pub fn load_model_with(path: &Path, kind: BackendKind, opts: &LoadOptions) -> Re
         arch => arch,
     }
     .to_string();
-    for (lora, strength) in &opts.loras {
-        let adapter = transcribe_core::lora::LoraAdapter::load(lora, Some(&arch))?;
+    Ok((gguf, arch))
+}
+
+fn apply_loras(gguf: &mut GgufFile, arch: &str, loras: &[(PathBuf, f32)]) -> Result<(), SessionError> {
+    for (lora, strength) in loras {
+        let adapter = transcribe_core::lora::LoraAdapter::load(lora, Some(arch))?;
         if let Some(base) = adapter.base_arch.as_deref().filter(|b| *b != arch) {
             return Err(SessionError::Other(format!("{}: adapter is for architecture {base}, the model is {arch}", lora.display())));
         }
@@ -277,6 +279,21 @@ pub fn load_model_with(path: &Path, kind: BackendKind, opts: &LoadOptions) -> Re
             )));
         }
     }
+    Ok(())
+}
+
+/// Whether the model at `path` takes the adapter `lora`: the checks (and the
+/// errors) of [`load_model_with`], without building the model.
+pub fn check_lora(path: &Path, lora: &Path) -> Result<(), SessionError> {
+    let (mut gguf, arch) = open_with_arch(path)?;
+    apply_loras(&mut gguf, &arch, &[(lora.to_path_buf(), 1.0)])
+}
+
+/// [`load_model`] with adapters.
+pub fn load_model_with(path: &Path, kind: BackendKind, opts: &LoadOptions) -> Result<Box<dyn Session>, SessionError> {
+    transcribe_core::backend::tune_allocator();
+    let (mut gguf, arch) = open_with_arch(path)?;
+    apply_loras(&mut gguf, &arch, &opts.loras)?;
     let mut gpu = Default::default();
     if kind == BackendKind::Gpu {
         let index = match opts.gpu_device {

@@ -319,7 +319,7 @@ impl LoraAdapter {
         let bytes = std::fs::read(path)?;
         let bad = || other(format!("{}: not a safetensors file", path.display()));
         let n = u64::from_le_bytes(bytes.get(..8).ok_or_else(bad)?.try_into().unwrap()) as usize;
-        let header: serde_json::Value = serde_json::from_slice(bytes.get(8..8 + n).ok_or_else(bad)?).map_err(|_| bad())?;
+        let header: serde_json::Value = serde_json::from_slice(bytes.get(8..n.saturating_add(8)).ok_or_else(bad)?).map_err(|_| bad())?;
         let data = &bytes[8 + n..];
         let cfg: Option<serde_json::Value> = std::fs::read(path.with_file_name("adapter_config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let cfg_f = |k: &str| cfg.as_ref().and_then(|c| c.get(k)).and_then(|v| v.as_f64());
@@ -359,9 +359,11 @@ impl LoraAdapter {
             };
             let ((a, sa), (b, sb)) = (read(key)?, read(&b_key)?);
             // Conv adapters carry kernel dims: A [r, in, k..], B [out, r, 1..].
-            let rank = sa[0];
-            let (in_dim, out_dim) = (a.len() / rank, sb[0]);
-            if rank == 0 || b.len() != out_dim * rank {
+            let (Some(&rank @ 1..), Some(&out_dim)) = (sa.first(), sb.first()) else {
+                return Err(other(format!("{key}: unexpected shapes {sa:?} / {sb:?}")));
+            };
+            let in_dim = a.len() / rank;
+            if b.len() != out_dim * rank {
                 return Err(other(format!("{key}: unexpected shapes {sa:?} / {sb:?}")));
             }
             let alpha = cfg_f("lora_alpha").unwrap_or(rank as f64) as f32;
@@ -521,6 +523,22 @@ mod tests {
         // A rank-2 fit of a rank-4 matrix keeps less, and says so.
         let (_, kept2) = LoraPair::from_delta(&d, 40, 64, 2);
         assert!(kept2 < kept && kept2 > 0.3, "kept2 {kept2}");
+    }
+
+    #[test]
+    fn a_malformed_peft_file_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("lora-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("adapter_model.safetensors");
+        let load = |len: u64, header: &str| {
+            std::fs::write(&path, [&len.to_le_bytes()[..], header.as_bytes()].concat()).unwrap();
+            LoraAdapter::load(&path, Some("whisper"))
+        };
+        assert!(load(u64::MAX, "{}").is_err());
+        let tensor = |ab: &str| format!(r#""model.encoder.layers.0.fc1.lora_{ab}.weight":{{"dtype":"F32","shape":[],"data_offsets":[0,0]}}"#);
+        let header = format!("{{{},{}}}", tensor("A"), tensor("B"));
+        assert!(load(header.len() as u64, &header).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
