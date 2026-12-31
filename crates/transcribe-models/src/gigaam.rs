@@ -6,6 +6,10 @@
 //! attention and Zapformer with Conv2d+ConvNeXt frontend, multi-stage
 //! downsampling, gated attention, and optional FiLM/fusion language
 //! conditioning) and both decoder heads (RNN-T LSTM+Joint and CTC).
+//!
+//! Zapformer models with a causal frontend also stream: they were trained for
+//! chunks of 160, 320 and 640 ms, and [`ZapStream`] keeps what a chunk needs
+//! of the ones before it.
 
 use crate::fast_linear::{FastLinear, LinBiasExt, LinExt};
 use crate::fast_ops::Mm;
@@ -17,8 +21,10 @@ use transcribe_core::tensor::ConvOptions;
 use transcribe_core::tensor::{Tensor, TensorData};
 use transcribe_core::gguf::GgufFile;
 use transcribe_core::session::{
-    stamp_result, Feature, RunParams, Segment, Session, SessionError, Transcript, Word,
+    stamp_result, Feature, RunParams, Segment, Session, SessionError, StreamExt, StreamSession, TimestampKind, Token, Transcript,
+    Word,
 };
+use transcribe_core::phrase_boost::PhraseBoost;
 use transcribe_core::tokenizer::Tokenizer;
 
 const CONFORMER_LN_EPS: f32 = 1e-5;
@@ -774,6 +780,71 @@ fn apply_zap_rope_pairs<B: Backend>(x: Tensor<B, 3>, cos: &Tensor<B, 4>, sin: &T
     Tensor::cat(vec![r0, r1], 3).reshape([t, h, qdim])
 }
 
+/// Encoder frames before a query that it attends to when streaming.
+const STREAM_LEFT_FRAMES: usize = 32;
+/// Chunk sizes the streaming models were trained for, in encoder frames (40 ms).
+const STREAM_CHUNKS: [usize; 3] = [4, 8, 16];
+
+/// What a layer keeps of the previous chunks, in rows of its stage.
+struct ZapLayerCache<B: Backend> {
+    /// Keys before the rotation, which depends on where the window starts.
+    k: Tensor<B, 2>,
+    v: Tensor<B, 2>,
+    /// Input of the depthwise convolution and of its running mean.
+    conv: Option<Tensor<B, 2>>,
+}
+
+/// Encoder state between the chunks of a stream.
+struct ZapStream<B: Backend> {
+    /// Last input rows of the four time convolutions of the frontend.
+    frontend: [Option<Tensor<B, 4>>; 4],
+    layers: Vec<Option<ZapLayerCache<B>>>,
+}
+
+impl<B: Backend> ZapStream<B> {
+    fn new(n_layers: usize) -> Self {
+        ZapStream { frontend: std::array::from_fn(|_| None), layers: (0..n_layers).map(|_| None).collect() }
+    }
+
+    /// `x` (`[1, C, T, F]`) after the last `width` rows seen by convolution `i`.
+    fn frontend_input(&mut self, i: usize, x: Tensor<B, 4>, width: usize) -> Tensor<B, 4> {
+        let [_, c, _, f] = x.dims();
+        let past = self.frontend[i].take().unwrap_or_else(|| Tensor::zeros([1, c, width, f], &x.device()));
+        let joined = Tensor::cat(vec![past, x], 2);
+        let t = joined.dims()[2];
+        self.frontend[i] = Some(joined.clone().slice([0..1, 0..c, t - width..t, 0..f]));
+        joined
+    }
+}
+
+/// `past` and then `x`, by rows.
+fn after<B: Backend>(past: Option<&Tensor<B, 2>>, x: Tensor<B, 2>) -> Tensor<B, 2> {
+    match past {
+        Some(p) => Tensor::cat(vec![p.clone(), x], 0),
+        None => x,
+    }
+}
+
+/// The last `n` rows, or all of them if there are fewer.
+fn last_rows<B: Backend>(x: &Tensor<B, 2>, n: usize) -> Tensor<B, 2> {
+    let [t, d] = x.dims();
+    x.clone().slice([t.saturating_sub(n)..t, 0..d])
+}
+
+/// Which of the `n_past + t` rows each of the `t` queries of a chunk sees: its
+/// whole chunk and the `left` rows before the query. As a term for the
+/// attention scores, and as the weights of a mean.
+fn stream_window<B: Backend>(t: usize, n_past: usize, left: usize, device: &B::Device) -> (Tensor<B, 3>, Tensor<B, 2>) {
+    let n = n_past + t;
+    let (mut mask, mut mean) = (vec![-1e9f32; t * n], vec![0.0f32; t * n]);
+    for i in 0..t {
+        let lo = (n_past + i).saturating_sub(left).min(n_past);
+        mask[i * n + lo..(i + 1) * n].fill(0.0);
+        mean[i * n + lo..(i + 1) * n].fill(1.0 / (n - lo) as f32);
+    }
+    (Tensor::from_data(TensorData::new(mask, [1, t, n]), device), Tensor::from_data(TensorData::new(mean, [t, n]), device))
+}
+
 enum Encoder<B: Backend> {
     Conformer(ConformerEncoder<B>),
     Zapformer(ZapformerEncoder<B>),
@@ -840,13 +911,43 @@ fn lstm_step(
     }
 }
 
+/// Greedy decoding between calls: an utterance can come in several pieces.
+struct DecodeState {
+    tokens: Vec<i32>,
+    /// Encoder frame of each token, from the start of the utterance.
+    frames: Vec<usize>,
+    /// Frames already decoded.
+    offset: usize,
+    boost: usize,
+    /// CTC: the label of the last frame.
+    prev: i32,
+    /// RNN-T: the predictor after the last token.
+    h: Vec<f32>,
+    c: Vec<f32>,
+}
+
+impl DecodeState {
+    fn new(hp: &GigaamHParams) -> Self {
+        DecodeState {
+            tokens: Vec::new(),
+            frames: Vec::new(),
+            offset: 0,
+            boost: transcribe_core::phrase_boost::ROOT,
+            prev: -1,
+            h: vec![0.0; hp.pred_hidden],
+            c: vec![0.0; hp.pred_hidden],
+        }
+    }
+}
+
 fn decode_rnnt_greedy(
     dec: &RnntDecoder,
     hp: &GigaamHParams,
     encoded: &[f32],
     t_enc: usize,
-    boost: Option<&transcribe_core::phrase_boost::PhraseBoost>,
-) -> (Vec<i32>, Vec<usize>) {
+    boost: Option<&PhraseBoost>,
+    st: &mut DecodeState,
+) {
     let h_dim = hp.pred_hidden;
     let enc_d = hp.enc_d_model;
     let jh = hp.joint_hidden;
@@ -866,8 +967,6 @@ fn decode_rnnt_greedy(
         );
     }
 
-    let mut h_cur = vec![0.0f32; h_dim];
-    let mut c_cur = vec![0.0f32; h_dim];
     let mut h_next = vec![0.0f32; h_dim];
     let mut c_next = vec![0.0f32; h_dim];
     let mut gates = vec![0.0f32; 4 * h_dim];
@@ -876,11 +975,7 @@ fn decode_rnnt_greedy(
     let mut join = vec![0.0f32; jh];
     let mut logits = vec![0.0f32; n_class];
 
-    let mut out_tokens = Vec::new();
-    let mut out_frames = Vec::new();
-    let mut fresh = true;
     let mut predictor_dirty = true;
-    let mut boost_state = transcribe_core::phrase_boost::ROOT;
     let mut scratch = Vec::new();
 
     for t in 0..t_enc {
@@ -888,16 +983,14 @@ fn decode_rnnt_greedy(
         let mut sym_count = 0usize;
         loop {
             if predictor_dirty {
-                if fresh {
-                    pred_in.fill(0.0);
-                } else {
-                    let prev = *out_tokens.last().unwrap() as usize;
-                    pred_in.copy_from_slice(&dec.pred_embed[prev * h_dim..(prev + 1) * h_dim]);
+                match st.tokens.last() {
+                    None => pred_in.fill(0.0),
+                    Some(&prev) => pred_in.copy_from_slice(&dec.pred_embed[prev as usize * h_dim..][..h_dim]),
                 }
                 lstm_step(
                     &pred_in,
-                    &h_cur,
-                    &c_cur,
+                    &st.h,
+                    &st.c,
                     &dec.lstm_wx[0],
                     &dec.lstm_wh[0],
                     &dec.lstm_b[0],
@@ -914,7 +1007,7 @@ fn decode_rnnt_greedy(
             }
             matvec_add(&dec.joint_out_w, Some(&dec.joint_out_b), &join, n_class, jh, &mut logits);
             let best = match boost {
-                Some(b) => b.biased_argmax(boost_state, &logits, blank_id, &mut scratch),
+                Some(b) => b.biased_argmax(st.boost, &logits, blank_id, &mut scratch),
                 None => {
                     let mut best = 0usize;
                     let mut best_v = logits[0];
@@ -934,13 +1027,12 @@ fn decode_rnnt_greedy(
                 break;
             }
             if let Some(b) = boost {
-                boost_state = b.next(boost_state, best as i32);
+                st.boost = b.next(st.boost, best as i32);
             }
-            out_tokens.push(best as i32);
-            out_frames.push(t);
-            h_cur.copy_from_slice(&h_next);
-            c_cur.copy_from_slice(&c_next);
-            fresh = false;
+            st.tokens.push(best as i32);
+            st.frames.push(st.offset + t);
+            st.h.copy_from_slice(&h_next);
+            st.c.copy_from_slice(&c_next);
             predictor_dirty = true;
             sym_count += 1;
             if max_sym > 0 && sym_count >= max_sym {
@@ -948,40 +1040,26 @@ fn decode_rnnt_greedy(
             }
         }
     }
-    (out_tokens, out_frames)
+    st.offset += t_enc;
 }
 
-pub fn decode_ctc_greedy_gigaam(
+fn decode_ctc_greedy_gigaam(
     ctc_w: &[f32],
     ctc_b: &[f32],
     d_model: usize,
     n_classes: usize,
     encoded: &[f32],
     t_enc: usize,
-) -> (Vec<i32>, Vec<usize>) {
-    decode_ctc_greedy_gigaam_boost(ctc_w, ctc_b, d_model, n_classes, encoded, t_enc, None)
-}
-
-fn decode_ctc_greedy_gigaam_boost(
-    ctc_w: &[f32],
-    ctc_b: &[f32],
-    d_model: usize,
-    n_classes: usize,
-    encoded: &[f32],
-    t_enc: usize,
-    boost: Option<&transcribe_core::phrase_boost::PhraseBoost>,
-) -> (Vec<i32>, Vec<usize>) {
+    boost: Option<&PhraseBoost>,
+    st: &mut DecodeState,
+) {
     let blank_id = (n_classes - 1) as i32;
     let mut row = vec![0.0f32; n_classes];
-    let mut out_tokens = Vec::new();
-    let mut out_frames = Vec::new();
-    let mut prev: i32 = -1;
-    let mut boost_state = transcribe_core::phrase_boost::ROOT;
     let mut scratch = Vec::new();
     for t in 0..t_enc {
         matvec_add(ctc_w, Some(ctc_b), &encoded[t * d_model..(t + 1) * d_model], n_classes, d_model, &mut row);
         let best = match boost {
-            Some(b) => b.biased_argmax(boost_state, &row, blank_id as usize, &mut scratch),
+            Some(b) => b.biased_argmax(st.boost, &row, blank_id as usize, &mut scratch),
             None => {
                 let mut best = 0usize;
                 let mut best_v = row[0];
@@ -995,20 +1073,20 @@ fn decode_ctc_greedy_gigaam_boost(
             }
         };
         let best_i = best as i32;
-        if best_i == prev {
+        if best_i == st.prev {
             continue;
         }
-        prev = best_i;
+        st.prev = best_i;
         if best_i == blank_id {
             continue;
         }
         if let Some(b) = boost {
-            boost_state = b.next(boost_state, best_i);
+            st.boost = b.next(st.boost, best_i);
         }
-        out_tokens.push(best_i);
-        out_frames.push(t);
+        st.tokens.push(best_i);
+        st.frames.push(st.offset + t);
     }
-    (out_tokens, out_frames)
+    st.offset += t_enc;
 }
 
 // ---------------------------------------------------------------------------
@@ -1022,6 +1100,19 @@ pub struct Gigaam<B: Backend> {
     encoder: Encoder<B>,
     decoder: Decoder,
     device: B::Device,
+    /// Chunk of the stream, in encoder frames.
+    stream_chunk: usize,
+    stream_params: RunParams,
+    stream: Option<GigaamStream<B>>,
+}
+
+/// An utterance that arrives in pieces.
+struct GigaamStream<B: Backend> {
+    /// Audio from the first mel frame not encoded yet.
+    pcm: Vec<f32>,
+    boost: Option<PhraseBoost>,
+    encoder: ZapStream<B>,
+    decoder: DecodeState,
 }
 
 impl<B: Backend> Gigaam<B> {
@@ -1236,6 +1327,10 @@ impl<B: Backend> Gigaam<B> {
             encoder,
             decoder,
             device: device.clone(),
+            // The most context after a frame, as upstream: the fewest errors.
+            stream_chunk: 16,
+            stream_params: RunParams::default(),
+            stream: None,
         })
     }
 
@@ -1244,7 +1339,7 @@ impl<B: Backend> Gigaam<B> {
         transcribe_core::timing::encode(|| {
             match &self.encoder {
                 Encoder::Conformer(c) => self.encode_conformer(c, mel, n_frames),
-                Encoder::Zapformer(z) => self.encode_zapformer(z, mel, n_frames, language),
+                Encoder::Zapformer(z) => self.encode_zapformer(z, mel, n_frames, language, None),
             }
         })
     }
@@ -1369,12 +1464,15 @@ impl<B: Backend> Gigaam<B> {
         x
     }
 
+    /// With `stream`, `mel` is the next chunk of a stream, shorter than the
+    /// others only if it is the last one.
     fn encode_zapformer(
         &self,
         enc: &ZapformerEncoder<B>,
         mel: Vec<f32>,
         n_frames: usize,
         language: Option<&str>,
+        mut stream: Option<&mut ZapStream<B>>,
     ) -> Tensor<B, 2> {
         let swish = self.hp.zap_swish;
         let d = self.hp.enc_d_model;
@@ -1383,28 +1481,42 @@ impl<B: Backend> Gigaam<B> {
             .transpose()
             .reshape([1, 1, n_frames, self.hp.fe_num_mels]);
         // Conv0: causal time pad 2 on top, freq pad 1
-        let pad_top = Tensor::zeros([1, 1, 2, self.hp.fe_num_mels], &self.device);
-        let x = Tensor::cat(vec![pad_top, mel_t], 2);
+        let x = match stream.as_deref_mut() {
+            Some(st) => st.frontend_input(0, mel_t, 2),
+            None => Tensor::cat(vec![Tensor::zeros([1, 1, 2, self.hp.fe_num_mels], &self.device), mel_t], 2),
+        };
         let x = zap_act_4d(
             conv2d(x, enc.fe.conv0_w.clone(), Some(enc.fe.conv0_b.clone()), ConvOptions::new([1, 1], [0, 1], [1, 1], 1)),
             swish,
             false,
         );
+        // The strided convolutions pad one row on each side. In a stream the one
+        // before is real, and the one after only counts in an odd last chunk.
+        let strided = |x: Tensor<B, 4>, i: usize, stream: &mut Option<&mut ZapStream<B>>| {
+            let Some(st) = stream.as_deref_mut() else { return (x, 1) };
+            let [_, c, t, f] = x.dims();
+            let x = st.frontend_input(i, x, 1);
+            (if t % 2 == 1 { Tensor::cat(vec![x, Tensor::zeros([1, c, 1, f], &self.device)], 2) } else { x }, 0)
+        };
+        let (x, pad) = strided(x, 1, &mut stream);
         let x = zap_act_4d(
-            conv2d(x, enc.fe.conv1_w.clone(), Some(enc.fe.conv1_b.clone()), ConvOptions::new([2, 2], [1, 0], [1, 1], 1)),
+            conv2d(x, enc.fe.conv1_w.clone(), Some(enc.fe.conv1_b.clone()), ConvOptions::new([2, 2], [pad, 0], [1, 1], 1)),
             swish,
             false,
         );
+        let (x, pad) = strided(x, 2, &mut stream);
         let x = zap_act_4d(
-            conv2d(x, enc.fe.conv2_w.clone(), Some(enc.fe.conv2_b.clone()), ConvOptions::new([2, 2], [1, 0], [1, 1], 1)),
+            conv2d(x, enc.fe.conv2_w.clone(), Some(enc.fe.conv2_b.clone()), ConvOptions::new([2, 2], [pad, 0], [1, 1], 1)),
             swish,
             false,
         );
         // ConvNeXt block
         let [_, c2, t_orig, f_out] = x.dims();
         let res = x.clone();
-        let pad_cn = Tensor::zeros([1, c2, 2, f_out], &self.device);
-        let y = Tensor::cat(vec![pad_cn, x], 2);
+        let y = match stream.as_deref_mut() {
+            Some(st) => st.frontend_input(3, x, 2),
+            None => Tensor::cat(vec![Tensor::zeros([1, c2, 2, f_out], &self.device), x], 2),
+        };
         let y = conv2d(y, enc.fe.cn_dw_w.clone(), Some(enc.fe.cn_dw_b.clone()), ConvOptions::new([1, 1], [0, 1], [1, 1], c2));
         let y = zap_act_4d(
             conv2d(y, enc.fe.cn_pw1_w.clone(), Some(enc.fe.cn_pw1_b.clone()), ConvOptions::new([1, 1], [0, 0], [1, 1], 1)),
@@ -1418,7 +1530,9 @@ impl<B: Backend> Gigaam<B> {
         let mut x = x.lin_bias(&enc.fe.out_w_t, &enc.fe.out_b);
 
         let max_ds = self.hp.zap_max_downsampling;
-        let pad_t = if t_orig % max_ds == 0 { 0 } else { max_ds - (t_orig % max_ds) };
+        // A stream pads each stage on its own instead: the rows of the padding
+        // must not reach its caches nor the stages that do not need them.
+        let pad_t = if stream.is_some() { 0 } else { t_orig.next_multiple_of(max_ds) - t_orig };
         let t_pad = t_orig + pad_t;
         if pad_t > 0 {
             x = Tensor::cat(vec![x, Tensor::zeros([pad_t, d], &self.device)], 0);
@@ -1433,10 +1547,14 @@ impl<B: Backend> Gigaam<B> {
             Tensor::from_data(TensorData::new(row, [1, ld]), &self.device)
         });
 
+        let mut layer_idx = 0;
         for (s, shp) in self.hp.zap_stages.iter().enumerate() {
             let sw = &enc.stages[s];
             let ds = shp.downsampling;
-            let t_s = t_pad / ds;
+            let t_s = t_pad.div_ceil(ds);
+            if t_s * ds > t_pad {
+                x = Tensor::cat(vec![x, Tensor::zeros([t_s * ds - t_pad, d], &self.device)], 0);
+            }
             if ds > 1 {
                 x = x.reshape([t_s, d * ds]);
             }
@@ -1450,7 +1568,11 @@ impl<B: Backend> Gigaam<B> {
             let vdim = shp.vdim;
             let dv = h_cnt * vdim;
             let scale = (qdim as f32).sqrt().recip();
-            let (rope_cos, rope_sin) = build_zap_rope_tables(t_s, qdim, self.hp.zap_rope_base, &self.device);
+            let left = STREAM_LEFT_FRAMES / ds;
+            // Every layer of a stage has seen the same rows.
+            let n_past = stream.as_deref().and_then(|st| st.layers[layer_idx].as_ref()).map_or(0, |c| c.k.dims()[0]);
+            let window = stream.is_some().then(|| stream_window::<B>(t_s, n_past, left, &self.device));
+            let (rope_cos, rope_sin) = build_zap_rope_tables(n_past + t_s, qdim, self.hp.zap_rope_base, &self.device);
 
             for (l, lw) in sw.layers.iter().enumerate() {
                 let residual = x.clone();
@@ -1468,16 +1590,36 @@ impl<B: Backend> Gigaam<B> {
                 // Attention
                 let qk_norm = zap_rms_norm(qk_in, &lw.attn_in_norm_w);
                 let qk = qk_norm.lin_bias(&lw.attn_qk_in_w_t, &lw.attn_qk_in_b);
-                let qk_rot = apply_zap_rope_pairs(qk.reshape([t_s, 2 * h_cnt, qdim]), &rope_cos, &rope_sin);
-                let q = qk_rot.clone().slice([0..t_s, 0..h_cnt, 0..qdim]).swap_dims(0, 1);
-                let k_t = qk_rot.slice([0..t_s, h_cnt..2 * h_cnt, 0..qdim]).swap_dims(0, 1).swap_dims(1, 2);
                 let vg = x.clone().lin_bias(&lw.attn_vg_in_w_t, &lw.attn_vg_in_b);
                 let v_raw = vg.clone().slice([0..t_s, 0..dv]);
                 let g_in = sigmoid(vg.clone().slice([0..t_s, dv..2 * dv]));
                 let g_out = sigmoid(vg.slice([0..t_s, 2 * dv..3 * dv]));
-                let v = (g_in * v_raw).reshape([t_s, h_cnt, vdim]).swap_dims(0, 1);
-                let scores = softmax(q.mm_scaled(k_t, scale), 2);
-                let o = scores.mm(v).swap_dims(0, 1).reshape([t_s, dv]) * g_out;
+                let v = g_in * v_raw;
+                let mut past = stream.as_deref_mut().and_then(|st| st.layers[layer_idx].take());
+                let (q, k, v) = if window.is_some() {
+                    let dq = h_cnt * qdim;
+                    let t_k = n_past + t_s;
+                    let q = qk.clone().slice([0..t_s, 0..dq]).reshape([t_s, h_cnt, qdim]);
+                    let k = after(past.as_ref().map(|c| &c.k), qk.slice([0..t_s, dq..2 * dq]));
+                    let v = after(past.as_ref().map(|c| &c.v), v);
+                    let cache = ZapLayerCache { k: last_rows(&k, left), v: last_rows(&v, left), conv: past.take().and_then(|c| c.conv) };
+                    past = Some(cache);
+                    let half = qdim / 2;
+                    let at_q = |t: &Tensor<B, 4>| t.clone().slice([n_past..t_k, 0..1, 0..half, 0..1]);
+                    let q = apply_zap_rope_pairs(q, &at_q(&rope_cos), &at_q(&rope_sin));
+                    (q, apply_zap_rope_pairs(k.reshape([t_k, h_cnt, qdim]), &rope_cos, &rope_sin), v)
+                } else {
+                    let qk_rot = apply_zap_rope_pairs(qk.reshape([t_s, 2 * h_cnt, qdim]), &rope_cos, &rope_sin);
+                    let q = qk_rot.clone().slice([0..t_s, 0..h_cnt, 0..qdim]);
+                    (q, qk_rot.slice([0..t_s, h_cnt..2 * h_cnt, 0..qdim]), v)
+                };
+                let t_k = v.dims()[0];
+                let v = v.reshape([t_k, h_cnt, vdim]).swap_dims(0, 1);
+                let mut scores = q.swap_dims(0, 1).mm_scaled(k.swap_dims(0, 1).swap_dims(1, 2), scale);
+                if let Some((mask, _)) = &window {
+                    scores = scores + mask.clone();
+                }
+                let o = softmax(scores, 2).mm(v).swap_dims(0, 1).reshape([t_s, dv]) * g_out;
                 let o = o.lin_bias(&lw.attn_out_w_t, &lw.attn_out_b);
                 x = o + x;
 
@@ -1487,8 +1629,24 @@ impl<B: Backend> Gigaam<B> {
                     let cg = x.clone().lin_bias(&cv.in_w_t, &cv.in_b);
                     let cx = cg.clone().slice([0..t_s, 0..sd]);
                     let gate = sigmoid(cg.slice([0..t_s, sd..2 * sd]));
-                    let mean = cx.clone().mean_dim(0) * cv.weighted_mean_w.clone().unsqueeze_dim::<2>(0);
-                    let dw_pad = (shp.conv_kernel - 1) / 2;
+                    let radius = (shp.conv_kernel - 1) / 2;
+                    let (mean, cx, dw_pad) = match (&window, &mut past) {
+                        (Some((_, weights)), Some(cache)) => {
+                            let seen = after(cache.conv.as_ref(), cx);
+                            cache.conv = Some(last_rows(&seen, left.max(radius)));
+                            // The rows before the chunk, or zeros at the start, and nothing after it.
+                            let before = last_rows(&seen, radius + t_s);
+                            let missing = radius + t_s - before.dims()[0];
+                            let zeros = |n: usize| Tensor::zeros([n, sd], &self.device);
+                            let mut rows = vec![before, zeros(radius)];
+                            if missing > 0 {
+                                rows.insert(0, zeros(missing));
+                            }
+                            (weights.clone().mm(last_rows(&seen, n_past + t_s)), Tensor::cat(rows, 0), 0)
+                        }
+                        _ => (cx.clone().mean_dim(0), cx, radius),
+                    };
+                    let mean = mean * cv.weighted_mean_w.clone().unsqueeze_dim::<2>(0);
                     let dw = conv1d(
                         cx.transpose().unsqueeze_dim::<3>(0),
                         cv.dw_w.clone(),
@@ -1519,11 +1677,18 @@ impl<B: Backend> Gigaam<B> {
                     x = x * gamma + beta;
                 }
                 bypass = bypass + crate::fast_ops::mul_scalar_fresh(&x, shp.residual_scales[l + 1]);
+                if let Some(st) = stream.as_deref_mut() {
+                    st.layers[layer_idx] = past;
+                }
+                layer_idx += 1;
             }
 
             x = stack_res + bypass.lin(&sw.proj_out_w_t);
             if ds > 1 {
-                x = x.reshape([t_pad, d]);
+                x = x.reshape([t_s * ds, d]);
+            }
+            if t_s * ds > t_pad {
+                x = x.slice([0..t_pad, 0..d]);
             }
         }
 
@@ -1628,10 +1793,9 @@ impl crate::lora_train::LoraModel<crate::qlora::Ad> for GigaamTrainer {
         let [t_enc, d] = enc.dims();
         let enc_host = crate::host_vec(&enc);
         if std::env::var_os("TRANSCRIBE_LORA_CHECK").is_some() {
-            let ids = match &m.decoder {
-                Decoder::Rnnt(r) => decode_rnnt_greedy(r, hp, &enc_host, t_enc, None).0,
-                Decoder::Ctc(c) => decode_ctc_greedy_gigaam(&c.ctc_w, &c.ctc_b, d, hp.head_n_classes, &enc_host, t_enc).0,
-            };
+            let mut st = DecodeState::new(hp);
+            m.decode(&enc_host, t_enc, None, &mut st);
+            let ids = st.tokens;
             let at = ids.iter().zip(&labels).position(|(a, b)| a != b).or((ids.len() != labels.len()).then(|| ids.len().min(labels.len())));
             match at {
                 None => eprintln!("  check: greedy decode matches the {} targets", labels.len()),
@@ -1698,42 +1862,140 @@ const WINDOW_FRAMES: usize = 625;
 /// Context encoded on each side of a window's kept frames and discarded (2 s).
 const WINDOW_CTX_FRAMES: usize = 50;
 
+impl<B: Backend> Gigaam<B> {
+    fn vocabulary_boost(&self, phrases: &[String]) -> Option<PhraseBoost> {
+        let mut ids_of = Vec::new();
+        for term in &transcribe_core::prompting::terms(phrases) {
+            let lower = term.to_lowercase();
+            let forms = if lower != *term { vec![term.clone(), lower] } else { vec![lower] };
+            for form in forms {
+                let ids = self.tok.encode_sentencepiece_bpe(&form, 0, -1, true);
+                if !ids.is_empty() && !ids.iter().any(|&id| self.tok.is_unknown(id)) {
+                    ids_of.push(ids);
+                }
+            }
+        }
+        let boost = PhraseBoost::new(&ids_of, 3.0);
+        (!boost.is_empty()).then_some(boost)
+    }
+
+    /// Decodes the next `t_enc` encoder frames of the utterance of `st`.
+    fn decode(&self, encoded: &[f32], t_enc: usize, boost: Option<&PhraseBoost>, st: &mut DecodeState) {
+        match &self.decoder {
+            Decoder::Rnnt(r) => decode_rnnt_greedy(r, &self.hp, encoded, t_enc, boost, st),
+            Decoder::Ctc(c) => {
+                decode_ctc_greedy_gigaam(&c.ctc_w, &c.ctc_b, self.hp.enc_d_model, self.hp.head_n_classes, encoded, t_enc, boost, st)
+            }
+        }
+    }
+
+    fn text(&self, tokens: &[i32]) -> String {
+        self.tok.decode(tokens).trim().to_string()
+    }
+
+    fn transcript(&self, DecodeState { tokens, frames, .. }: &DecodeState, params: &RunParams) -> Transcript {
+        let text = self.text(tokens);
+        let sec_per_frame = (self.hp.fe_hop_length * self.hp.enc_subsampling_factor) as f64 / (self.hp.fe_sample_rate as f64);
+        let words: Vec<Word> = tokens
+            .iter()
+            .zip(frames)
+            .map(|(&tok_id, &f)| Word {
+                start: f as f64 * sec_per_frame,
+                end: (f + 1) as f64 * sec_per_frame,
+                text: self.tok.decode(&[tok_id]),
+            })
+            .collect();
+        let token_rows = if matches!(params.timestamps, TimestampKind::Token | TimestampKind::Auto) {
+            tokens
+                .iter()
+                .zip(&words)
+                .enumerate()
+                .map(|(wi, (&id, w))| Token {
+                    id,
+                    text: w.text.clone(),
+                    start: w.start,
+                    end: w.end,
+                    p: 1.0,
+                    seg_index: Some(0),
+                    word_index: Some(wi),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let segments = match (words.first(), words.last()) {
+            (Some(first), Some(last)) => {
+                vec![Segment { start: first.start, end: last.end, text: text.clone(), words: words.clone(), speaker: None }]
+            }
+            _ => Vec::new(),
+        };
+        Transcript {
+            text,
+            raw_text: None,
+            segments,
+            tokens: token_rows,
+            language: params.language.clone(),
+            tokens_per_second: 0.0,
+            decode_secs: 0.0,
+        }
+    }
+
+    fn streams(&self) -> bool {
+        self.hp.encoder_kind == EncoderKind::Zapformer
+            && self.hp.zap_causal_frontend
+            && STREAM_CHUNKS[0] % self.hp.zap_max_downsampling == 0
+    }
+
+    /// Encodes and decodes the first `n_frames` mel frames of the pending audio.
+    fn stream_chunk(&self, st: &mut GigaamStream<B>, n_frames: usize) {
+        let Encoder::Zapformer(enc) = &self.encoder else { unreachable!("only Zapformer models stream") };
+        let hop = self.hp.fe_hop_length;
+        let (mel, n) = self.mel.compute(&st.pcm[..(n_frames - 1) * hop + self.hp.fe_win_length]);
+        debug_assert_eq!(n, n_frames);
+        st.pcm.drain(..n_frames * hop);
+        let language = self.stream_params.language.as_deref();
+        let x = transcribe_core::timing::encode(|| self.encode_zapformer(enc, mel, n, language, Some(&mut st.encoder)));
+        self.decode(&crate::host_vec(&x), x.dims()[0], st.boost.as_ref(), &mut st.decoder);
+    }
+}
+
 impl<B: Backend> Session for Gigaam<B> {
     fn arch(&self) -> &'static str {
         "gigaam"
     }
 
     fn supports(&self, feature: Feature) -> bool {
-        matches!(feature, Feature::Timestamps | Feature::Vocabulary)
+        match feature {
+            Feature::Timestamps | Feature::Vocabulary => true,
+            Feature::Streaming => self.streams(),
+            _ => false,
+        }
+    }
+
+    fn native_stream(&mut self) -> Option<&mut dyn StreamSession> {
+        self.streams().then_some(self as &mut dyn StreamSession)
+    }
+
+    fn configure_stream(&mut self, ext: &StreamExt) -> Result<(), SessionError> {
+        let StreamExt::Gigaam(g) = ext else {
+            return Err(SessionError::Unsupported(format!("gigaam: unsupported stream extension {ext:?}")));
+        };
+        if !self.streams() {
+            return Err(SessionError::Unsupported("gigaam: this model does not stream".into()));
+        }
+        let frame_ms = self.hp.enc_subsampling_factor * self.hp.fe_hop_length * 1000 / self.hp.fe_sample_rate;
+        let ms = g.future_context_ms.unwrap_or(640) as usize;
+        self.stream_chunk = STREAM_CHUNKS.into_iter().find(|c| c * frame_ms == ms).ok_or_else(|| {
+            SessionError::InvalidArg(format!("gigaam: future context of {ms} ms, not one of {:?}", STREAM_CHUNKS.map(|c| c * frame_ms)))
+        })?;
+        Ok(())
     }
 
     fn run(&mut self, audio: &[f32], params: &RunParams) -> Result<Transcript, SessionError> {
         if audio.is_empty() {
             return Ok(Transcript::new(String::new()));
         }
-        let boost = {
-            let terms = transcribe_core::prompting::terms(&params.phrases);
-            if terms.is_empty() {
-                None
-            } else {
-                let mut phrases = Vec::new();
-                for term in &terms {
-                    let ids = self.tok.encode_sentencepiece_bpe(term, 0, -1, true);
-                    if !ids.is_empty() && !ids.iter().any(|&id| self.tok.is_unknown(id)) {
-                        phrases.push(ids);
-                    }
-                    let lower = term.to_lowercase();
-                    if lower != *term {
-                        let ids = self.tok.encode_sentencepiece_bpe(&lower, 0, -1, true);
-                        if !ids.is_empty() && !ids.iter().any(|&id| self.tok.is_unknown(id)) {
-                            phrases.push(ids);
-                        }
-                    }
-                }
-                let b = transcribe_core::phrase_boost::PhraseBoost::new(&phrases, 3.0);
-                (!b.is_empty()).then_some(b)
-            }
-        };
+        let boost = self.vocabulary_boost(&params.phrases);
         let mut n_tokens = 0usize;
         let mut res = stamp_result(
             || {
@@ -1745,66 +2007,10 @@ impl<B: Backend> Session for Gigaam<B> {
                 if params.aborted() {
                     return Err(SessionError::aborted_empty());
                 }
-                let (tokens, frames) = match &self.decoder {
-                    Decoder::Rnnt(r) => decode_rnnt_greedy(r, &self.hp, &encoded, t_enc, boost.as_ref()),
-                    Decoder::Ctc(c) => decode_ctc_greedy_gigaam_boost(
-                        &c.ctc_w,
-                        &c.ctc_b,
-                        self.hp.enc_d_model,
-                        self.hp.head_n_classes,
-                        &encoded,
-                        t_enc,
-                        boost.as_ref(),
-                    ),
-                };
-                n_tokens = tokens.len();
-                let text = self.tok.decode(&tokens).trim().to_string();
-                let sec_per_frame = (self.hp.fe_hop_length * self.hp.enc_subsampling_factor) as f64
-                    / (self.hp.fe_sample_rate as f64);
-                let words: Vec<Word> = tokens
-                    .iter()
-                    .zip(frames.iter())
-                    .map(|(&tok_id, &f)| Word {
-                        start: f as f64 * sec_per_frame,
-                        end: (f + 1) as f64 * sec_per_frame,
-                        text: self.tok.decode(&[tok_id]),
-                    })
-                    .collect();
-                let seg = Segment {
-                    start: frames.first().copied().unwrap_or(0) as f64 * sec_per_frame,
-                    end: (frames.last().copied().unwrap_or(0) + 1) as f64 * sec_per_frame,
-                    text: text.clone(),
-                    words,
-                    speaker: None,
-                };
-                let token_rows: Vec<transcribe_core::session::Token> =
-                    if matches!(params.timestamps, transcribe_core::session::TimestampKind::Token | transcribe_core::session::TimestampKind::Auto) {
-                        tokens
-                            .iter()
-                            .zip(frames.iter())
-                            .enumerate()
-                            .map(|(wi, (&tok_id, &f))| transcribe_core::session::Token {
-                                id: tok_id,
-                                text: self.tok.decode(&[tok_id]),
-                                start: f as f64 * sec_per_frame,
-                                end: (f + 1) as f64 * sec_per_frame,
-                                p: 1.0,
-                                seg_index: Some(0),
-                                word_index: Some(wi),
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                Ok(Transcript {
-                    text,
-                    raw_text: None,
-                    segments: if n_tokens > 0 { vec![seg] } else { Vec::new() },
-                    tokens: token_rows,
-                    language: params.language.clone(),
-                    tokens_per_second: 0.0,
-                    decode_secs: 0.0,
-                })
+                let mut st = DecodeState::new(&self.hp);
+                self.decode(&encoded, t_enc, boost.as_ref(), &mut st);
+                n_tokens = st.tokens.len();
+                Ok(self.transcript(&st, params))
             },
             1,
         )?;
@@ -1812,6 +2018,46 @@ impl<B: Backend> Session for Gigaam<B> {
             res.tokens_per_second = n_tokens as f64 / res.decode_secs;
         }
         Ok(res)
+    }
+}
+
+impl<B: Backend> StreamSession for Gigaam<B> {
+    fn begin(&mut self, params: &RunParams) {
+        self.stream_params = params.clone();
+        self.stream = None;
+    }
+
+    fn feed(&mut self, audio: &[f32]) -> Result<Option<String>, SessionError> {
+        let mut st = self.stream.take().unwrap_or_else(|| GigaamStream {
+            pcm: Vec::new(),
+            boost: self.vocabulary_boost(&self.stream_params.phrases),
+            encoder: ZapStream::new(self.hp.enc_n_layers),
+            decoder: DecodeState::new(&self.hp),
+        });
+        st.pcm.extend_from_slice(audio);
+        let before = st.decoder.tokens.len();
+        let frames = self.stream_chunk * self.hp.enc_subsampling_factor;
+        while st.pcm.len() >= (frames - 1) * self.hp.fe_hop_length + self.hp.fe_win_length {
+            self.stream_chunk(&mut st, frames);
+        }
+        let text = (st.decoder.tokens.len() > before).then(|| self.text(&st.decoder.tokens));
+        self.stream = Some(st);
+        Ok(text)
+    }
+
+    /// Emitted tokens are final.
+    fn append_only(&self) -> bool {
+        true
+    }
+
+    fn flush(&mut self) -> Result<Transcript, SessionError> {
+        let Some(mut st) = self.stream.take() else {
+            return Ok(Transcript::new(String::new()));
+        };
+        if let Some(rest) = st.pcm.len().checked_sub(self.hp.fe_win_length) {
+            self.stream_chunk(&mut st, rest / self.hp.fe_hop_length + 1);
+        }
+        Ok(self.transcript(&st.decoder, &self.stream_params))
     }
 }
 
@@ -1838,14 +2084,15 @@ mod tests {
         let (mel_buf, n_frames) = s.mel.compute(&audio.samples);
         println!("mel: n_frames={n_frames} len={} first5={:?}", mel_buf.len(), &mel_buf[..5.min(mel_buf.len())]);
         let x = match &s.encoder {
-            Encoder::Zapformer(z) => s.encode_zapformer(z, mel_buf, n_frames, None),
+            Encoder::Zapformer(z) => s.encode_zapformer(z, mel_buf, n_frames, None, None),
             _ => panic!("expected zapformer"),
         };
         let t_enc = x.dims()[0];
         let encoded: Vec<f32> = crate::host_vec(&x);
         let norm: f32 = encoded.iter().map(|v| v * v).sum::<f32>().sqrt();
         println!("encoded: t_enc={t_enc} len={} norm={norm:.4} first6={:?}", encoded.len(), &encoded[..6.min(encoded.len())]);
-        let (tokens, frames) = match &s.decoder {
+        let mut st = DecodeState::new(&s.hp);
+        match &s.decoder {
             Decoder::Rnnt(r) => {
                 // diagnostic: first-frame logits
                 let n_class = s.hp.joint_n_classes;
@@ -1873,10 +2120,11 @@ mod tests {
                 let mut idx: Vec<usize> = (0..n_class).collect();
                 idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
                 println!("top5 logits: {:?}", idx[..5.min(n_class)].iter().map(|&i| (i, format!("{:.4}", logits[i]))).collect::<Vec<_>>());
-                decode_rnnt_greedy(r, &s.hp, &encoded, t_enc, None)
             }
-            Decoder::Ctc(c) => decode_ctc_greedy_gigaam(&c.ctc_w, &c.ctc_b, s.hp.enc_d_model, s.hp.head_n_classes, &encoded, t_enc),
+            Decoder::Ctc(_) => {}
         };
+        s.decode(&encoded, t_enc, None, &mut st);
+        let DecodeState { tokens, frames, .. } = st;
         println!("tokens: {} frames: {:?}", tokens.len(), &frames[..frames.len().min(8)]);
         println!("text: {}", s.tok.decode(&tokens));
         assert!(!tokens.is_empty(), "RNN-T emitted no tokens");
@@ -1912,8 +2160,207 @@ mod tests {
             1.0, 0.0, // 0
             0.0, 1.0, // 1
         ];
-        let (tokens, frames) = decode_ctc_greedy_gigaam(&ctc_w, &ctc_b, 2, 4, &encoded, 5);
-        assert_eq!(tokens, vec![0, 0, 1]);
-        assert_eq!(frames, vec![0, 3, 4]);
+        // In two pieces, cut inside the repeated label.
+        let mut st = DecodeState { tokens: vec![], frames: vec![], offset: 0, boost: 0, prev: -1, h: vec![], c: vec![] };
+        decode_ctc_greedy_gigaam(&ctc_w, &ctc_b, 2, 4, &encoded[..2], 1, None, &mut st);
+        decode_ctc_greedy_gigaam(&ctc_w, &ctc_b, 2, 4, &encoded[2..], 4, None, &mut st);
+        assert_eq!(st.tokens, vec![0, 0, 1]);
+        assert_eq!(st.frames, vec![0, 3, 4]);
     }
+
+    /// A small Zapformer with made-up weights, in a file.
+    fn tiny_zapformer(path: &std::path::Path) {
+        use transcribe_core::gguf::{GgufWriter, MetaValue as M};
+        let mut file = GgufWriter::new();
+        let ints = |v: &[i32]| M::Array(v.iter().map(|&x| M::I32(x)).collect());
+        let floats = |v: &[f32]| M::Array(v.iter().map(|&x| M::F32(x)).collect());
+        let enc = |k: &str| format!("stt.gigaam.encoder.{k}");
+        const D: usize = 8;
+        const MELS: usize = 16;
+        const CLASSES: usize = 5;
+        const HIDDEN: usize = 6;
+        let (layers, dims, down, kernels) = ([2, 2, 1], [8, 12, 8], [1, 2, 1], [5, 3, 5]);
+        let (heads, head, ff) = (2, 4, 2);
+        for (k, v) in [
+            ("n_layers", 5),
+            ("d_model", D),
+            ("subsampling_factor", 4),
+            ("feat_in", MELS),
+        ] {
+            file.meta(&enc(k), M::U32(v as u32));
+        }
+        file.meta("stt.gigaam.head_kind", M::String("rnnt".into()))
+            .meta(&enc("type"), M::String("zapformer".into()))
+            .meta(&enc("causal_frontend"), M::Bool(true))
+            .meta(&enc("frontend_channels"), ints(&[2, 3, 4]))
+            .meta(&enc("stage_layers"), ints(&layers))
+            .meta(&enc("stage_dims"), ints(&dims))
+            .meta(&enc("stage_heads"), ints(&[heads; 3]))
+            .meta(&enc("stage_qdim"), ints(&[head; 3]))
+            .meta(&enc("stage_vdim"), ints(&[head; 3]))
+            .meta(&enc("stage_ff_mult"), ints(&[ff; 3]))
+            .meta(&enc("stage_conv_kernel"), ints(&kernels))
+            .meta(&enc("stage_downsampling"), ints(&down))
+            .meta(&enc("stage_input_scales"), floats(&[1.5, 1.2, 0.8]))
+            .meta(&enc("stage_0.residual_scales"), floats(&[-0.9, 0.4, 0.7]))
+            .meta(&enc("stage_1.residual_scales"), floats(&[-0.8, 0.3, 0.6]))
+            .meta(&enc("stage_2.residual_scales"), floats(&[-1.0, 0.9]))
+            .meta(&enc("out_norm.scale"), M::F32(0.9))
+            .meta(&enc("out_norm.eps"), M::F32(0.1))
+            .meta(&enc("rope_base"), M::F32(10000.0))
+            .meta("stt.gigaam.predictor.hidden", M::U32(HIDDEN as u32))
+            .meta("stt.gigaam.predictor.n_layers", M::U32(1))
+            .meta("stt.gigaam.predictor.vocab", M::U32(CLASSES as u32))
+            .meta("stt.gigaam.joint.hidden", M::U32(HIDDEN as u32))
+            .meta("stt.gigaam.joint.num_classes", M::U32(CLASSES as u32))
+            .meta("stt.frontend.num_mels", M::U32(MELS as u32))
+            .meta("stt.frontend.sample_rate", M::U32(16000))
+            .meta("stt.frontend.n_fft", M::U32(320))
+            .meta("stt.frontend.win_length", M::U32(320))
+            .meta("stt.frontend.hop_length", M::U32(160))
+            .meta("stt.frontend.log_clamp_min", M::F32(1e-9))
+            .meta("stt.frontend.log_clamp_max", M::F32(1e9))
+            .meta("tokenizer.ggml.model", M::String("unigram".into()))
+            .meta(
+                "tokenizer.ggml.tokens",
+                M::Array(["\u{2581}a", "b", "\u{2581}c", "d"].map(|t| M::String(t.into())).to_vec()),
+            );
+
+        let mut seed = 0.0f32;
+        let mut add = |name: String, dims: &[usize]| {
+            seed += 0.137;
+            let v: Vec<f32> = (0..dims.iter().product()).map(|i| 0.5 * ((i as f32 + 1.0) * seed).sin()).collect();
+            file.tensor_f32(&name, dims, &v);
+        };
+        for (i, (from, to)) in [(1, 2), (2, 3), (3, 4)].into_iter().enumerate() {
+            add(format!("enc.frontend.conv.{i}.weight"), &[3, 3, from, to]);
+            add(format!("enc.frontend.conv.{i}.bias"), &[to]);
+        }
+        for (n, shape) in [("dw", [3, 3, 1, 4]), ("pw1", [1, 1, 4, 12]), ("pw2", [1, 1, 12, 4])] {
+            add(format!("enc.frontend.convnext.conv.{n}.weight"), &shape);
+            add(format!("enc.frontend.convnext.conv.{n}.bias"), &[shape[3]]);
+        }
+        let mut linear = |name: String, from: usize, to: usize| {
+            add(format!("{name}.weight"), &[from, to]);
+            add(format!("{name}.bias"), &[to]);
+        };
+        linear("enc.frontend.out".into(), 4 * 3, D);
+        for s in 0..3 {
+            let (sd, wide) = (dims[s] as usize, down[s] as usize * D);
+            linear(format!("enc.stages.{s}.proj"), wide, sd);
+            linear(format!("enc.stages.{s}.proj_out"), sd, wide);
+            for l in 0..layers[s] {
+                let p = format!("enc.stages.{s}.layers.{l}");
+                let (dv, hidden) = ((heads * head) as usize, sd * ff as usize);
+                for (n, from, to) in [
+                    ("ff1.in", sd, hidden),
+                    ("ff1.out", hidden, sd),
+                    ("attn.qk_in", sd, 2 * dv),
+                    ("attn.vg_in", sd, 3 * dv),
+                    ("attn.out", dv, sd),
+                    ("conv_in", sd, 2 * sd),
+                    ("conv_out", sd, sd),
+                    ("ff2.in", sd, hidden),
+                    ("ff2.out", hidden, sd),
+                ] {
+                    linear(format!("{p}.{n}"), from, to);
+                }
+                linear(format!("{p}.attn.in_norm"), 1, sd);
+                linear(format!("{p}.out_norm"), 1, sd);
+                linear(format!("{p}.conv.weighted_mean"), 1, sd);
+                linear(format!("{p}.conv.dw"), kernels[s] as usize, sd);
+            }
+        }
+        for (n, from, to) in [("joint.enc", D, HIDDEN), ("joint.pred", HIDDEN, HIDDEN), ("joint.out", HIDDEN, CLASSES)] {
+            linear(n.into(), from, to);
+        }
+        add("pred.embed.weight".into(), &[HIDDEN, CLASSES]);
+        add("pred.lstm.0.Wx".into(), &[HIDDEN, 4 * HIDDEN]);
+        add("pred.lstm.0.Wh".into(), &[HIDDEN, 4 * HIDDEN]);
+        add("pred.lstm.0.bias".into(), &[4 * HIDDEN]);
+        add("frontend.window".into(), &[320]);
+        // Positive: the mel is a logarithm of the energies.
+        file.tensor_f32("frontend.mel_filterbank", &[161, MELS], &(0..161 * MELS).map(|i| (i % 7) as f32 * 0.1).collect::<Vec<_>>());
+        file.write(path).unwrap();
+    }
+
+    fn with_tiny<R>(name: &str, f: impl FnOnce(&GgufFile) -> R) -> R {
+        let path = std::env::temp_dir().join(format!("gigaam-{name}-{}.gguf", std::process::id()));
+        tiny_zapformer(&path);
+        let gguf = GgufFile::open(&path).unwrap();
+        let out = f(&gguf);
+        drop(gguf); // Windows: the file is mapped
+        if std::env::var_os("GIGAAM_KEEP_TINY").is_none() {
+            let _ = std::fs::remove_file(&path);
+        }
+        out
+    }
+
+    /// `mel` in chunks of `chunk` encoder frames.
+    fn encode_chunks<B: Backend>(m: &Gigaam<B>, mel: &[f32], n_frames: usize, chunk: usize) -> Vec<f32> {
+        let Encoder::Zapformer(enc) = &m.encoder else { panic!("a Zapformer") };
+        let mut st = ZapStream::new(m.hp.enc_n_layers);
+        let mut out = Vec::new();
+        for from in (0..n_frames).step_by(4 * chunk) {
+            let n = (4 * chunk).min(n_frames - from);
+            let part = mel.chunks(n_frames).flat_map(|row| row[from..from + n].to_vec()).collect();
+            out.extend(crate::host_vec(&m.encode_zapformer(enc, part, n, None, Some(&mut st))));
+        }
+        out
+    }
+
+    /// Against `GigaAMStreaming`'s encoder (salute-developers/GigaAM) with the same
+    /// weights: longer than the context it keeps, and with a last chunk that is short and odd.
+    #[test]
+    fn zapformer_stream_matches_upstream() {
+        with_tiny("upstream", |gguf| {
+            let m = Gigaam::<transcribe_core::backend::Cpu>::load(gguf, &Default::default()).unwrap();
+            let n = 197;
+            let mel: Vec<f32> = (0..16 * n).map(|i| ((i as f64 + 1.0) * 0.37).sin() as f32).collect();
+            for (chunk, golden) in GOLDEN {
+                let out = encode_chunks(&m, &mel, n, chunk);
+                assert_eq!(out.len(), 50 * 8);
+                for (t, want) in golden {
+                    let got = &out[t * 8..][..4];
+                    assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "chunk {chunk} frame {t}: {got:?} != {want:?}");
+                }
+            }
+        });
+    }
+
+    /// The text does not depend on how the audio is cut, nor on the stream before it.
+    #[test]
+    fn stream_packets_do_not_change_the_text() {
+        with_tiny("packets", |gguf| {
+            let mut m = Gigaam::<transcribe_core::backend::Cpu>::load(gguf, &Default::default()).unwrap();
+            let audio: Vec<f32> = (0..40_000).map(|i| (i as f32 * 0.05 * (1.0 + (i / 3000) as f32)).sin()).collect();
+            let mut texts = Vec::new();
+            for (ms, packet) in [(160, 40_000), (160, 1), (160, 777), (640, 40_000), (640, 5000)] {
+                m.configure_stream(&StreamExt::Gigaam(transcribe_core::session::GigaamStreamExt { future_context_ms: Some(ms) })).unwrap();
+                m.begin(&RunParams::default());
+                for part in audio.chunks(packet) {
+                    m.feed(part).unwrap();
+                }
+                let tr = m.flush().unwrap();
+                assert!(tr.tokens.windows(2).all(|w| w[0].start <= w[1].start));
+                texts.push(tr.text);
+            }
+            assert!(!texts[0].is_empty() && !texts[3].is_empty(), "{texts:?}");
+            assert_eq!(texts[0], texts[1]);
+            assert_eq!(texts[0], texts[2]);
+            assert_eq!(texts[3], texts[4]);
+            // Nothing pending, and less than a mel frame.
+            assert_eq!(m.flush().unwrap().text, "");
+            m.feed(&audio[..100]).unwrap();
+            assert_eq!(m.flush().unwrap().text, "");
+            assert!(m.configure_stream(&StreamExt::Gigaam(transcribe_core::session::GigaamStreamExt { future_context_ms: Some(200) })).is_err());
+        });
+    }
+
+    type Frame = (usize, [f32; 4]);
+    const GOLDEN: [(usize, [Frame; 6]); 3] = [
+        (4, [(0, [-0.50999, -2.08539, -0.78977, -0.35852]), (3, [-0.69599, -0.17393, -0.86502, 0.82462]), (4, [0.31097, 0.06208, 0.53267, -0.05874]), (31, [1.17325, -0.89394, 1.01573, -0.65469]), (40, [0.74111, -1.70169, 0.79858, -0.35056]), (49, [1.12093, -0.71766, 1.15931, -0.41984])]),
+        (8, [(0, [-0.49832, -2.04742, -0.83617, -0.37291]), (3, [-0.58818, 0.0469, -0.76996, 0.8299]), (4, [0.31104, 0.06296, 0.53319, -0.05733]), (31, [1.17338, -0.89341, 1.01601, -0.65419]), (40, [0.74168, -1.70144, 0.79863, -0.35075]), (49, [1.12092, -0.71775, 1.15931, -0.41993])]),
+        (16, [(0, [-0.49951, -1.99727, -0.88716, -0.37693]), (3, [-0.58397, 0.06321, -0.77484, 0.80622]), (4, [0.31291, 0.07816, 0.52904, -0.05479]), (31, [1.17352, -0.89295, 1.01628, -0.65375]), (40, [0.74144, -1.70165, 0.79868, -0.35101]), (49, [1.12104, -0.71761, 1.1594, -0.4199])]),
+    ];
 }

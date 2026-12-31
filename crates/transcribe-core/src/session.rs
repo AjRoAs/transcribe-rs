@@ -156,6 +156,13 @@ pub struct MoonshineStreamingStreamExt {
     pub min_decode_interval_ms: Option<i32>,
 }
 
+/// GigaAM streaming options (v4 and Multilingual v2).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GigaamStreamExt {
+    /// Audio decoded at a time: 160, 320 or 640 ms (`None` = 640, the most accurate).
+    pub future_context_ms: Option<u32>,
+}
+
 /// Family-specific streaming extension knobs.
 #[derive(Debug, Clone, Copy)]
 pub enum StreamExt {
@@ -163,6 +170,7 @@ pub enum StreamExt {
     ParakeetBuffered(ParakeetBufferedStreamExt),
     VoxtralRealtime(VoxtralRealtimeStreamExt),
     MoonshineStreaming(MoonshineStreamingStreamExt),
+    Gigaam(GigaamStreamExt),
 }
 
 /// Per-run decoding options (mirrors `transcribe_run_params`).

@@ -18,7 +18,7 @@ Side-by-side state of every family and runtime feature. Reference: `transcribe.c
 | LoRA training | ❌ | ✅ **21 families (`transcribe-tools lora`)** |
 | C API (`transcribe.h`) | ✅ native | ✅ `transcribe-capi`: all 171 functions of `transcribe.h` + `transcribe/*.h` link (drop-in `libtranscribe`) |
 | Language bindings | ✅ Python, Swift, TypeScript, Rust | ❌ **none shipped** (the C API is the binding surface) |
-| Native streaming | ✅ 3 families | ✅ same 3 families |
+| Native streaming | ✅ 3 families | ✅ same 3 families + **`gigaam` v4 / Multilingual v2** |
 | Windowed streaming for any family | ❌ | ✅ **`Streamer` (LocalAgreement-2) over every ASR family** |
 | VAD / diarize / langid / turn roles | ✅ | ✅ (CLI subcommands + C API roles) |
 | Abort callback (partial results) | ✅ all families | ✅ all families |
@@ -82,7 +82,7 @@ Each cell is **C++ / Rust**.
 | `voxtral_realtime` | — / — | ✅ / **❌** | — | — | — | — | — | ✅ / ✅ | ✅ |
 | `sensevoice` | — / **Word** | ✅ / **❌** | — | — | — | ITN ✅ / ✅ | — | — | ✅ |
 | `funasr_nano` | — / — | ✅ / ✅ | ✅ / ✅ | — | — | ITN ✅ / ✅ | — | — | ✅ |
-| `gigaam` | Token / Word + Token | ✅ / **❌** | ❌ / **✅ phrase boost** | — | — | — | — | — | ✅ |
+| `gigaam` | Token / Word + Token | ✅ / **❌** | ❌ / **✅ phrase boost** | — | — | — | — | ❌ / **✅ v4, Multilingual v2** | ✅ |
 | `medasr` | Token / Word + Token | ✅ / **❌** | ❌ / **✅ phrase boost** | — | — | — | — | — | ✅ |
 | `moss` | Segment / Segment | ✅ / ✅ | ⚠️ / ⚠️ | Prompt ✅ / ✅ | — | — | ✅ joint / ✅ joint | — | ✅ |
 | `wav2vec2` | n/a / Word + Token | n/a / ❌ | n/a / ✅ phrase boost | — | — | — | — | — | ✅ |

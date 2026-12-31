@@ -22,7 +22,7 @@ All ASR families run on CPU (AVX2/AVX-512) and, except `tinyasr`, GPU (Vulkan/Me
 | `voxtral_realtime` | Causal RoPE Enc + Ministral LM | — | Yes | Fixed | — | Speculative decoding (default on), stream ext (`num_delay_tokens`) | — | Yes (frame-aligned) |
 | `sensevoice` | SAN-M NAR + CTC | Word | — | Multi (`-l`) | — | ITN | — | Yes |
 | `funasr_nano` | SAN-M Enc + Adaptor + LLM | — | — | Multi (`-l`) | Vocab | ITN, Abort, Spec (opt-in) | Yes | Yes |
-| `gigaam` | Conformer + CTC / RNN-T (v3/v4) | Word, Token | — | Multi* (`-l`) | Vocab (phrase boost) | — | — | Yes |
+| `gigaam` | Conformer + CTC / RNN-T (v3/v4) | Word, Token | v4, Multilingual v2 | Multi* (`-l`) | Vocab (phrase boost) | stream ext (`future_context_ms`) | — | Yes |
 | `medasr` | LASR-CTC Conformer (medical) | Word, Token | — | Fixed (EN) | Vocab (phrase boost) | — | — | Yes |
 | `moss` | Whisper-Med + VQAdaptor + LLM | Segment | — | Fixed | Prompt, Vocab* | Joint diarization, Abort, Spec (opt-in) | Yes | Yes |
 | `wav2vec2` *(Rust-only)* | CNN raw PCM + Transformer CTC (HF; also omniASR CTC) | Word, Token | — | Multi* (`-l`) | Vocab (phrase boost) | — | — | Yes |
