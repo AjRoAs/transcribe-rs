@@ -2,7 +2,7 @@
 
 <img src="assets/logo.svg" alt="transcribe logo: a shield with tongs lowering a red-hot microphone onto the anvil" width="420">
 
-Pure-Rust port of [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp): GGUF speech-to-text, VAD, diarization, language ID, and turn detection on CPU and GPU (Vulkan / Metal) over [forja-rs](../forja-rs), our pure-Rust tensor library.
+Pure-Rust port of [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp): GGUF speech-to-text, VAD, diarization, language ID, and turn detection on CPU and GPU (Vulkan / Metal) over [forja-rs](https://github.com/AjRoAs/forja-rs), our pure-Rust tensor library.
 
 ## Workspace
 
