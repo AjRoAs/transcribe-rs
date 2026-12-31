@@ -118,6 +118,8 @@ Measured on CPU against the `transformers` fp32 oracles (`scripts/verify/cmp.py`
 
 CPU: `gemm` crate matmul, host linears with Rayon and AVX2 / AVX-512 VNNI integer kernels for every quant type the presets emit (`Q4_0/1`, `Q5_0/1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`; F16 kept as is), GGUF pages released once a tensor is converted, fused attention, decoders on the host. GPU (Vulkan / Metal): custom WGSL products with the bias in the same pass (`gpu.rs`, packed-F16 `FastLinear::DeviceF16` enabled by default; `TRANSCRIBE_GPU_F16=0` to disable), fused attention kernel, conv rewrites, decoders on the host. Both match transcribe.cpp's text on the tested clips. Numbers vary with the machine; measure with `transcribe-bench`. A/B switches and internals: `CONTEXT-PARAFAMIGLIAS.md`.
 
+NPU (AMD XDNA 2, x86-64 Linux; untested on the hardware): `TRANSCRIBE_NPU=1` with `--cpu` sends the large matrix products to it, in practice the feed-forward layers of encoders over many frames (Whisper, or clips of 30 s and more), and the CPU does the rest. Those weights are rounded to bf16 and kept twice in memory. To check the results and compare times with the CPU: `cargo test --release -p transcribe-models npu -- --ignored --nocapture`.
+
 ### CPU benchmark: `transcribe-rs` vs `transcribe.cpp` (`jfk.wav`, 11.0 s, 20-thread Ryzen)
 
 Measured with `transcribe-bench --only cpu` (Rust) vs Release `transcribe-bench --backend cpu` (C++, ggml), warmup=1, runs=2 (1 for >1.8 GB). `Rust/C++ < 1.0x` means Rust is faster.

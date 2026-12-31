@@ -760,6 +760,10 @@ impl OutPtr {
     }
 }
 
+/// Scores per head from which forja's CPU attention beats [`attention_host`]: 1.1x at 300 frames,
+/// 1.5-2x at 500-1500 (4 AVX-512 threads); at 138 it is slower.
+const FORJA_ATTENTION: usize = 1 << 16;
+
 /// Unmasked multi-head attention: `softmax(Q_h K_h^T * scale) V_h` per head,
 /// with `q: [Tq, d]` and `k`, `v: [Tk, d]` holding the heads side by side
 /// (the layout linear layers produce); returns `[Tq, d]`.
@@ -786,6 +790,13 @@ pub(crate) fn attention<B: Backend>(
         && crate::gpu::attention_supported(hd)
     {
         return crate::gpu::attention(q, k, v, n_heads, scale);
+    }
+    if fused && is_cpu_backend::<B>() && tq * tk >= FORJA_ATTENTION {
+        let heads = |t: Tensor<B, 2>, len: usize| t.forja().reshape(&[1, len, n_heads, hd]).permute(&[0, 2, 1, 3]);
+        let o = forja::nn::AttentionOptions { scale: Some(scale), ..Default::default() };
+        let device = q.device();
+        let y = forja::nn::attention_with(&heads(q, tq), &heads(k, tk), &heads(v, tk), None, &o);
+        return Tensor::from_forja(y.permute(&[0, 2, 1, 3]).reshape(&[tq, d]), &device);
     }
     if fused && is_cpu_backend::<B>() && tq * tk * d >= SERIAL_MAX_WORK {
         let device = q.device();
@@ -1341,12 +1352,14 @@ mod tests {
 
     #[test]
     fn attention_matches_reference() {
-        // 70 queries: two full tiles and a ragged one; 3 heads of 8.
-        let (q, k, v) = (t([70, 24], 91), t([53, 24], 92), t([53, 24], 93));
-        let want = attention_reference(q.clone(), k.clone(), v.clone(), 3, 0.35);
-        let got: Vec<f32> = attention(q, k, v, 3, 0.35).into_data().into_vec().unwrap();
-        let d = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-        assert!(d < 1e-5, "max diff {d}");
+        // 70 queries: two full tiles and a ragged one; 3 heads of 8. The second goes to forja.
+        for (tq, tk) in [(70, 53), (300, 260)] {
+            let (q, k, v) = (t([tq, 24], 91), t([tk, 24], 92), t([tk, 24], 93));
+            let want = attention_reference(q.clone(), k.clone(), v.clone(), 3, 0.35);
+            let got: Vec<f32> = attention(q, k, v, 3, 0.35).into_data().into_vec().unwrap();
+            let d = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(d < 1e-5, "{tq}x{tk}: max diff {d}");
+        }
     }
 
     #[test]

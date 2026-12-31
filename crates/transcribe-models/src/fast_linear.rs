@@ -1217,13 +1217,24 @@ pub(crate) enum HostW {
     Q6K(Q6KBlocks),
     /// Q8_0 bytes (~1.06 byte per weight), see [`crate::quant_cpu`].
     Q8(Q8Blocks),
+    /// `host` for the CPU, and its bf16 copy for the products that [`crate::npu`] takes.
+    Npu { host: Box<HostW>, half: std::sync::OnceLock<Vec<half::bf16>> },
 }
 
 impl HostW {
+    /// This weight, ready for the NPU if there is one in use.
+    fn offloaded(self) -> Self {
+        match crate::npu::engine() {
+            Some(_) => HostW::Npu { host: Box::new(self), half: Default::default() },
+            None => self,
+        }
+    }
+
     /// Row `r` of this `[_, k]` weight, dequantized, appended to `out`.
     pub(crate) fn row_into(&self, r: usize, k: usize, out: &mut Vec<f32>) {
         let start = out.len();
         match self {
+            HostW::Npu { host, .. } => host.row_into(r, k, out),
             HostW::F16(w) => out.extend(w[r * k..(r + 1) * k].iter().map(|v| v.to_f32())),
             HostW::F32(w) => out.extend_from_slice(&w[r * k..(r + 1) * k]),
             HostW::Q4(q) => {
@@ -1244,6 +1255,9 @@ impl HostW {
     /// `x @ W^T + bias` for `x: [m, k]` and this `[n, k]` weight.
     pub(crate) fn matmul(&self, x: &[f32], m: usize, k: usize, n: usize, bias: Option<&[f32]>) -> Vec<f32> {
         match self {
+            HostW::Npu { host, half } => crate::npu::engine()
+                .and_then(|e| crate::npu::matmul(e, x, [m, k, n], host, half, bias))
+                .unwrap_or_else(|| host.matmul(x, m, k, n, bias)),
             HostW::F16(w) => matmul_f32_f16_cpu(x, m, k, w, n, bias),
             HostW::F32(w) => matmul_f32_f32_cpu(x, m, k, w, n, bias),
             HostW::Q4(q) => matmul_f32_q4_cpu(x, m, k, q, n, bias),
@@ -1548,7 +1562,7 @@ impl<B: Backend> FastLinear<B> {
                 HostW::F32(w.to_vec())
             };
             Self::Cpu {
-                w: Arc::new(w),
+                w: Arc::new(w.offloaded()),
                 bias: bias.map(Arc::from),
                 in_dim,
                 out_dim,
@@ -1648,7 +1662,7 @@ impl<B: Backend> FastLinear<B> {
         if is_host_backend::<B>() {
             if let Some(w) = HostW::load_native(gguf, w_name, in_dim, out_dim, true)? {
                 let lora = HostLora::from_pending(gguf, w_name, in_dim, out_dim)?.map(Arc::new);
-                return Ok(Self::Cpu { w: Arc::new(w), bias: bias.map(Arc::from), in_dim, out_dim, lora, train: None });
+                return Ok(Self::Cpu { w: Arc::new(w.offloaded()), bias: bias.map(Arc::from), in_dim, out_dim, lora, train: None });
             }
         }
         let w = gguf.load_f32(w_name)?;
