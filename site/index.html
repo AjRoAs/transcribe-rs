@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>transcribe-rs: voz a texto en tu equipo, en Rust</title>
-<meta name="description" content="Reconocimiento de voz, hablantes, idioma y turnos en CPU y GPU con modelos GGUF. Versión en Rust puro de transcribe.cpp.">
+<meta name="description" content="Reconocimiento de voz, hablantes, idioma y turnos en CPU y GPU con modelos GGUF. En Rust puro, inspirado en transcribe.cpp.">
 <meta name="theme-color" content="#141414">
 <link rel="icon" type="image/svg+xml" href="img/icon.svg">
 <link rel="alternate" hreflang="es" href="https://ajroas.github.io/transcribe-rs/">
@@ -22,7 +22,7 @@
     <a class="lang" href="en/" lang="en" hreflang="en">English</a>
   </nav>
   <h1>Habla. Las palabras toman forma.</h1>
-  <p class="lead">transcribe-rs reconoce la voz en tu propio equipo, con procesador o tarjeta gráfica. Es una versión en Rust puro de <a href="https://github.com/handy-computer/transcribe.cpp">transcribe.cpp</a>. El <a href="https://github.com/AjRoAs/transcribe-rs">código es abierto</a>, con licencia MIT.</p>
+  <p class="lead">transcribe-rs reconoce la voz en tu propio equipo, con procesador o tarjeta gráfica. Está escrito en Rust puro e inspirado en <a href="https://github.com/handy-computer/transcribe.cpp">transcribe.cpp</a>. El <a href="https://github.com/AjRoAs/transcribe-rs">código es abierto</a>, con licencia MIT.</p>
   <p class="live"><span style="--s:1.1">La fragua</span> <span style="--s:2.2">calienta el hierro hasta que</span> <span style="--s:4.5">brilla. Entonces el herrero lo</span> <span style="--s:5.6">golpea sobre el yunque</span> <span style="--s:6.62">y le da forma.</span></p>
   <p class="note">Resultado real, al ritmo en que cada trozo quedó firme: Nemotron 3.5 ASR Streaming 0.6B en <code>Q8_0</code>, solo con procesador. La voz es sintética, de Windows.</p>
 </div></header>
@@ -115,9 +115,9 @@ transcribe -m models/whisper-tiny-F16.gguf \
 </section>
 
 <section class="in" id="origen">
-  <h2>Lo que hereda, lo que añade y lo que falta</h2>
+  <h2>Lo que comparte, lo que añade y lo que falta</h2>
   <dl class="facts">
-    <div><dt>Hereda de transcribe.cpp</dt><dd>Sus 25 familias, sus archivos GGUF, que valen en los dos sentidos, y su API de C: las 171 funciones de sus cabeceras enlazan.</dd></div>
+    <div><dt>Compatible con transcribe.cpp</dt><dd>Sus 25 familias, sus archivos GGUF, que valen en los dos sentidos, y su API de C: las 171 funciones de sus cabeceras enlazan.</dd></div>
     <div><dt>Añade</dt><dd>Adaptadores LoRA, texto en directo con cualquier modelo que transcriba, tiempos por palabra en Whisper y las familias wav2vec2, omniASR y TinyASR.</dd></div>
     <div><dt>Le falta</dt><dd>CUDA y ROCm: en tarjeta gráfica usa Vulkan, o Metal, que forja-rs aún da por no probado. Tampoco trae módulos para Python, Swift o TypeScript. TinyASR solo funciona en CPU.</dd></div>
   </dl>
@@ -130,7 +130,7 @@ transcribe -m models/whisper-tiny-F16.gguf \
 </main>
 
 <footer><div class="in">
-  <p class="by">Hecho por <a href="https://github.com/AjRoAs"><strong>Alberto Rojas Astorga</strong></a>. Parte de <a href="https://github.com/handy-computer/transcribe.cpp">transcribe.cpp</a>.</p>
+  <p class="by">Hecho por <a href="https://github.com/AjRoAs"><strong>Alberto Rojas Astorga</strong></a>. Inspirado en <a href="https://github.com/handy-computer/transcribe.cpp">transcribe.cpp</a>.</p>
   <p>El reconocimiento de voz se equivoca: revisa el texto antes de usarlo.</p>
 </div></footer>
 </body>

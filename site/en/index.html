@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>transcribe-rs: speech to text on your machine, in Rust</title>
-<meta name="description" content="Speech recognition, speakers, language and turns on CPU and GPU with GGUF models. A pure-Rust port of transcribe.cpp.">
+<meta name="description" content="Speech recognition, speakers, language and turns on CPU and GPU with GGUF models. In pure Rust, inspired by transcribe.cpp.">
 <meta name="theme-color" content="#141414">
 <link rel="icon" type="image/svg+xml" href="../img/icon.svg">
 <link rel="alternate" hreflang="es" href="https://ajroas.github.io/transcribe-rs/">
@@ -22,7 +22,7 @@
     <a class="lang" href="../" lang="es" hreflang="es">Español</a>
   </nav>
   <h1>Speak. The words take shape.</h1>
-  <p class="lead">transcribe-rs recognises speech on your own machine, on the processor or the graphics card. It is a pure-Rust port of <a href="https://github.com/handy-computer/transcribe.cpp">transcribe.cpp</a>. The <a href="https://github.com/AjRoAs/transcribe-rs">code is open</a>, under the MIT licence.</p>
+  <p class="lead">transcribe-rs recognises speech on your own machine, on the processor or the graphics card. It is written in pure Rust and inspired by <a href="https://github.com/handy-computer/transcribe.cpp">transcribe.cpp</a>. The <a href="https://github.com/AjRoAs/transcribe-rs">code is open</a>, under the MIT licence.</p>
   <p class="live"><span style="--s:1.1">The forge</span> <span style="--s:2.2">heats the iron until it</span> <span style="--s:4.5">glows. Then the smith strikes</span> <span style="--s:5.6">it on the anvil and</span> <span style="--s:6.7">gives it</span> <span style="--s:6.72">shape.</span></p>
   <p class="note">Real output, at the pace at which each piece settled: Nemotron 3.5 ASR Streaming 0.6B in <code>Q8_0</code>, on the processor alone. The voice is synthetic, from Windows.</p>
 </div></header>
@@ -115,9 +115,9 @@ transcribe -m models/whisper-tiny-F16.gguf \
 </section>
 
 <section class="in" id="origin">
-  <h2>What it inherits, what it adds and what it lacks</h2>
+  <h2>What it shares, what it adds and what it lacks</h2>
   <dl class="facts">
-    <div><dt>Inherits from transcribe.cpp</dt><dd>Its 25 families, its GGUF files, which work both ways, and its C API: all 171 functions in its headers link.</dd></div>
+    <div><dt>Compatible with transcribe.cpp</dt><dd>Its 25 families, its GGUF files, which work both ways, and its C API: all 171 functions in its headers link.</dd></div>
     <div><dt>Adds</dt><dd>LoRA adapters, live text with any model that transcribes, word timings in Whisper, and the wav2vec2, omniASR and TinyASR families.</dd></div>
     <div><dt>Lacks</dt><dd>CUDA and ROCm: on graphics cards it uses Vulkan, or Metal, which forja-rs still lists as untested. It has no modules for Python, Swift or TypeScript either. TinyASR runs on CPU only.</dd></div>
   </dl>
@@ -130,7 +130,7 @@ transcribe -m models/whisper-tiny-F16.gguf \
 </main>
 
 <footer><div class="in">
-  <p class="by">Made by <a href="https://github.com/AjRoAs"><strong>Alberto Rojas Astorga</strong></a>. Based on <a href="https://github.com/handy-computer/transcribe.cpp">transcribe.cpp</a>.</p>
+  <p class="by">Made by <a href="https://github.com/AjRoAs"><strong>Alberto Rojas Astorga</strong></a>. Inspired by <a href="https://github.com/handy-computer/transcribe.cpp">transcribe.cpp</a>.</p>
   <p>Speech recognition makes mistakes: check the text before you use it.</p>
 </div></footer>
 </body>

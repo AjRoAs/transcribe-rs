@@ -1,4 +1,4 @@
-//! transcribe-core: the runtime core of the pure-Rust transcribe port.
+//! transcribe-core: the runtime core of transcribe-rs.
 //!
 //! Modules:
 //! - [`gguf`]: pure-Rust GGUF reader + dequantization (f32/f16/bf16/Q*_0/
