@@ -1,0 +1,69 @@
+:root{color-scheme:light dark;--ember:#dc5033;--hot:#ff8d68;--coal:#141414;--bg:light-dark(#fff,#1a1817);--ink:light-dark(#141414,#f3efec);--soft:light-dark(#54504d,#b9b1ab);--line:light-dark(#cfcac6,#443d38);--link:light-dark(#a93519,#ff9c7b)}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth}
+/* DIN, the lettering of machine plates, as on the page of forja-rs */
+body{margin:0;background:var(--bg);color:var(--ink);font:1.125rem/1.55 Bahnschrift,"DIN Alternate","Roboto Condensed","Liberation Sans",Arial,sans-serif}
+img,svg{display:block;max-width:100%;height:auto}
+a{color:var(--link);text-underline-offset:4px}
+a:hover{text-decoration-thickness:3px}
+:focus-visible{outline:3px solid var(--hot);outline-offset:3px}
+h1,h2,h3,p,dl,dd,ul,figure{margin:0}
+h1,h2{line-height:1.04;letter-spacing:-.02em;text-wrap:balance}
+h1{margin-top:clamp(1rem,3vw,2.2rem);font-size:clamp(2.6rem,6.4vw,5.4rem)}
+h2{font-size:clamp(2rem,4vw,3.2rem)}
+h3{font-size:1.3rem;line-height:1.25}
+p{max-width:44rem;text-wrap:pretty}
+code,pre{font-family:"Cascadia Mono",ui-monospace,Menlo,Consolas,monospace;font-size:.9em}
+:is(p,dd,li,td,th) code{overflow-wrap:anywhere}
+pre{margin:0;padding:1.4rem;background:var(--coal);color:#f3efec;font-size:.83rem;line-height:1.65;overflow-x:auto}
+pre b{font-weight:400;color:var(--hot)}
+.in{width:min(74rem,100% - 2.5rem);margin-inline:auto}
+section{padding-block:clamp(4rem,8vw,7rem) 0}
+.lead{font-size:1.3rem;line-height:1.45;margin-top:1.2rem}
+.note{color:var(--soft);font-size:1rem;margin-top:1rem}
+.two{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:2rem clamp(2rem,5vw,4.5rem);align-items:start}
+.two p+p{margin-top:1rem}
+.scroll{overflow-x:auto}
+
+.hero{background:radial-gradient(80% 70% at 75% 100%,#5c1d0d 0,transparent 70%),var(--coal);color:#f3efec;padding-bottom:clamp(3rem,6vw,5rem);overflow:clip}
+.hero a{color:#f3efec}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem 1.75rem;padding-block:1.25rem}
+.bar .brand{margin-right:auto}
+.bar img{height:4.25rem;width:auto}
+.lang{border:1px solid #f3efec80;padding:.25rem .9rem;text-decoration:none}
+.lang:hover{background:#f3efec;color:var(--coal)}
+
+dl.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:2.2rem 4rem;margin-top:2.5rem}
+dt{font-size:1.3rem;font-weight:700;line-height:1.25;margin-bottom:.35rem}
+dd{color:var(--soft)}
+table{width:100%;border-collapse:collapse;margin-top:2rem;font-variant-numeric:tabular-nums}
+caption{text-align:left;font-size:1.3rem;font-weight:700;margin-bottom:.75rem}
+th,td{padding:.65rem 1.25rem .65rem 0;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+thead th{border-bottom:3px solid var(--ink)}
+tbody th{font-weight:400}
+.num{text-align:right;white-space:nowrap}
+
+.base{margin-top:clamp(4rem,8vw,7rem);background:var(--ember);color:#141414;padding-block:clamp(3rem,6vw,5rem)}
+.base a{color:inherit;font-weight:700}
+footer{background:var(--coal);color:#c9c1bb;padding-block:2.5rem;font-size:1rem}
+footer a{color:#f3efec}
+footer p{max-width:62rem}
+footer p+p{margin-top:.5rem}
+.by strong{font-size:1.15rem;color:#fff}
+@media(max-width:52rem){.two{grid-template-columns:minmax(0,1fr)}.bar a:not(.brand,.lang){display:none}.bar img{height:3.4rem}}
+
+/* The words come out red-hot and cool as they settle */
+.live{margin-top:clamp(2rem,4vw,3rem);border-block:1px solid #6a5d55;padding-block:clamp(1.5rem,3vw,2.5rem);font-size:clamp(1.6rem,3.9vw,3.1rem);line-height:1.25;font-weight:700;max-width:none;text-wrap:wrap}
+.live span{color:#fff;animation:cool 1.6s calc(.4s + var(--s)*1s) backwards}
+@keyframes cool{0%{color:transparent;text-shadow:none}1%{color:#ffd9a0;text-shadow:0 0 1.4rem #dc5033}55%{color:var(--ember);text-shadow:0 0 .8rem #dc503380}100%{color:#fff;text-shadow:0 0 0 #dc503300}}
+.hero .note{color:#c9c1bb;max-width:60rem}
+pre i{font-style:normal;color:#aaa19b}
+
+.bench td,.bench th{vertical-align:middle}
+.bench .win{font-weight:700;box-shadow:inset 0 -4px var(--ember)}
+.jobs{list-style:none;padding:0;margin-top:2.5rem;border-top:3px solid var(--ink)}
+.jobs li{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,5fr);gap:.2rem 2rem;padding:1rem 0;border-bottom:1px solid var(--line)}
+.jobs h3{margin:0}
+.jobs p{color:var(--soft)}
+@media(max-width:52rem){.jobs li{grid-template-columns:minmax(0,1fr)}.bar img{height:2.9rem}.bench table{font-size:.88rem}.bench :is(th,td){padding-right:.55rem}.bench thead th{white-space:normal;overflow-wrap:anywhere}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.live span{animation:none}}

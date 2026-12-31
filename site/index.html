@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>transcribe-rs: voz a texto en tu equipo, en Rust</title>
+<meta name="description" content="Reconocimiento de voz, hablantes, idioma y turnos en CPU y GPU con modelos GGUF. Versión en Rust puro de transcribe.cpp.">
+<meta name="theme-color" content="#141414">
+<link rel="icon" type="image/svg+xml" href="img/icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="hero"><div class="in">
+  <nav class="bar" aria-label="Principal">
+    <a class="brand" href="./"><img src="img/logo.svg" width="1091" height="256" alt="transcribe-rs"></a>
+    <a href="#tareas">Qué hace</a>
+    <a href="#lora">Entrenar</a>
+    <a href="#velocidad">Velocidad</a>
+    <a href="#origen">Origen</a>
+    <a class="lang" href="en/" lang="en" hreflang="en">English</a>
+  </nav>
+  <h1>Habla. Las palabras toman forma.</h1>
+  <p class="lead">transcribe-rs reconoce la voz en tu propio equipo, con procesador o tarjeta gráfica. Es una versión en Rust puro de <a href="https://github.com/handy-computer/transcribe.cpp">transcribe.cpp</a>.</p>
+  <p class="live"><span style="--s:1.1">La fragua</span> <span style="--s:2.2">calienta el hierro hasta que</span> <span style="--s:4.5">brilla. Entonces el herrero lo</span> <span style="--s:5.6">golpea sobre el yunque</span> <span style="--s:6.62">y le da forma.</span></p>
+  <p class="note">Resultado real, al ritmo en que cada trozo quedó firme: Nemotron 3.5 ASR Streaming 0.6B en <code>Q8_0</code>, solo con procesador. La voz es sintética, de Windows.</p>
+</div></header>
+
+<main>
+<section class="in two">
+  <div>
+    <h2>Texto firme y texto provisional</h2>
+    <p class="lead">Mientras llega el audio, <code>stream</code> separa lo que ya no cambiará (<code>committed</code>) de lo que aún puede cambiar (<code>tentative</code>).</p>
+    <p>Los modelos que admiten transmisión reciben el audio directamente. Con los demás, una ventana se vuelve a leer cada segundo y se dan por buenas las palabras en las que coinciden dos lecturas seguidas.</p>
+    <p class="note">6,62 segundos de audio, 1,71 de cálculo, en un procesador de 16 hilos con otros programas trabajando. Cada línea lleva además los campos <code>segment_end</code> y <code>final</code>.</p>
+  </div>
+<pre tabindex="0"><b>transcribe stream --json --cpu -l es \
+  -m nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf fragua-es.wav</b>
+
+{"t":1.10,"committed":"La fragua","tentative":"cali", …}
+{"t":2.20,"committed":" calienta el hierro hasta que","tentative":"bri", …}
+{"t":3.30,"committed":"","tentative":"brilla.", …}
+{"t":4.50,"committed":" brilla. Entonces el herrero lo","tentative":"gol", …}
+{"t":5.60,"committed":" golpea sobre el yunque","tentative":"y", …}
+{"t":6.62,"committed":" y le da forma.","tentative":"", …}</pre>
+</section>
+
+<section class="in" id="tareas">
+  <h2>Seis tareas, un programa</h2>
+  <p class="lead">28 familias de modelos: 22 transcriben y 6 hacen lo que rodea a la transcripción. Todas se leen de archivos GGUF, también cuantizados.</p>
+  <ul class="jobs">
+    <li><h3>Transcribir</h3><p>Whisper, Parakeet, Canary, Voxtral, Qwen3-ASR, Cohere Transcribe 2, Granite, Moonshine, SenseVoice y otras. omniASR, de Meta, cubre más de 1600 idiomas.</p></li>
+    <li><h3>Transcribir en directo</h3><p><code>transcribe stream</code>, desde un archivo o desde el micrófono por la entrada estándar.</p></li>
+    <li><h3>Detectar la voz</h3><p><code>transcribe vad</code> dice dónde se habla y dónde hay silencio, con Silero VAD.</p></li>
+    <li><h3>Distinguir hablantes</h3><p><code>transcribe diarize</code> dice quién habla en cada momento, con Sortformer o Nemotron 3.</p></li>
+    <li><h3>Reconocer el idioma</h3><p><code>transcribe langid</code> da los idiomas más probables, con ECAPA-TDNN.</p></li>
+    <li><h3>Saber si has terminado</h3><p><code>transcribe turn</code> da la probabilidad de que el turno haya acabado, con Smart Turn.</p></li>
+  </ul>
+  <p class="note">Según el modelo, también admite vocabulario propio, instrucciones, traducción y tiempos por palabra.</p>
+</section>
+
+<section class="in two" id="lora">
+  <div>
+    <h2>Enséñale tu vocabulario</h2>
+    <p class="lead">Entrena un adaptador LoRA con tus propios audios, en el procesador. Vale para 21 de las 28 familias.</p>
+    <p>El adaptador se aplica al lado de los pesos cuantizados, sin fusionarlo ni volver a ensancharlos. transcribe.cpp no entrena ni aplica adaptadores.</p>
+  </div>
+<pre tabindex="0"><i># cada línea de train.tsv: audio, tabulador, texto</i>
+<b>transcribe-lora train -m models/whisper-tiny-F16.gguf \
+  --data train.tsv -o my-adapter.gguf --rank 8 --epochs 3
+
+transcribe -m models/whisper-tiny-F16.gguf \
+  --lora my-adapter.gguf:0.8 audio.wav</b></pre>
+</section>
+
+<section class="in">
+  <h2>Un tercio del tamaño, el mismo texto</h2>
+  <p class="lead">Cohere Transcribe 2, de 2000 millones de parámetros, comprimido con <code>transcribe-quantize</code>.</p>
+  <div class="scroll" tabindex="0" role="region" aria-label="Tabla de cuantización">
+  <table>
+    <thead><tr><th scope="col">Formato</th><th scope="col" class="num">Tamaño</th><th scope="col">Texto frente a transformers</th></tr></thead>
+    <tbody>
+      <tr><th scope="row"><code>BF16</code>, el original</th><td class="num">4,1 GB</td><td>Idéntico en inglés, español, alemán, chino, árabe y japonés</td></tr>
+      <tr><th scope="row"><code>Q8_0</code></th><td class="num">2,2 GB</td><td>Idéntico en 4 de 4</td></tr>
+      <tr><th scope="row"><code>Q5_K_M</code></th><td class="num">1,6 GB</td><td>Idéntico en 4 de 4</td></tr>
+      <tr><th scope="row"><code>Q4_K_M</code></th><td class="num">1,4 GB</td><td>Idéntico en 4 de 4</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="note">En CPU, con un audio corto por idioma: inglés, español, alemán y chino. No todos aguantan igual: odesa-1-mini en <code>Q4_K_M</code> deja vacíos dos de los tres audios de prueba, igual que en transcribe.cpp.</p>
+</section>
+
+<section class="in bench" id="velocidad">
+  <h2>Velocidad: suele perder, y se dice</h2>
+  <p class="lead">En procesador, transcribe.cpp es más rápido en 20 de los 24 modelos de transcripción medidos en los dos. Aquí están los 4 en que gana transcribe-rs y varios de los otros.</p>
+  <div class="scroll" tabindex="0" role="region" aria-label="Tabla de velocidad">
+  <table>
+    <thead><tr><th scope="col">Modelo</th><th scope="col" class="num">transcribe-rs</th><th scope="col" class="num">transcribe.cpp</th><th scope="col" class="num">Proporción</th><th scope="col" class="num">Frente al habla</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Cohere Transcribe 2 <code>BF16</code></th><td class="num"><span class="win">1,71 s</span></td><td class="num">1,92 s</td><td class="num">0,89</td><td class="num">6,5×</td></tr>
+      <tr><th scope="row">Cohere Transcribe 2 nano <code>BF16</code></th><td class="num"><span class="win">0,65 s</span></td><td class="num">0,71 s</td><td class="num">0,91</td><td class="num">16,9×</td></tr>
+      <tr><th scope="row">SenseVoice Small <code>F32</code></th><td class="num"><span class="win">0,33 s</span></td><td class="num">0,34 s</td><td class="num">0,96</td><td class="num">33,3×</td></tr>
+      <tr><th scope="row">Voxtral <code>Q4</code></th><td class="num"><span class="win">5,91 s</span></td><td class="num">6,02 s</td><td class="num">0,98</td><td class="num">1,9×</td></tr>
+      <tr><th scope="row">Moonshine tiny <code>F16</code></th><td class="num">0,12 s</td><td class="num"><span class="win">0,11 s</span></td><td class="num">1,09</td><td class="num">90,9×</td></tr>
+      <tr><th scope="row">Whisper tiny <code>F16</code></th><td class="num">0,24 s</td><td class="num"><span class="win">0,22 s</span></td><td class="num">1,11</td><td class="num">45,5×</td></tr>
+      <tr><th scope="row">Qwen3-ASR 0.6B <code>F16</code></th><td class="num">1,98 s</td><td class="num"><span class="win">1,56 s</span></td><td class="num">1,27</td><td class="num">5,6×</td></tr>
+      <tr><th scope="row">Cohere Transcribe 2 <code>Q4_K_M</code></th><td class="num">0,99 s</td><td class="num"><span class="win">0,62 s</span></td><td class="num">1,59</td><td class="num">11,1×</td></tr>
+      <tr><th scope="row">Parakeet 110M <code>F16</code></th><td class="num">0,22 s</td><td class="num"><span class="win">0,11 s</span></td><td class="num">1,98</td><td class="num">50,0×</td></tr>
+      <tr><th scope="row">GigaAM v4 <code>Q4_K_M</code></th><td class="num">0,52 s</td><td class="num"><span class="win">0,20 s</span></td><td class="num">2,60</td><td class="num">21,3×</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="note">Un audio de 11,0 segundos en un Ryzen de 20 hilos. Proporción: tiempo de transcribe-rs entre el de transcribe.cpp; menos de 1 es más rápido. Frente al habla: cuántas veces más rápido que el audio va transcribe-rs. La comparación en tarjeta gráfica está pendiente.</p>
+</section>
+
+<section class="in" id="origen">
+  <h2>Lo que hereda, lo que añade y lo que falta</h2>
+  <dl class="facts">
+    <div><dt>Hereda de transcribe.cpp</dt><dd>Sus 25 familias, sus archivos GGUF, que valen en los dos sentidos, y su API de C: las 171 funciones de sus cabeceras enlazan.</dd></div>
+    <div><dt>Añade</dt><dd>Adaptadores LoRA, texto en directo con cualquier modelo que transcriba, tiempos por palabra en Whisper y las familias wav2vec2, omniASR y TinyASR.</dd></div>
+    <div><dt>Le falta</dt><dd>CUDA y ROCm: en tarjeta gráfica usa Vulkan, o Metal, que forja-rs aún da por no probado. Tampoco trae módulos para Python, Swift o TypeScript. TinyASR solo funciona en CPU.</dd></div>
+  </dl>
+</section>
+
+<section class="base"><div class="in">
+  <h2>Debajo, forja-rs. Encima, Medict.</h2>
+  <p class="lead">Los tensores los pone <a href="https://github.com/AjRoAs/forja-rs">forja-rs</a>, una librería en Rust de código abierto con licencia MIT. Y transcribe-rs es el motor de voz de <a href="https://ajroas.github.io/medict/">Medict</a>, una aplicación gratuita de dictado sin conexión para Windows.</p>
+</div></section>
+</main>
+
+<footer><div class="in">
+  <p class="by">Hecho por <a href="https://github.com/AjRoAs"><strong>Alberto Rojas Astorga</strong></a>. Parte de <a href="https://github.com/handy-computer/transcribe.cpp">transcribe.cpp</a>.</p>
+  <p>El código de transcribe-rs no es público; el de <a href="https://github.com/AjRoAs/forja-rs">forja-rs</a>, sí. El reconocimiento de voz se equivoca: revisa el texto antes de usarlo.</p>
+</div></footer>
+</body>
+</html>
