@@ -242,6 +242,15 @@ pub fn peft_name_rules(arch: &str) -> Vec<NameRule> {
             (r"^(?:model\.)?decoder\.layers\.(\d+)\.encoder_attn\.(q|k|v|out)_proj$", "dec.blocks.$1.cross_attn.$2"),
             (r"^(?:model\.)?decoder\.layers\.(\d+)\.(fc1|fc2)$", "dec.blocks.$1.ffn.$2"),
         ],
+        // Under `thinker.` (qwen-asr), or as transformers names it (`language_model`).
+        "qwen3_asr" => &[
+            (r"^(?:thinker\.)?model\.(?:language_model\.)?layers\.(\d+)\.self_attn\.(q|k|v|o)_proj$", "dec.blocks.$1.attn.$2"),
+            (r"^(?:thinker\.)?model\.(?:language_model\.)?layers\.(\d+)\.mlp\.(gate|up|down)_proj$", "dec.blocks.$1.ffn.$2"),
+            (r"^(?:thinker\.)?audio_tower\.layers\.(\d+)\.self_attn\.(q|k|v|out)_proj$", "enc.blocks.$1.attn.$2"),
+            (r"^(?:thinker\.)?audio_tower\.layers\.(\d+)\.(fc1|fc2)$", "enc.blocks.$1.ffn.$2"),
+            (r"^(?:thinker\.)?audio_tower\.(conv_out|proj1|proj2)$", "enc.$1"),
+            (r"^model\.multi_modal_projector\.linear_(1|2)$", "enc.proj$1"),
+        ],
         _ => &[],
     };
     table.iter().map(|(p, r)| (fancy_regex::Regex::new(p).expect("built-in rule"), r.to_string())).collect()
@@ -340,6 +349,9 @@ impl LoraAdapter {
             Ok((v, shape))
         };
 
+        if cfg.as_ref().and_then(|c| c["use_dora"].as_bool()).unwrap_or(false) {
+            return Err(other(format!("{}: DoRA adapters are not supported", path.display())));
+        }
         let mut pairs = BTreeMap::new();
         let mut unmapped = Vec::new();
         for key in header.as_object().ok_or_else(bad)?.keys() {
@@ -608,5 +620,22 @@ mod tests {
         assert_eq!(got.a, p.a);
         assert!(LoraAdapter::load(&dir.join("adapter_model.safetensors"), Some("parakeet")).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn qwen3_asr_module_names() {
+        let rules = peft_name_rules("qwen3_asr");
+        for (module, tensor) in [
+            ("thinker.model.layers.7.self_attn.o_proj", "dec.blocks.7.attn.o"),
+            ("model.layers.7.mlp.gate_proj", "dec.blocks.7.ffn.gate"),
+            ("model.language_model.layers.27.mlp.down_proj", "dec.blocks.27.ffn.down"),
+            ("audio_tower.layers.3.self_attn.out_proj", "enc.blocks.3.attn.out"),
+            ("audio_tower.layers.3.fc2", "enc.blocks.3.ffn.fc2"),
+            ("audio_tower.conv_out", "enc.conv_out"),
+            ("model.multi_modal_projector.linear_2", "enc.proj2"),
+        ] {
+            let (re, to) = rules.iter().find(|(re, _)| re.is_match(module).unwrap()).expect(module);
+            assert_eq!(re.replace(module, to.as_str()), tensor);
+        }
     }
 }
