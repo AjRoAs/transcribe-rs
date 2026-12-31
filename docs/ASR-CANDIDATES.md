@@ -23,6 +23,14 @@ Researched 2026-12-12 from model cards and search results; the "Already covered"
 5. **Zipformer transducers (icefall / sherpa)**: `gigaam`'s Zapformer encoder is the same lineage; a streaming Zipformer would mostly be a new loader plus chunked-cache state.
 6. **wav2vec2 / MMS CTC**: covered by item 1's work; note MMS weights are CC-BY-NC.
 
+### Known families, new weight formats (added 2026-12-30)
+
+WER figures are the authors' own (Spanish, FLEURS); nothing here was run.
+
+- **Kirinki-Global (Feanor Labs, Apache-2.0, 135 MB)**: `cohere_v2` nano with its weights in mixed 2/3/4-bit. 3.15 against 2.68 for the full nano. Needs those low-bit formats (or a dequantizing converter, which gives up the size), and a check that the graph is unchanged.
+- **Phonon-2.5 (Fermion Research, CC-BY-4.0, 156 MB)**: Parakeet TDT 0.6B v3 with five-valued weights in a container of its own (`parakeet_tdt_five_value`). 4.69. Needs a reader for that container and kernels for the weights.
+- **VibeVoice-ASR (Microsoft, MIT, 8.7B)**: acoustic tokenizers + Qwen2 decoder; writes speaker, time and text for an hour of audio in one pass. A new family, and too heavy for dictation: lowest priority.
+
 Skipped: SperoAI odesa-1-fast (config says `SovereignAITranscribeForConditionalGeneration` with a Whisper-large-v3 audio config and custom code: not Qwen3-ASR, so a new family), TheStageAI thewhisper-large-v3-turbo (the repo lists `.enc` engine files; whether plain weights ship was not checked), ishiki-asr-1.0 (13B ensemble).
 
 Leaderboard entries that are API-only (yoob, Zoom scribe, ElevenLabs scribe, Otter, Azure, Mistral voxtral-transcribe-3...) have no weights to port. The leaderboard changes weekly; check the open-weights flag before investing.

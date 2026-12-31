@@ -1520,9 +1520,22 @@ fn parse_qwen3_output(raw: &str, user_supplied_lang: bool) -> (String, Option<St
             }
         }
         (raw[sep + "<asr_text>".len()..].to_string(), detected)
+    } else if let Some((code, text)) = (!user_supplied_lang).then(|| bare_language_header(raw)).flatten() {
+        (text.to_string(), Some(code.to_string()))
     } else {
         (raw.to_string(), None)
     }
+}
+
+/// Splits off the header Rumble-2-Flash writes without its `<asr_text>`:
+/// `language Spanish. Hola`. The lowercase start and the punctuation right
+/// after a known name tell it from dictated words.
+fn bare_language_header(raw: &str) -> Option<(&'static str, &str)> {
+    let rest = raw.trim_start().strip_prefix("language ")?;
+    QWEN3_ASR_LANGUAGES.iter().find_map(|&(code, name)| {
+        let text = rest.strip_prefix(name)?.strip_prefix(['.', ':', '\n'])?;
+        Some((code, text.trim_start()))
+    })
 }
 
 impl<B: Backend> Session for Qwen3Asr<B> {
@@ -1732,5 +1745,20 @@ mod tests {
         let (text2, lang2) = parse_qwen3_output("Hello world", true);
         assert_eq!(text2, "Hello world");
         assert_eq!(lang2, None);
+    }
+
+    #[test]
+    fn a_language_header_without_its_marker_is_not_text() {
+        let (text, lang) = parse_qwen3_output("language Spanish. Hola, doctor.", false);
+        assert_eq!((text.as_str(), lang.as_deref()), ("Hola, doctor.", Some("es")));
+        // Dictated words stay, and so does everything when the language was given.
+        for (raw, given) in [
+            ("Language Spanish. Next.", false),
+            ("language Spanish is spoken", false),
+            ("language barrier.", false),
+            ("language Spanish. Hola", true),
+        ] {
+            assert_eq!(parse_qwen3_output(raw, given), (raw.to_string(), None));
+        }
     }
 }

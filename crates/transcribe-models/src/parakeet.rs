@@ -590,6 +590,54 @@ struct PreEncodeWeights<B: Backend> {
     out_b: Tensor<B, 1>,
 }
 
+/// Fluid Speech's residual block between the subsampling and the first
+/// Conformer layer: LayerNorm, linear, depthwise conv over time, GELU, linear.
+struct PreBlock<B: Backend> {
+    norm_w: Tensor<B, 1>,
+    norm_b: Tensor<B, 1>,
+    down: FastLinear<B>,
+    down_b: Tensor<B, 1>,
+    mix_w: Tensor<B, 3>,
+    mix_b: Tensor<B, 1>,
+    up: FastLinear<B>,
+    up_b: Tensor<B, 1>,
+}
+
+impl<B: Backend> PreBlock<B> {
+    /// `None` for the models without the block, which don't write its keys.
+    fn load(gguf: &GgufFile, d_model: usize, device: &B::Device) -> Result<Option<Self>, SessionError> {
+        let Some(kernel) = gguf.get_u32("stt.parakeet.encoder.pre_block_kernel") else {
+            return Ok(None);
+        };
+        if kernel % 2 == 0 {
+            return Err(SessionError::Other(format!("parakeet: pre_block_kernel {kernel} is not odd")));
+        }
+        let dim = gguf.get_u32("stt.parakeet.encoder.pre_block_dim").map_or(d_model, |d| d as usize);
+        Ok(Some(Self {
+            norm_w: load_1d(gguf, "enc.pre_block.norm.weight", device)?,
+            norm_b: load_1d(gguf, "enc.pre_block.norm.bias", device)?,
+            down: load_linear_t(gguf, "enc.pre_block.down.weight", d_model, dim, device)?,
+            down_b: load_1d(gguf, "enc.pre_block.down.bias", device)?,
+            mix_w: load_conv1d(gguf, "enc.pre_block.mix.weight", dim, 1, kernel as usize, device)?,
+            mix_b: load_1d(gguf, "enc.pre_block.mix.bias", device)?,
+            up: load_linear_t(gguf, "enc.pre_block.up.weight", dim, d_model, device)?,
+            up_b: load_1d(gguf, "enc.pre_block.up.bias", device)?,
+        }))
+    }
+
+    /// `x`: `[T, d_model]`.
+    fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+        let h = layer_norm_2d(x.clone(), &self.norm_w, &self.norm_b);
+        let h = linear_2d(h, &self.down, Some(&self.down_b));
+        let [dim, _, kernel] = self.mix_w.dims();
+        let opt = ConvOptions::new([1], [kernel / 2], [1], dim);
+        let h = conv1d(h.transpose().unsqueeze::<3>(), self.mix_w.clone(), Some(self.mix_b.clone()), opt)
+            .squeeze::<2>(0)
+            .transpose();
+        x + linear_2d(crate::fast_ops::gelu(h), &self.up, Some(&self.up_b))
+    }
+}
+
 struct ConformerBlockWeights<B: Backend> {
     norm_ff1_w: Tensor<B, 1>,
     norm_ff1_b: Tensor<B, 1>,
@@ -1389,6 +1437,7 @@ pub struct Parakeet<B: Backend> {
     tok: Tokenizer,
     mel: MelFrontend,
     pre_encode: PreEncodeWeights<B>,
+    pre_block: Option<PreBlock<B>>,
     blocks: Vec<ConformerBlockWeights<B>>,
     prompt_mlp: Option<PromptMlpWeights<B>>,
     spk_kernels: Vec<SpkKernelWeights<B>>,
@@ -1682,6 +1731,7 @@ impl<B: Backend> Parakeet<B> {
             tok,
             mel,
             pre_encode,
+            pre_block: PreBlock::load(gguf, d_model, device)?,
             blocks,
             prompt_mlp,
             spk_kernels,
@@ -1743,6 +1793,9 @@ impl<B: Backend> Parakeet<B> {
         let [_, c, t_enc, f_prime] = x.dims();
         let flat = x.squeeze::<3>(0).swap_dims(0, 1).reshape([t_enc, c * f_prime]);
         let mut out = linear_2d(flat, &self.pre_encode.out_w_t, Some(&self.pre_encode.out_b));
+        if let Some(block) = &self.pre_block {
+            out = block.forward(out);
+        }
         if self.hp.enc_xscaling {
             out = out * (self.hp.enc_d_model as f32).sqrt();
         }
@@ -2985,6 +3038,73 @@ impl<B: Backend> StreamSession for Parakeet<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The block against its definition written out as loops, from a file as
+    /// the converter writes it; and no block without its key.
+    #[test]
+    fn pre_block_matches_its_definition() {
+        use transcribe_core::backend::Cpu;
+        let (t, d, dim, k) = (6usize, 4usize, 3usize, 3usize);
+        let fill = |n: usize, seed: f32| -> Vec<f32> { (0..n).map(|i| ((i as f32 + 1.0) * seed).sin()).collect() };
+        let (nw, nb) = (fill(d, 0.7), fill(d, 1.3));
+        let (dw, db) = (fill(dim * d, 0.31), fill(dim, 0.9));
+        let (mw, mb) = (fill(dim * k, 0.53), fill(dim, 0.4));
+        let (uw, ub) = (fill(d * dim, 0.23), fill(d, 0.6));
+        let mut file = transcribe_core::gguf::GgufWriter::new();
+        file.meta("stt.parakeet.encoder.pre_block_kernel", MetaValue::U32(k as u32))
+            .meta("stt.parakeet.encoder.pre_block_dim", MetaValue::U32(dim as u32))
+            .tensor_f32("enc.pre_block.norm.weight", &[d], &nw)
+            .tensor_f32("enc.pre_block.norm.bias", &[d], &nb)
+            .tensor_f32("enc.pre_block.down.weight", &[d, dim], &dw)
+            .tensor_f32("enc.pre_block.down.bias", &[dim], &db)
+            .tensor_f32("enc.pre_block.mix.weight", &[k, 1, dim], &mw)
+            .tensor_f32("enc.pre_block.mix.bias", &[dim], &mb)
+            .tensor_f32("enc.pre_block.up.weight", &[dim, d], &uw)
+            .tensor_f32("enc.pre_block.up.bias", &[d], &ub);
+        let dev = Default::default();
+        let path = std::env::temp_dir().join(format!("parakeet-pre-block-{}.gguf", std::process::id()));
+        let reopen = |file: &transcribe_core::gguf::GgufWriter| {
+            file.write(&path).unwrap();
+            GgufFile::open(&path).unwrap()
+        };
+        let gguf = reopen(&file);
+        let block = PreBlock::<Cpu>::load(&gguf, d, &dev).unwrap().expect("the file has the block");
+        let x = fill(t * d, 0.37);
+
+        let mut down = vec![0f32; t * dim];
+        for f in 0..t {
+            let row = &x[f * d..][..d];
+            let mean = row.iter().sum::<f32>() / d as f32;
+            let var = row.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / d as f32;
+            for o in 0..dim {
+                down[f * dim + o] = db[o]
+                    + (0..d).map(|i| dw[o * d + i] * ((row[i] - mean) / (var + K_LN_EPS).sqrt() * nw[i] + nb[i])).sum::<f32>();
+            }
+        }
+        let mixed: Vec<f32> = (0..t * dim)
+            .map(|at| {
+                let (f, c) = (at / dim, at % dim);
+                let frames = (0..k).filter(|j| (1..=t).contains(&(f + j)));
+                mb[c] + frames.map(|j| mw[c * k + j] * down[(f + j - 1) * dim + c]).sum::<f32>()
+            })
+            .collect();
+        let mixed = crate::fast_ops::gelu(Tensor::<Cpu, 1>::from_data(TensorData::new(mixed, [t * dim]), &dev));
+        let mixed: Vec<f32> = mixed.into_data().into_vec().unwrap();
+        let input = Tensor::<Cpu, 2>::from_data(TensorData::new(x.clone(), [t, d]), &dev);
+        let out: Vec<f32> = block.forward(input).into_data().into_vec().unwrap();
+        for f in 0..t {
+            for o in 0..d {
+                let want = x[f * d + o] + ub[o] + (0..dim).map(|c| uw[o * dim + c] * mixed[f * dim + c]).sum::<f32>();
+                assert!((out[f * d + o] - want).abs() < 1e-4, "frame {f} dim {o}: {} != {want}", out[f * d + o]);
+            }
+        }
+
+        drop((block, gguf)); // Windows: the file is mapped
+        let plain = reopen(&transcribe_core::gguf::GgufWriter::new());
+        assert!(PreBlock::<Cpu>::load(&plain, d, &dev).unwrap().is_none());
+        drop(plain);
+        let _ = std::fs::remove_file(&path);
+    }
 
     /// Chunked streaming mel (then the flush tail) must equal the offline
     /// mel frame for frame: per-chunk mels had edge padding, an extra frame

@@ -2,7 +2,7 @@
 """Convert a NeMo `.nemo` Parakeet (TDT / RNNT / CTC) archive directly to the GGUF
 layout the `parakeet` family reads, without installing NeMo.
 
-    convert-nemo.py MODEL.nemo OUT.gguf [--name NAME] [--clean-mode] [--unsafe-pickle]
+    convert-nemo.py MODEL.nemo OUT.gguf [--name NAME] [--languages en,es] [--clean-mode] [--unsafe-pickle]
 
 A `.nemo` file is a tar of `model_config.yaml`, `model_weights.ckpt`, and a SentencePiece
 `*_tokenizer.model`. Weights are loaded with `torch.load(weights_only=True)` so anything
@@ -259,6 +259,7 @@ def main() -> int:
     ap.add_argument("nemo", type=Path, help="path to .nemo archive")
     ap.add_argument("output", type=Path, help="output .gguf path")
     ap.add_argument("--name", default=None, help="display name (default: the .nemo file stem)")
+    ap.add_argument("--languages", help="comma-separated codes to record, e.g. en,es (the archive does not list them)")
     ap.add_argument("--clean-mode", action="store_true", help="fold clean_mode.* adapter into weights")
     ap.add_argument("--unsafe-pickle", action="store_true", help="allow torch.load(weights_only=False)")
     a = ap.parse_args()
@@ -360,6 +361,8 @@ def main() -> int:
     writer.add_string("general.basename", f"parakeet-{head_kind}")
     writer.add_string("general.size_label", size_label(n_params))
     writer.add_uint32("general.file_type", int(LlamaFileType.ALL_F32))
+    if a.languages:
+        writer.add_array("general.languages", a.languages.split(","))
     writer.add_string("stt.variant", slug)
     writer.add_bool("stt.capability.translate", False)
     writer.add_bool("stt.capability.lang_detect", False)
