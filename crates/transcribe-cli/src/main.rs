@@ -8,6 +8,10 @@
 //!   transcribe stream -m MODEL.gguf AUDIO.wav        (interim + final text)
 //!   arecord -q -f S16_LE -r 16000 -c 1 -t raw | transcribe stream -m MODEL.gguf -
 //!   transcribe -m MODEL.gguf --lora ADAPTER.gguf AUDIO.wav
+//!   transcribe serve [--device ID]                   (jobs for another program, in lines of JSON)
+//!   transcribe list [DIR ...]                        (the models in DIR, in JSON)
+
+mod serve;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -37,9 +41,10 @@ struct Cli {
     #[arg(long, global = true, conflicts_with = "gpu")]
     cpu: bool,
 
-    /// Device to run on, by its index in `transcribe devices` (0 = CPU).
+    /// Device to run on, by its index in `transcribe devices` (0 = CPU) or
+    /// its forja id (`cpu`, `gpu:0`); `best` is the one used by default.
     /// TRANSCRIBE_GPU_DEVICE sets the default GPU the same way.
-    #[arg(long, global = true, value_name = "N", conflicts_with = "cpu")]
+    #[arg(long, global = true, value_name = "N", value_parser = device_index, conflicts_with = "cpu")]
     device: Option<usize>,
 
     /// Language hint (whisper-style, e.g. "es").
@@ -216,6 +221,11 @@ enum Command {
     Stream,
     /// List compute devices.
     Devices,
+    /// Do the jobs that arrive on stdin, one JSON object per line, keeping the
+    /// model loaded between them. stdout carries only JSON.
+    Serve,
+    /// Write as JSON the models in the given folders and what each one takes.
+    List,
 }
 
 fn json_str(s: &str) -> String {
@@ -372,6 +382,22 @@ fn main() {
         for (i, d) in backend::list_devices().iter().enumerate() {
             let memory = d.memory.map_or(String::new(), |m| format!("\t{} of {} MiB free", m.free >> 20, m.total >> 20));
             println!("{i}\t{:?}\t{}{memory}", d.kind, d.name);
+        }
+        return;
+    }
+
+    if cmd == Command::List {
+        return serve::list(&cli.audio);
+    }
+    if cmd == Command::Serve {
+        if let Some(odd) = cli.audio.first() {
+            eprintln!("error: serve: sobra {}", odd.display());
+            std::process::exit(2);
+        }
+        let device = if cli.cpu { Ok(0) } else { cli.device.map_or_else(best_device, Ok) };
+        if let Err(e) = device.and_then(serve::serve) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
         }
         return;
     }
@@ -730,7 +756,7 @@ fn main() {
                     n_fail += 1;
                 }
             }
-            Command::Devices => unreachable!(),
+            Command::Devices | Command::Serve | Command::List => unreachable!(),
         }
         let _ = &mut params;
     }
@@ -746,6 +772,25 @@ fn main() {
 }
 
 /// A `--x` / `--no-x` pair (the later one wins) as a run toggle.
+/// `--device`: a position in `transcribe devices`, or the forja id of one of them.
+fn device_index(s: &str) -> Result<usize, String> {
+    match s {
+        "cpu" => Ok(0), // without waking the GPUs up
+        "best" => best_device(),
+        _ => s.parse().ok().or_else(|| backend::list_devices().iter().position(|d| d.id == s)).ok_or_else(|| {
+            "no es un dispositivo de `transcribe devices`".into()
+        }),
+    }
+}
+
+/// The device of a run that names none.
+fn best_device() -> Result<usize, String> {
+    match backend::pick_backend(true) {
+        BackendKind::Cpu => Ok(0),
+        BackendKind::Gpu => Ok(backend::gpu_device_from_env()?.unwrap_or(1)),
+    }
+}
+
 fn toggle(on: bool, off: bool) -> Toggle {
     match (on, off) {
         (true, _) => Toggle::On,

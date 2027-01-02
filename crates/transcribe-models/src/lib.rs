@@ -363,6 +363,36 @@ fn load_arch<B: Backend>(gguf: &GgufFile, arch: &str, device: B::Device) -> Resu
     }
 }
 
+/// What a model file says of itself, see [`describe_model`].
+#[derive(Debug, Clone)]
+pub struct ModelInfo {
+    /// `asr`, `diarize`, `langid`, `vad` or `turn`, as the subcommands of the CLI.
+    pub tasks: Vec<&'static str>,
+    /// Codes of the languages it knows; empty when the file does not say.
+    pub languages: Vec<String>,
+}
+
+/// Reads the metadata of the model at `path`, without its weights.
+pub fn describe_model(path: &Path) -> Result<ModelInfo, SessionError> {
+    let (gguf, arch) = open_with_arch(path)?;
+    let mut tasks = vec![match arch.as_str() {
+        "silero_vad" => "vad",
+        "ecapa_tdnn" => "langid",
+        "smart_turn" => "turn",
+        "sortformer" | "nemotron3_diar" => "diarize",
+        "whisper" | "parakeet" | "moonshine" | "moonshine_streaming" | "voxtral" | "voxtral_realtime" | "canary"
+        | "canary_qwen" | "qwen3_asr" | "cohere" | "cohere_asr" | "cohere_v2" | "granite" | "granite_speech"
+        | "granite_nar" | "granite_speech_nar" | "granite5_ctc" | "granite_speech5_ctc" | "sensevoice"
+        | "funasr_nano" | "gigaam" | "medasr" | "tinyasr" | "wav2vec2" | "omniasr" | "sava" | "moss" => "asr",
+        _ => return Err(SessionError::UnknownArch(arch)),
+    }];
+    if tasks == ["asr"] && gguf.get_bool("stt.capability.speaker_diarization") == Some(true) {
+        tasks.push("diarize");
+    }
+    let languages = gguf.get_string_array("general.languages").unwrap_or_default();
+    Ok(ModelInfo { tasks, languages: languages.into_iter().map(String::from).collect() })
+}
+
 /// Deterministic xorshift64 PRNG for temperature sampling across AR decoders.
 pub(crate) struct SampleRng(u64);
 

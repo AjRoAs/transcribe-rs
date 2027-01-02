@@ -1022,7 +1022,7 @@ fn decode_rnnt_greedy(
             };
             if best == blank_id {
                 if std::env::var("GIGAAM_DEBUG").is_ok() && t < 12 {
-                    println!("dbg t={t} blank wins ({:.3})", logits[best]);
+                    eprintln!("dbg t={t} blank wins ({:.3})", logits[best]);
                 }
                 break;
             }

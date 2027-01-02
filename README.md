@@ -27,7 +27,7 @@ cargo build --profile quick   # while developing: near release speed, rebuilds i
 # List CPU/GPU devices
 ./target/release/transcribe devices
 
-# Pick one by its index in that list (0 = CPU); TRANSCRIBE_GPU_DEVICE sets the default GPU
+# Pick one by its index in that list (0 = CPU) or its forja id (cpu, gpu:0); TRANSCRIBE_GPU_DEVICE sets the default GPU
 ./target/release/transcribe --device 1 -m models/whisper-tiny-F16.gguf audio.wav
 
 # ASR (default subcommand)
@@ -41,6 +41,20 @@ cargo build --profile quick   # while developing: near release speed, rebuilds i
 ./target/release/transcribe turn -m models/smart-turn-v3.2-F16.gguf --cpu audio.wav
 ```
 
+
+## From another program
+
+`transcribe serve [--device ID]` keeps the model loaded between jobs. It reads one JSON job per line on stdin and writes only JSON on stdout, one event per line; it ends when stdin does. Logs go to stderr.
+
+```
+← {"event": "ready", "device": "cpu"}
+→ {"id": 1, "model": "/models/whisper-tiny-F16.gguf", "audio": "/tmp/a.wav", "language": "es"}
+← {"id": 1, "event": "loading", "part": "whisper-tiny-F16"}
+← {"id": 1, "event": "done", "result": {"text": "…", "language": "es", "segments": [{"start": 0.0, "end": 2.1, "text": "…"}]}, "seconds": 0.8}
+← {"event": "memory", "devices": [{"id": "cpu", …}]}
+```
+
+`task` is `asr` (default), `diarize`, `langid` or `vad`; the result carries what the task gives, with times in seconds. A job that fails writes an `error` event with its `message`, and the next one goes on. `transcribe list [DIR…]` writes the models in those folders (default `~/llms/models/transcribe-rs`) and the fields each one takes, from their GGUF metadata.
 
 ## wav2vec2 / CTC checkpoints
 

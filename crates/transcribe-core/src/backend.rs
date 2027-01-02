@@ -79,6 +79,8 @@ pub enum BackendKind {
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub kind: BackendKind,
+    /// As forja names it: `cpu`, `gpu:0`...
+    pub id: String,
     pub name: String,
     /// Device-local memory, when the driver reports it.
     pub memory: Option<GpuMemory>,
@@ -150,9 +152,17 @@ pub fn gpu_device_from_env() -> Result<Option<usize>, String> {
 /// default one first.
 pub fn list_devices() -> Vec<DeviceInfo> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let cpu = DeviceInfo { kind: BackendKind::Cpu, name: format!("cpu ({threads} threads)"), memory: None };
-    let gpus = gpus().iter().map(|g| DeviceInfo { kind: BackendKind::Gpu, name: g.info.name.clone(), memory: forja::Device::memory(&g.info.id) });
+    let cpu = DeviceInfo { kind: BackendKind::Cpu, id: "cpu".into(), name: format!("cpu ({threads} threads)"), memory: None };
+    let gpus = gpus().iter().map(|g| DeviceInfo { kind: BackendKind::Gpu, id: g.info.id.clone(), name: g.info.name.clone(), memory: forja::Device::memory(&g.info.id) });
     std::iter::once(cpu).chain(gpus).collect()
+}
+
+/// Opens the device at a [`list_devices`] position.
+pub fn open_device(index: usize) -> Result<forja::Device, String> {
+    match index {
+        0 => Ok(forja::Device::cpu()),
+        i => init_gpu(Some(i)).and_then(|(gpu, _)| open_gpu(gpu)),
+    }
 }
 
 /// Pick a backend: `Gpu` if there is a hardware one, else `Cpu`.
